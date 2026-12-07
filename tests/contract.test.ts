@@ -2582,6 +2582,24 @@ describe("Batch 2 organisation, activity and audit fixes", () => {
     expect(diff.unchanged_count).toBe(3);
   });
 
+  it("95. Web and server line diffs agree (the viewer never drifts from the API)", async () => {
+    const web = await import("../web/src/lib/diff.js");
+    const cases: Array<[string, string]> = [
+      ["# Doc\n\nAlpha\n\nBeta", "Inserted\n\n# Doc\n\nAlpha\n\nBeta"],
+      ["a\nb\nc", "a\nc"],
+      ["a\nb", "b\na"],
+      ["same\nlines", "same\nlines"],
+      ["x", "x\ny\nz"],
+    ];
+    for (const [before, after] of cases) {
+      expect(web.lineDiff(before, after)).toEqual(lineDiff(before, after));
+    }
+    // The inserted line is the only green row; untouched lines stay neutral.
+    const rows = web.lineDiff("# Doc\n\nAlpha", "New\n\n# Doc\n\nAlpha");
+    expect(rows.filter((r) => r.type === "add").map((r) => r.text)).toEqual(["New", ""]);
+    expect(rows.every((r) => r.type !== "del")).toBe(true);
+  });
+
   it("89. Folder helper and image-compression helpers behave as pure functions", () => {
     expect(normalizeFolder("  /work//auction/ ")).toBe("work/auction");
     expect(normalizeFolder("/")).toBe("");

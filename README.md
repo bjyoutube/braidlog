@@ -343,7 +343,7 @@ npm run dev:demo  # seeded, read-only instance on http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 94/94 contract checks (tests/contract.test.ts)
+npm test          # 95/95 contract checks (tests/contract.test.ts)
 npm run bench
 ```
 
