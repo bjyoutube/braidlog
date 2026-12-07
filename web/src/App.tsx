@@ -2701,7 +2701,7 @@ export function App() {
                       aria-label={t("note.insightRun")}
                       title={demoMode ? t("note.insightDemoNote") : t("note.insightRun")}
                       className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--accent-soft)] disabled:opacity-50 disabled:hover:bg-transparent"
-                      style={{ color: "var(--accent)" }}
+                      style={{ color: "var(--accent-soft-text)" }}
                     >
                       <Sparkles className="size-4" />
                     </button>
