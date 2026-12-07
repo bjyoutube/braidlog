@@ -112,6 +112,7 @@ export function App() {
   const [allItems, setAllItems] = useState<MemoSummary[]>([]);
   const [workspaceTotal, setWorkspaceTotal] = useState<number | null>(null);
   const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState<"auth" | "error" | null>(null);
   const [totalNotes, setTotalNotes] = useState(0);
   const [search, setSearch] = useState("");
   const [searchText, setSearchText] = useState("");
@@ -119,6 +120,8 @@ export function App() {
   const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<MemoDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<"notfound" | "error" | null>(null);
   const [draft, setDraft] = useState(() => {
     const p = new URLSearchParams(window.location.search);
     return [p.get("title"), p.get("text"), p.get("url")].filter(Boolean).join("\n");
@@ -194,16 +197,28 @@ export function App() {
         localStorage.setItem("sn2.token", "demo-public-readonly");
         return;
       }
-      if (!res.ok) return;
+      if (res.status === 401) {
+        // Distinguish "no/expired token" from "no notes yet" so the user is not sent
+        // hunting for an empty workspace they cannot see.
+        setListError("auth");
+        return;
+      }
+      if (!res.ok) {
+        setListError("error");
+        return;
+      }
       const data = await res.json();
       const list = (data.items ?? []) as MemoSummary[];
       const tot = Number(data.total ?? list.length);
       setItems(list);
       setTotalNotes(tot);
+      setListError(null);
       if (!q.trim()) {
         setAllItems(list);
         setWorkspaceTotal(tot);
       }
+    } catch {
+      setListError("error");
     } finally {
       setListLoading(false);
     }
@@ -227,7 +242,11 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!token) return;
+    if (!token) {
+      // No credential: stop the skeleton instead of spinning forever.
+      setListLoading(false);
+      return;
+    }
     void loadList("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
@@ -278,24 +297,35 @@ export function App() {
   }, [selectedId, items.length]);
 
   useEffect(() => {
-    const onPopState = () => {
+    const onPopState = async () => {
       const m = window.location.pathname.match(/^\/memo\/([^/]+)$/);
       if (m) {
         const id = decodeURIComponent(m[1]);
         setSelectedId(id);
-        fetch(`/api/v1/pages/${id}`, { headers: authHeaders() })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((d) => {
-            if (d) setDetail(d);
-          })
-          .catch(() => {});
+        setDetailLoading(true);
+        try {
+          const res = await fetch(`/api/v1/pages/${id}`, { headers: authHeaders() });
+          if (res.ok) {
+            setDetail(await res.json());
+            setDetailError(null);
+          } else {
+            setDetail(null);
+            setDetailError(res.status === 404 ? "notfound" : "error");
+          }
+        } catch {
+          setDetail(null);
+          setDetailError("error");
+        } finally {
+          setDetailLoading(false);
+        }
       } else {
         setSelectedId(null);
         setDetail(null);
+        setDetailError(null);
       }
     };
     window.addEventListener("popstate", onPopState);
-    if (token) onPopState();
+    if (token) void onPopState();
     return () => window.removeEventListener("popstate", onPopState);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
@@ -311,8 +341,27 @@ export function App() {
     setSelectedId(id);
     setEditing(false);
     setInsightMd("");
-    const res = await fetch(`/api/v1/pages/${id}`, { headers: authHeaders() });
-    if (res.ok && detailReqRef.current === reqId) setDetail(await res.json());
+    setDetailError(null);
+    setDetailLoading(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${id}`, { headers: authHeaders() });
+      if (detailReqRef.current !== reqId) return;
+      if (res.ok) {
+        setDetail(await res.json());
+        setDetailError(null);
+      } else {
+        // A failed detail fetch must never leave a blank pane behind.
+        setDetail(null);
+        setDetailError(res.status === 404 ? "notfound" : "error");
+      }
+    } catch {
+      if (detailReqRef.current === reqId) {
+        setDetail(null);
+        setDetailError("error");
+      }
+    } finally {
+      if (detailReqRef.current === reqId) setDetailLoading(false);
+    }
   };
 
   const closeDetail = () => {
@@ -356,9 +405,19 @@ export function App() {
 
   const reloadLatestEdit = async () => {
     if (!detail) return;
-    await openDetail(detail.id);
-    setEditError(null);
-    setEditing(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}`, { headers: authHeaders() });
+      // M3: only clear the conflict state when the reload actually succeeded — otherwise the
+      // user would keep the stale draft with no warning and silently overwrite the newer note.
+      if (!res.ok) return;
+      const fresh = (await res.json()) as MemoDetail;
+      setDetail(fresh);
+      setEditDraft(fresh.content_md ?? "");
+      setEditError(null);
+      setEditing(true);
+    } catch {
+      // Network failure: leave the banner and the draft untouched.
+    }
   };
 
   const applySearch = (q: string) => {
@@ -1174,7 +1233,24 @@ export function App() {
               </div>
 
               {/* Notes List / 2-col Mobile Gallery */}
-              {listLoading && items.length === 0 ? (
+              {listError ? (
+                <div
+                  role="alert"
+                  className="stitch-card flex flex-col items-center gap-3 px-4 py-10 text-center text-[13px]"
+                >
+                  <span style={{ color: "var(--muted)" }}>
+                    {listError === "auth" ? t("error.authRequired") : t("error.loadFailed")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void loadList(search)}
+                    className="stitch-btn h-9 px-3 text-xs"
+                    style={{ backgroundColor: "var(--surface-2)" }}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              ) : listLoading && items.length === 0 ? (
                 <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="Loading notes">
                   {[0, 1, 2].map((n) => (
                     <div key={n} className="stitch-card animate-pulse p-3.5">
@@ -1463,6 +1539,36 @@ export function App() {
                   </ul>
                 )}
               </aside>
+            </div>
+          ) : selectedId ? (
+            <div className="mx-auto flex max-w-md flex-col items-center gap-3 py-16 text-center">
+              <span className="text-[13px]" style={{ color: "var(--muted)" }}>
+                {detailLoading
+                  ? t("note.loading")
+                  : detailError === "notfound"
+                    ? t("error.noteNotFound")
+                    : t("error.loadFailed")}
+              </span>
+              {!detailLoading && (
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={closeDetail}
+                    className="stitch-btn h-9 px-3 text-xs"
+                    style={{ backgroundColor: "var(--surface-2)" }}
+                  >
+                    {t("note.back")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openDetail(selectedId)}
+                    className="stitch-btn h-9 px-3 text-xs text-white"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              )}
             </div>
           ) : null}
         </main>

@@ -198,8 +198,12 @@ describe("Braidlog Contract Suite (48 checks)", () => {
     const gone = await app.request(`/api/v1/pages/${id}`, { headers: H_READ });
     expect(gone.status).toBe(404);
 
+    // M1: the old `?reason=delete` bypass is gone — a trashed note is 404 for readers.
     const trashView = await app.request(`/api/v1/pages/${id}?reason=delete`, { headers: H_READ });
-    expect(trashView.status).toBe(200);
+    expect(trashView.status).toBe(404);
+    expect(await trashView.text()).toBe("ERR|page_not_found");
+    const trashSummary = await app.request(`/api/v1/pages/${id}?view=summary`, { headers: H_READ });
+    expect(trashSummary.status).toBe(404);
 
     const restored = await app.request(`/api/v1/pages/${id}/restore`, { method: "POST", headers: H_WRITE });
     expect(restored.status).toBe(200);
@@ -342,7 +346,11 @@ describe("Braidlog Contract Suite (48 checks)", () => {
       }),
     });
     expect(mcpWrite.status).toBe(403);
-    expect(await mcpWrite.text()).toBe("ERR|forbidden_read_only_token");
+    // M2: MCP errors are JSON-RPC 2.0 objects, not plain `ERR|...` text.
+    const mcpErr = (await mcpWrite.json()) as { jsonrpc: string; error: { code: number; data: string } };
+    expect(mcpErr.jsonrpc).toBe("2.0");
+    expect(mcpErr.error.code).toBe(-32003);
+    expect(mcpErr.error.data).toBe("ERR|forbidden_read_only_token");
   });
 
   it("16. Security: blocks path traversal in /import while allowing v1..v2.md", async () => {
@@ -1459,5 +1467,431 @@ describe("Block round-trip regressions (2 checks)", () => {
     expect(secondRead.content_md).toBe("Inserted line\n\nFirst edited\n\nSecond line");
     const ids = secondRead.blocks.map((block) => block.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+/** Minimal reader for buildStoreZip output (stored entries, UTF-8 names). */
+function readZipEntries(bytes: Uint8Array): Array<{ name: string; text: string }> {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out: Array<{ name: string; text: string }> = [];
+  let i = 0;
+  while (i + 30 <= bytes.length && dv.getUint32(i, true) === 0x04034b50) {
+    const size = dv.getUint32(i + 18, true);
+    const nameLen = dv.getUint16(i + 26, true);
+    const extraLen = dv.getUint16(i + 28, true);
+    const name = new TextDecoder().decode(bytes.subarray(i + 30, i + 30 + nameLen));
+    const start = i + 30 + nameLen + extraLen;
+    out.push({ name, text: new TextDecoder().decode(bytes.subarray(start, start + size)) });
+    i = start + size;
+  }
+  return out;
+}
+
+describe("Security & stability regressions (M1-M5, K1-K6, steering #131898/#131918)", () => {
+  const H_ADM = { Authorization: "Bearer tok-admin", "Content-Type": "application/json" };
+  const ingest = (app: ReturnType<typeof setupTestApp>["app"], content: string, tags?: string[]) =>
+    app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify(tags ? { content, tags } : { content }),
+    });
+
+  it("49. M1: a trashed note is 404 on every read view (no ?reason bypass)", async () => {
+    const { app } = setupTestApp();
+    const { id } = await asJson(await ingest(app, "# Hidden\n\nSecret body"));
+    await app.request(`/api/v1/pages/${id}`, { method: "DELETE", headers: H_WRITE });
+    for (const suffix of ["", "?reason=delete", "?view=summary", "?view=outline", "?include=all", "?since_version=1"]) {
+      const res = await app.request(`/api/v1/pages/${id}${suffix}`, { headers: H_READ });
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe("ERR|page_not_found");
+    }
+  });
+
+  it("50. M2: MCP ingest_note syncs vectors + wikilinks and restores a trashed duplicate", async () => {
+    const upserts: string[] = [];
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      vector: {
+        async upsert(id) { upserts.push(id); },
+        async search() { return []; },
+        async delete() {},
+      },
+      bootstrapTokens: {
+        "tok-write": { agentId: "rina-main", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    const target = await asJson(await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# MCP Target\n\nbody" }),
+    }));
+    const body = "# MCP Source\n\nSee [[MCP Target]]";
+    const call = await asJson(await app.request("/api/v1/mcp", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ingest_note", arguments: { content: body } } }),
+    }));
+    const created = JSON.parse(call.result.content[0].text) as { id: string; dedup: number };
+    expect(created.dedup).toBe(0);
+    expect(upserts).toContain(created.id);
+
+    const graph = (await asJson(await app.request(`/api/v1/graph/${created.id}`, { headers: H_READ }))) as {
+      edges: Array<{ rel: string; dst_id: string }>;
+    };
+    expect(graph.edges.filter((e) => e.rel === "wikilink").map((e) => e.dst_id)).toEqual([target.id]);
+
+    await app.request(`/api/v1/pages/${created.id}`, { method: "DELETE", headers: H_WRITE });
+    const again = await asJson(await app.request("/api/v1/mcp", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ingest_note", arguments: { content: body } } }),
+    }));
+    const restored = JSON.parse(again.result.content[0].text) as { id: string; restored?: number };
+    expect(restored.id).toBe(created.id);
+    expect(restored.restored).toBe(1);
+    expect((await app.request(`/api/v1/pages/${created.id}`, { headers: H_READ })).status).toBe(200);
+  });
+
+  it("51. K4 + M2: MCP errors are JSON-RPC objects (-32700/-32600/-32602/-32003)", async () => {
+    const { app } = setupTestApp();
+    const rpc = (body: string, headers: Record<string, string> = H_WRITE) =>
+      app.request("/api/v1/mcp", { method: "POST", headers, body });
+
+    const parseErr = await rpc("{not json");
+    expect(parseErr.status).toBe(400);
+    expect(((await parseErr.json()) as any).error.code).toBe(-32700);
+
+    const noMethod = await rpc(JSON.stringify({ jsonrpc: "2.0", id: 1 }));
+    expect(noMethod.status).toBe(400);
+    expect(((await noMethod.json()) as any).error.code).toBe(-32600);
+
+    const numericMethod = await rpc(JSON.stringify({ jsonrpc: "2.0", id: 1, method: 123 }));
+    expect(numericMethod.status).toBe(400);
+    expect(((await numericMethod.json()) as any).error.code).toBe(-32600);
+
+    const badId = await rpc(JSON.stringify({ jsonrpc: "2.0", id: { nested: true }, method: "initialize" }));
+    expect(badId.status).toBe(400);
+    expect(((await badId.json()) as any).error.code).toBe(-32600);
+
+    const noId = await rpc(JSON.stringify({ jsonrpc: "2.0", method: "initialize" }));
+    expect(noId.status).toBe(202);
+
+    const empty = await rpc(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ingest_note", arguments: { content: "  " } } }));
+    expect(empty.status).toBe(400);
+    const emptyJson = (await empty.json()) as any;
+    expect(emptyJson.jsonrpc).toBe("2.0");
+    expect(emptyJson.id).toBe(7);
+    expect(emptyJson.error.code).toBe(-32602);
+    expect(emptyJson.error.data).toBe("ERR|empty_content");
+
+    const ro = await rpc(
+      JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "ingest_note", arguments: { content: "# x" } } }),
+      { ...H_READ, "Content-Type": "application/json" },
+    );
+    expect(ro.status).toBe(403);
+    expect(((await ro.json()) as any).error.code).toBe(-32003);
+  });
+
+  it("52. M4: hard delete purges unreferenced attachments, keeps shared ones, DELETE /files is admin-only", async () => {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const blob = new LocalFsBlobAdapter(mkdtempSync(join(tmpdir(), "sn2-blob-purge-")));
+    const app = createSupernoteApp({
+      storage,
+      blob,
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner", role: "admin" },
+        "tok-write": { agentId: "rina-main", role: "write" },
+      },
+    });
+    const up = async (name: string) => {
+      const form = new FormData();
+      form.set("file", new File([new Uint8Array([1, 2, 3, 4])], name, { type: "image/png" }));
+      return (await asJson(await app.request("/api/v1/files", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-write" },
+        body: form,
+      }))) as { key: string; url: string };
+    };
+    const create = (content: string) =>
+      app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-write", "Content-Type": "application/json" },
+        body: JSON.stringify({ content }),
+      });
+
+    const own = await up("own.png");
+    const note = (await asJson(await create(`# Own file\n\n![pic](${own.url})`))) as { id: string };
+    expect(await blob.get(own.key)).not.toBeNull();
+    const purged = await app.request(`/api/v1/pages/${note.id}?hard=true`, { method: "DELETE", headers: H_ADM });
+    expect(purged.status).toBe(200);
+    expect(((await purged.json()) as any).files_deleted).toBe(1);
+    expect(await blob.get(own.key)).toBeNull();
+
+    const shared = await up("shared.png");
+    const first = (await asJson(await create(`# First\n\n![pic](${shared.url})`))) as { id: string };
+    await create(`# Second\n\n![pic](${shared.url})`);
+    await app.request(`/api/v1/pages/${first.id}?hard=true`, { method: "DELETE", headers: H_ADM });
+    expect(await blob.get(shared.key)).not.toBeNull();
+
+    const writeDelete = await app.request(`/api/v1/files/${shared.key}`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer tok-write" },
+    });
+    expect(writeDelete.status).toBe(403);
+    expect(await writeDelete.text()).toBe("ERR|admin_required");
+    const adminDelete = await app.request(`/api/v1/files/${shared.key}`, { method: "DELETE", headers: H_ADM });
+    expect(adminDelete.status).toBe(200);
+    expect(await blob.get(shared.key)).toBeNull();
+  });
+
+  it("53. K1: removing a #hashtag drops it on PUT/PATCH but explicit tags survive", async () => {
+    const { app, storage } = setupTestApp();
+    const created = (await asJson(await ingest(app, "# Tagged\n\nBody #old #keep", ["explicit"]))) as { id: string };
+    const before = await storage.first<{ tags_json: string }>("SELECT tags_json FROM memos WHERE id = ?", [created.id]);
+    expect(JSON.parse(before!.tags_json)).toEqual(expect.arrayContaining(["old", "keep", "explicit"]));
+
+    const put = await app.request(`/api/v1/pages/${created.id}`, {
+      method: "PUT",
+      headers: H_WRITE,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Tagged\n\nBody #keep" }),
+    });
+    expect(put.status).toBe(200);
+    const afterPut = await storage.first<{ tags_json: string }>("SELECT tags_json FROM memos WHERE id = ?", [created.id]);
+    const putTags = JSON.parse(afterPut!.tags_json) as string[];
+    expect(putTags).toContain("keep");
+    expect(putTags).toContain("explicit");
+    expect(putTags).not.toContain("old");
+
+    const page = (await asJson(await app.request(`/api/v1/pages/${created.id}?include=blocks`, { headers: H_READ }))) as {
+      blocks: Array<{ id: string; text: string }>;
+    };
+    const bodyBlock = page.blocks.find((b) => b.text.includes("#keep"));
+    const patch = await app.request(`/api/v1/pages/${created.id}/blocks`, {
+      method: "PATCH",
+      headers: H_WRITE,
+      body: JSON.stringify({ expected_version: 2, ops: [{ op: "replace", target: bodyBlock!.id, text: "Body without tags" }] }),
+    });
+    expect(patch.status).toBe(200);
+    const afterPatch = await storage.first<{ tags_json: string }>("SELECT tags_json FROM memos WHERE id = ?", [created.id]);
+    const patchTags = JSON.parse(afterPatch!.tags_json) as string[];
+    expect(patchTags).toContain("explicit");
+    expect(patchTags).not.toContain("keep");
+  });
+
+  it("54. K2: a dedup hit still applies newly supplied explicit tags", async () => {
+    const { app } = setupTestApp();
+    const body = "# Dedup Tags\n\nsame body";
+    const first = (await asJson(await ingest(app, body, ["first"]))) as { id: string; dedup: number };
+    expect(first.dedup).toBe(0);
+
+    const second = await ingest(app, body, ["second"]);
+    expect(second.status).toBe(200);
+    const j = (await second.json()) as { dedup: number; tags_applied?: number };
+    expect(j.dedup).toBe(1);
+    expect(j.tags_applied).toBe(1);
+
+    const page = (await asJson(await app.request(`/api/v1/query?limit=5`, { headers: H_READ }))) as {
+      items: Array<{ id: string; tags_json: string }>;
+    };
+    const row = page.items.find((i) => i.id === first.id);
+    expect(JSON.parse(row!.tags_json)).toEqual(expect.arrayContaining(["first", "second"]));
+  });
+
+  it("55. K3: POST /ingest rejects a body above 1 MiB with 413 before storing it", async () => {
+    const { app, storage } = setupTestApp();
+    const big = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: `# Huge\n\n${"x".repeat(1_048_600)}` }),
+    });
+    expect(big.status).toBe(413);
+    expect(await big.text()).toBe("ERR|ingest_payload_too_large");
+    const cnt = await storage.first<{ c: number }>("SELECT COUNT(*) AS c FROM memos");
+    expect(cnt?.c).toBe(0);
+  });
+
+  it("56. K5 + steering #2: /import validates files/edges up front and skips duplicates", async () => {
+    const { app, storage } = setupTestApp();
+    const nullFile = await app.request("/api/v1/import", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ files: [null] }),
+    });
+    expect(nullFile.status).toBe(400);
+    expect(await nullFile.text()).toBe("ERR|invalid_import_file");
+
+    const badEdge = await app.request("/api/v1/import", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({
+        files: [{ path: "ok.md", content: "# Would Persist\n\nbody" }],
+        edges: [{ src: "a", rel: "knows", dst: "b", cardinality: "bad" }],
+      }),
+    });
+    expect(badEdge.status).toBe(400);
+    expect(await badEdge.text()).toBe("ERR|invalid_graph_payload");
+    expect((await storage.first<{ c: number }>("SELECT COUNT(*) AS c FROM memos"))?.c).toBe(0);
+
+    const dup = await app.request("/api/v1/import", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({
+        files: [
+          { path: "a.md", content: "# Same Body\n\nidentical" },
+          { path: "b.md", content: "# Same Body\n\nidentical" },
+        ],
+      }),
+    });
+    expect(dup.status).toBe(200);
+    const j = (await dup.json()) as { imported: number; skipped: number };
+    expect(j.imported).toBe(1);
+    expect(j.skipped).toBe(1);
+  });
+
+  it("57. K6: graph hides edges to trashed targets and restores them on restore", async () => {
+    const { app } = setupTestApp();
+    const target = (await asJson(await ingest(app, "# Gone Target\n\nbody"))) as { id: string };
+    const src = (await asJson(await ingest(app, "# Source Note\n\n[[Gone Target]]"))) as { id: string };
+    const wikilinks = async () =>
+      ((await asJson(await app.request(`/api/v1/graph/${src.id}`, { headers: H_READ }))) as {
+        edges: Array<{ rel: string; dst_id: string }>;
+      }).edges.filter((e) => e.rel === "wikilink");
+
+    expect((await wikilinks()).map((e) => e.dst_id)).toEqual([target.id]);
+    await app.request(`/api/v1/pages/${target.id}`, { method: "DELETE", headers: H_WRITE });
+    expect(await wikilinks()).toEqual([]);
+    await app.request(`/api/v1/pages/${target.id}/restore`, { method: "POST", headers: H_WRITE });
+    expect((await wikilinks()).map((e) => e.dst_id)).toEqual([target.id]);
+  });
+
+  it("58. Steering #1: a note that linked a missing title gains the edge when the target appears or is renamed", async () => {
+    const { app } = setupTestApp();
+    const src = (await asJson(await ingest(app, "# Early Source\n\npoints to [[Later Note]]"))) as { id: string };
+    const dstOf = async () =>
+      ((await asJson(await app.request(`/api/v1/graph/${src.id}`, { headers: H_READ }))) as {
+        edges: Array<{ rel: string; dst_id: string }>;
+      }).edges.filter((e) => e.rel === "wikilink").map((e) => e.dst_id);
+
+    expect(await dstOf()).toEqual([]);
+    const later = (await asJson(await ingest(app, "# Later Note\n\nnow it exists"))) as { id: string };
+    expect(await dstOf()).toEqual([later.id]);
+
+    // Renaming the target makes the old mention unresolved again.
+    await app.request(`/api/v1/pages/${later.id}`, {
+      method: "PUT",
+      headers: H_WRITE,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Renamed Note\n\nnow it is renamed" }),
+    });
+    expect(await dstOf()).toEqual([]);
+
+    const src2 = (await asJson(await ingest(app, "# Second Source\n\n[[Renamed Note]]"))) as { id: string };
+    const src2Edges = ((await asJson(await app.request(`/api/v1/graph/${src2.id}`, { headers: H_READ }))) as {
+      edges: Array<{ rel: string; dst_id: string }>;
+    }).edges.filter((e) => e.rel === "wikilink");
+    expect(src2Edges.map((e) => e.dst_id)).toEqual([later.id]);
+  });
+
+  it("59. Steering #3/#4: Obsidian export keeps emoji titles and tags round-trip", async () => {
+    const { app } = setupTestApp();
+    const emojiTitle = `${"A".repeat(39)}🚀 Rocket`;
+    const created = (await asJson(await ingest(app, `# ${emojiTitle}\n\nBody with a rocket`, ["survives"]))) as { id: string };
+
+    const zip = await app.request("/api/v1/export/obsidian", { headers: H_READ });
+    expect(zip.status).toBe(200);
+    const entries = readZipEntries(new Uint8Array(await zip.arrayBuffer()));
+    const name = entries.map((e) => e.name).find((n) => n.includes("🚀"));
+    expect(name).toBe(`${"A".repeat(39)}🚀.md`);
+    expect(entries.every((e) => !e.name.includes("\uFFFD"))).toBe(true);
+
+    const exported = entries.find((e) => e.name === name)!;
+    expect(exported.text.startsWith("---\n")).toBe(true);
+    expect(exported.text).toContain("survives");
+
+    // Round trip into a fresh workspace: the wikilink title and the tag both survive.
+    const fresh = new NodeSqliteAdapter(":memory:", initSql);
+    const app2 = createSupernoteApp({
+      storage: fresh,
+      bootstrapTokens: { "tok-write": { agentId: "rina-main", role: "write" } },
+    });
+    const imported = await app2.request("/api/v1/import", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ files: entries.map((e) => ({ path: e.name, content: e.text })) }),
+    });
+    expect(imported.status).toBe(200);
+    const row = await fresh.first<{ tags_json: string; title: string }>("SELECT tags_json, title FROM memos WHERE title = ?", [emojiTitle]);
+    expect(row).not.toBeNull();
+    expect(JSON.parse(row!.tags_json)).toContain("survives");
+    expect(row!.title).toBe(emojiTitle);
+    expect(created.id).toBeTruthy();
+  });
+
+  it("60. C1: READ_ONLY_DEMO accepts the web UI's demo-public-readonly read token", async () => {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const writer = createSupernoteApp({
+      storage,
+      bootstrapTokens: { "tok-write": { agentId: "rina-main", role: "write" } },
+    });
+    await writer.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# Demo Visible\n\npublic body" }),
+    });
+    const demo = createSupernoteApp({
+      storage,
+      readOnlyDemo: true,
+      bootstrapTokens: { "demo-public-readonly": { agentId: "demo-visitor", role: "read" } },
+    });
+    const res = await demo.request("/api/v1/query?limit=5", {
+      headers: { Authorization: "Bearer demo-public-readonly" },
+    });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { items: unknown[] }).items.length).toBe(1);
+    // The same token still cannot write.
+    const write = await demo.request("/api/v1/ingest", {
+      method: "POST",
+      headers: { Authorization: "Bearer demo-public-readonly", "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "# Nope" }),
+    });
+    expect(write.status).toBe(403);
+    expect(await write.text()).toBe("ERR|demo_read_only");
+  });
+});
+
+describe("Markdown link safety (M5)", () => {
+  it("61. only http(s)/mailto/relative targets stay clickable; script and data URLs do not", async () => {
+    const { isSafeUrl } = await import("../web/src/lib/safe-url.js");
+    for (const ok of [
+      "https://example.com/a?b=1#c",
+      "http://example.com",
+      "/api/v1/files/abc-123.png",
+      "#section",
+      "./doc.md",
+      "../up.md",
+      "notes/doc.md",
+      "?q=1",
+    ]) {
+      expect(isSafeUrl(ok, { mailto: true })).toBe(true);
+    }
+    for (const bad of [
+      "javascript:alert(1)",
+      "JavaScript:alert(1)",
+      "java\tscript:alert(1)",
+      " javascript:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html;base64,PHNjcmlwdD4=",
+      "data:image/svg+xml,<svg onload=alert(1)>",
+      "file:///etc/passwd",
+      "blob:https://x/y",
+    ]) {
+      expect(isSafeUrl(bad, { mailto: true })).toBe(false);
+      expect(isSafeUrl(bad)).toBe(false);
+    }
+    // mailto is link-only: never a valid image target.
+    expect(isSafeUrl("mailto:a@b.c", { mailto: true })).toBe(true);
+    expect(isSafeUrl("mailto:a@b.c")).toBe(false);
+    expect(isSafeUrl("")).toBe(false);
   });
 });

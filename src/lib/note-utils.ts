@@ -62,6 +62,46 @@ export function extractTags(md: string): string[] {
   return [...tags];
 }
 
+/**
+ * Read `tags:` out of a YAML frontmatter block so an Obsidian round trip keeps tags.
+ * Handles `tags: [a, b]`, `tags: a, b` and a YAML list (`tags:` followed by `- a` lines).
+ */
+export function extractFrontmatterTags(md: string): string[] {
+  const block = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(md);
+  if (!block) return [];
+  const clean = (raw: string) => raw.trim().replace(/^["']|["']$/g, "").replace(/^#/, "").trim();
+  const out: string[] = [];
+  let inList = false;
+  for (const line of block[1].split(/\r?\n/)) {
+    const flow = /^\s*tags?\s*:\s*\[(.*?)\]\s*$/.exec(line);
+    if (flow) {
+      out.push(...flow[1].split(",").map(clean).filter(Boolean));
+      inList = false;
+      continue;
+    }
+    const inline = /^\s*tags?\s*:\s*(\S.*)$/.exec(line);
+    if (inline) {
+      out.push(...inline[1].split(",").map(clean).filter(Boolean));
+      inList = true;
+      continue;
+    }
+    if (/^\s*tags?\s*:\s*$/.test(line)) {
+      inList = true;
+      continue;
+    }
+    if (inList) {
+      const item = /^\s*-\s+(.+)$/.exec(line);
+      if (item) {
+        const value = clean(item[1]);
+        if (value) out.push(value);
+        continue;
+      }
+      if (/^\S/.test(line)) inList = false;
+    }
+  }
+  return [...new Set(out)];
+}
+
 export function markdownToBlocks(md: string): BlockItem[] {
   const lines = md.split("\n");
   const blocks: BlockItem[] = [];

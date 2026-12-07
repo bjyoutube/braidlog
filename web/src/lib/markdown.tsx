@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { isSafeUrl as isSafeMarkdownUrl } from "./safe-url";
 
 type Block =
   | { type: "heading"; level: number; text: string }
@@ -105,6 +106,14 @@ function parseBlocks(content: string): Block[] {
   return blocks;
 }
 
+/**
+ * M5: only http(s) (and mailto for links) or same-origin relative targets may become live URLs.
+ * `javascript:`, `data:`, `vbscript:` and friends render as plain text instead.
+ */
+function isSafeUrl(raw: string, opts?: { mailto?: boolean }): boolean {
+  return isSafeMarkdownUrl(raw, opts);
+}
+
 function renderInline(
   text: string,
   onWikiClick?: (title: string) => void,
@@ -135,32 +144,49 @@ function renderInline(
     } else if (tok.startsWith("![") && tok.endsWith(")")) {
       const mm = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(tok);
       if (mm) {
-        parts.push(
-          <img
-            key={k}
-            src={mm[2]}
-            alt={mm[1]}
-            loading="lazy"
-            className="my-1 inline-block max-h-64 max-w-full rounded-lg border"
-            style={{ borderColor: "var(--border)" }}
-          />,
-        );
+        if (isSafeUrl(mm[2])) {
+          parts.push(
+            <img
+              key={k}
+              src={mm[2]}
+              alt={mm[1]}
+              loading="lazy"
+              className="my-1 inline-block max-h-64 max-w-full rounded-lg border"
+              style={{ borderColor: "var(--border)" }}
+            />,
+          );
+        } else {
+          // Unsafe image target: show what was written, without fetching or executing it.
+          parts.push(
+            <span key={k} className="text-xs" style={{ color: "var(--muted)" }}>
+              {mm[1] || mm[2]}
+            </span>,
+          );
+        }
       }
     } else if (tok.startsWith("[") && tok.endsWith(")")) {
       const mm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
       if (mm) {
-        parts.push(
-          <a
-            key={k}
-            href={mm[2]}
-            target="_blank"
-            rel="noreferrer noopener"
-            className="font-medium underline underline-offset-2"
-            style={{ color: "var(--accent)" }}
-          >
-            {mm[1]}
-          </a>,
-        );
+        if (isSafeUrl(mm[2], { mailto: true })) {
+          parts.push(
+            <a
+              key={k}
+              href={mm[2]}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="font-medium underline underline-offset-2"
+              style={{ color: "var(--accent)" }}
+            >
+              {mm[1]}
+            </a>,
+          );
+        } else {
+          parts.push(
+            <span key={k} className="underline decoration-dotted underline-offset-2" style={{ color: "var(--muted)" }}>
+              {mm[1]}
+            </span>,
+          );
+        }
       }
     } else if (tok.startsWith("**") && tok.endsWith("**")) {
       parts.push(<strong key={k}>{tok.slice(2, -2)}</strong>);
@@ -289,7 +315,7 @@ export function MarkdownView({
               </div>
             );
           case "image":
-            return (
+            return isSafeUrl(block.src) ? (
               <img
                 key={i}
                 src={block.src}
@@ -298,6 +324,10 @@ export function MarkdownView({
                 className="max-h-[420px] max-w-full self-start rounded-lg border"
                 style={{ borderColor: "var(--border)" }}
               />
+            ) : (
+              <p key={i} className="text-xs" style={{ color: "var(--muted)" }}>
+                {block.alt || block.src}
+              </p>
             );
           case "hr":
             return <hr key={i} className="my-2" style={{ borderColor: "var(--border)" }} />;

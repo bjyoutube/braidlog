@@ -5,6 +5,7 @@ import {
   blocksToMarkdown,
   buildStoreZip,
   diffBlocks,
+  extractFrontmatterTags,
   extractHeadingsL1,
   extractSummaryL0,
   extractTags,
@@ -106,6 +107,10 @@ function isDemoPublicRead(method: string, path: string): boolean {
 
 /** Attachment upload limits & safe-key rules. */
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+/** Single-note body cap for `POST /ingest` (K3): 1 MiB of Markdown is plenty for a note. */
+const MAX_INGEST_BYTES = 1_048_576;
+/** `/api/files/<key>` references inside note markdown (used when purging attachments). */
+const FILE_REF_RE = /\/api(?:\/v1)?\/files\/([A-Za-z0-9._-]{1,200})/g;
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,200}$/;
 const INLINE_MIME = new Set([
   "image/png",
@@ -168,8 +173,9 @@ export function createSupernoteApp(deps: AppDeps) {
   async function syncWikilinkEdges(memoId: string, markdown: string): Promise<{ added: number; removed: number }> {
     const targets = new Set<string>();
     for (const title of extractWikilinks(markdown)) {
+      // K6: deterministic pick when several notes share a title (newest edit wins, id breaks ties).
       const target = await deps.storage.first<{ id: string }>(
-        "SELECT id FROM memos WHERE LOWER(title) = LOWER(?) AND status != 'trashed' LIMIT 1",
+        "SELECT id FROM memos WHERE LOWER(title) = LOWER(?) AND status != 'trashed' ORDER BY updated_at DESC, id ASC LIMIT 1",
         [title],
       );
       if (target && target.id !== memoId) targets.add(target.id);
@@ -198,6 +204,63 @@ export function createSupernoteApp(deps: AppDeps) {
       added++;
     }
     return { added, removed };
+  }
+
+  /**
+   * Inbound half of the wikilink graph: notes written before their target existed hold a
+   * `[[Later]]` link that resolved to nothing. When that target is created (or restored),
+   * re-sync each source note so the missing inbound edge appears.
+   */
+  async function syncInboundWikilinks(title: string, excludeId: string): Promise<number> {
+    const needle = `[[${title.trim()}`;
+    if (needle.length <= 2) return 0;
+    const sources = await deps.storage.query<{ id: string; content: string }>(
+      "SELECT id, content FROM memos WHERE status = 'normal' AND id != ? AND instr(lower(content), lower(?)) > 0",
+      [excludeId, needle],
+    );
+    let added = 0;
+    for (const src of sources) {
+      added += (await syncWikilinkEdges(src.id, src.content)).added;
+    }
+    return added;
+  }
+
+  /**
+   * A renamed target keeps its id, so edges survive, but sources that still say `[[Old Title]]`
+   * must be re-resolved (their old mention no longer resolves) and sources that already say
+   * `[[New Title]]` gain the edge.
+   */
+  async function syncRenamedWikilinks(memoId: string, newTitle: string): Promise<void> {
+    const linked = await deps.storage.query<{ src_id: string }>(
+      "SELECT src_id FROM edges WHERE dst_id = ? AND rel = 'wikilink'",
+      [memoId],
+    );
+    for (const edge of linked) {
+      const src = await deps.storage.first<{ id: string; content: string }>(
+        "SELECT id, content FROM memos WHERE id = ? AND status = 'normal'",
+        [edge.src_id],
+      );
+      if (src) await syncWikilinkEdges(src.id, src.content);
+    }
+    await syncInboundWikilinks(newTitle, memoId);
+  }
+
+  /**
+   * K1: hashtags are derived from the body, so deleting `#old` must drop it. Tags that were
+   * supplied explicitly (and never appeared as a hashtag) are the caller's, not the body's, so
+   * they are carried over.
+   */
+  function computeTags(prevTagsJson: string, prevContent: string, nextContent: string): string[] {
+    let prevTags: string[] = [];
+    try {
+      const parsed = JSON.parse(prevTagsJson || "[]") as unknown;
+      if (Array.isArray(parsed)) prevTags = parsed.filter((t): t is string => typeof t === "string");
+    } catch {
+      prevTags = [];
+    }
+    const prevHashtags = new Set(extractTags(prevContent));
+    const explicit = prevTags.filter((t) => !prevHashtags.has(t));
+    return [...new Set([...explicit, ...extractTags(nextContent)])];
   }
 
   /** Keep `ingest_hash` matching the current body after edits; never collide with another note's hash (unique index). */
@@ -417,6 +480,21 @@ export function createSupernoteApp(deps: AppDeps) {
       });
     });
 
+    // 3c. Attachment delete (admin only; the demo is read-only).
+    app.delete(`${prefix}/files/:key`, async (c) => {
+      const authErr = await authenticate(c, true);
+      if (authErr) return authErr;
+      const auth = c.get("auth");
+      if (auth.role !== "admin") return c.text("ERR|admin_required", 403);
+      const key = c.req.param("key") ?? "";
+      if (!SAFE_KEY.test(key) || key.includes("..")) return c.text("ERR|invalid_key", 400);
+      if (!deps.blob) return c.text("ERR|blob_not_configured", 501);
+      const obj = await deps.blob.get(key);
+      if (!obj) return c.text("ERR|file_not_found", 404);
+      await deps.blob.delete(key);
+      return c.json({ ok: true, key, deleted: 1 });
+    });
+
     // 2. Agent Guide
     app.get(`${prefix}/agent/guide`, (c) => c.text(AGENT_GUIDE));
 
@@ -425,7 +503,15 @@ export function createSupernoteApp(deps: AppDeps) {
       const authErr = await authenticate(c, true);
       if (authErr) return authErr;
       const auth = c.get("auth");
+      // K3: refuse oversized bodies before buffering/parsing them.
+      const declaredLen = Number(c.req.header("content-length") ?? "0");
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_INGEST_BYTES) {
+        return c.text("ERR|ingest_payload_too_large", 413);
+      }
       const rawBody = await c.req.text();
+      if (new TextEncoder().encode(rawBody).byteLength > MAX_INGEST_BYTES) {
+        return c.text("ERR|ingest_payload_too_large", 413);
+      }
       let content = "";
       let explicitTags: string[] = [];
       const actor = auth.agentId; // Always token-derived; never allow TOON/body actor spoofing
@@ -465,19 +551,36 @@ export function createSupernoteApp(deps: AppDeps) {
       }
 
       const ingestHash = await sha256Hex(cleanContent);
-      const existing = await deps.storage.first<{ id: string; version: number; status: string }>(
-        "SELECT id, version, status FROM memos WHERE ingest_hash = ?",
+      const existing = await deps.storage.first<{ id: string; version: number; status: string; content: string; tags_json: string }>(
+        "SELECT id, version, status, content, tags_json FROM memos WHERE ingest_hash = ?",
         [ingestHash],
       );
       if (existing) {
+        // K2: an identical body can still carry new explicit tags; merge them instead of
+        // returning a dedup hit that silently drops the caller's tags.
+        let tagsApplied = 0;
+        let mergedTags: string[] | null = null;
+        if (explicitTags.length > 0) {
+          const prevTags = JSON.parse(existing.tags_json || "[]") as string[];
+          mergedTags = [...new Set([...prevTags, ...explicitTags])];
+          if (mergedTags.length !== prevTags.length) {
+            await deps.storage.execute("UPDATE memos SET tags_json = ? WHERE id = ?", [JSON.stringify(mergedTags), existing.id]);
+            tagsApplied = 1;
+          }
+        }
+        const tagPatch = tagsApplied ? { tags_applied: 1 } : {};
         if (existing.status === "trashed") {
           await deps.storage.execute(
             "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
             [actor, new Date().toISOString(), existing.id],
           );
-          return c.json({ ok: true, id: existing.id, version: existing.version, dedup: 1, restored: 1 });
+          await syncWikilinkEdges(existing.id, existing.content).catch(() => ({ added: 0, removed: 0 }));
+          await syncInboundWikilinks(extractTitle(existing.content), existing.id).catch(() => 0);
+          return c.json({ ok: true, id: existing.id, version: existing.version, dedup: 1, restored: 1, ...tagPatch });
         }
-        return c.json({ ok: true, id: existing.id, version: existing.version, dedup: 1 });
+        // Keep the graph honest even when dedup short-circuits the insert.
+        await syncWikilinkEdges(existing.id, existing.content).catch(() => ({ added: 0, removed: 0 }));
+        return c.json({ ok: true, id: existing.id, version: existing.version, dedup: 1, ...tagPatch });
       }
 
       const id = crypto.randomUUID();
@@ -506,6 +609,8 @@ export function createSupernoteApp(deps: AppDeps) {
         await deps.vector.upsert(id, `${title}\n${summaryL0}\n${cleanContent.slice(0, 2000)}`, { title }).catch(() => {});
       }
       await syncWikilinkEdges(id, cleanContent);
+      // A source written before this note existed gains its inbound edge now.
+      await syncInboundWikilinks(title, id).catch(() => 0);
       return c.json({ ok: true, id, version: 1, dedup: 0 }, 201);
     });
 
@@ -682,9 +787,10 @@ export function createSupernoteApp(deps: AppDeps) {
       if (authErr) return authErr;
 
       const id = c.req.param("id");
-      const reason = c.req.query("reason");
       const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ?", [id]);
-      if (!row || (row.status === "trashed" && reason !== "delete")) {
+      // M1: trashed notes are never served by a read endpoint. (`?reason=delete` used to
+      // bypass this and leaked deleted notes to any reader.) Restore is the only way back.
+      if (!row || row.status === "trashed") {
         return c.text(errText("page_not_found", 404).body, 404);
       }
 
@@ -817,10 +923,10 @@ export function createSupernoteApp(deps: AppDeps) {
       }
 
       const nextContent = blocksToMarkdown(blocks);
+      const nextTitle = extractTitle(nextContent);
       const nextVersion = row.version + 1;
       const now = new Date().toISOString();
-      const prevTags: string[] = JSON.parse(row.tags_json || "[]");
-      const mergedTags = [...new Set([...prevTags, ...extractTags(nextContent)])];
+      const nextTags = computeTags(row.tags_json, row.content, nextContent);
       const nextHash = await resolveIngestHash(id, nextContent);
 
       const upd = await deps.storage.execute(
@@ -828,10 +934,10 @@ export function createSupernoteApp(deps: AppDeps) {
          WHERE id = ? AND version = ? AND status != 'trashed'`,
         [
           nextContent,
-          extractTitle(nextContent),
+          nextTitle,
           extractSummaryL0(nextContent),
           JSON.stringify(extractHeadingsL1(nextContent)),
-          JSON.stringify(mergedTags),
+          JSON.stringify(nextTags),
           nextVersion,
           auth.agentId,
           now,
@@ -848,6 +954,7 @@ export function createSupernoteApp(deps: AppDeps) {
         [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now],
       );
       await syncWikilinkEdges(id, nextContent);
+      if (nextTitle !== row.title) await syncRenamedWikilinks(id, nextTitle);
       if (deps.vector) {
         await deps.vector.upsert(id, `${extractTitle(nextContent)}\n${nextContent}`, { status: "normal" }).catch(() => {});
       }
@@ -878,10 +985,10 @@ export function createSupernoteApp(deps: AppDeps) {
       }
 
       const nextContent = stripFrontmatter(raw);
+      const nextTitle = extractTitle(nextContent);
       const nextVersion = row.version + 1;
       const now = new Date().toISOString();
-      const prevTags: string[] = JSON.parse(row.tags_json || "[]");
-      const mergedTags = [...new Set([...prevTags, ...extractTags(nextContent)])];
+      const nextTags = computeTags(row.tags_json, row.content, nextContent);
       const nextHash = await resolveIngestHash(id, nextContent);
 
       const upd = await deps.storage.execute(
@@ -889,10 +996,10 @@ export function createSupernoteApp(deps: AppDeps) {
          WHERE id = ? AND version = ? AND status != 'trashed'`,
         [
           nextContent,
-          extractTitle(nextContent),
+          nextTitle,
           extractSummaryL0(nextContent),
           JSON.stringify(extractHeadingsL1(nextContent)),
-          JSON.stringify(mergedTags),
+          JSON.stringify(nextTags),
           nextVersion,
           auth.agentId,
           now,
@@ -909,6 +1016,7 @@ export function createSupernoteApp(deps: AppDeps) {
         [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now],
       );
       await syncWikilinkEdges(id, nextContent);
+      if (nextTitle !== row.title) await syncRenamedWikilinks(id, nextTitle);
       if (deps.vector) {
         await deps.vector.upsert(id, `${extractTitle(nextContent)}\n${nextContent}`, { status: "normal" }).catch(() => {});
       }
@@ -926,8 +1034,11 @@ export function createSupernoteApp(deps: AppDeps) {
         if (auth.role !== "admin") {
           return c.text(errText("hard_delete_forbidden", 403).body, 403);
         }
-        const exists = await deps.storage.first<{ id: string }>("SELECT id FROM memos WHERE id = ?", [id]);
+        const exists = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ?", [id]);
         if (!exists) return c.text(errText("page_not_found", 404).body, 404);
+        // M4: remember which attachments this note pointed at before its body is gone.
+        const fileKeys = new Set<string>();
+        for (const m of exists.content.matchAll(FILE_REF_RE)) fileKeys.add(m[1]);
         await deps.storage.batch([
           { sql: "DELETE FROM memo_snapshots WHERE memo_id = ?", params: [id] },
           { sql: "DELETE FROM comments WHERE memo_id = ?", params: [id] },
@@ -935,7 +1046,24 @@ export function createSupernoteApp(deps: AppDeps) {
           { sql: "DELETE FROM memos WHERE id = ?", params: [id] },
         ]);
         if (deps.vector) await deps.vector.delete(id).catch(() => {});
-        return c.json({ ok: true, id, status: "purged" });
+        // Only purge blobs no other note still references (trashed notes count: they can come back).
+        let filesDeleted = 0;
+        if (deps.blob && fileKeys.size > 0) {
+          for (const key of fileKeys) {
+            const refs = await deps.storage.first<{ c: number }>(
+              "SELECT COUNT(*) AS c FROM memos WHERE instr(content, ?) > 0",
+              [key],
+            );
+            if ((refs?.c ?? 0) > 0) continue;
+            try {
+              await deps.blob.delete(key);
+              filesDeleted++;
+            } catch {
+              // a missing blob must not fail the purge
+            }
+          }
+        }
+        return c.json({ ok: true, id, status: "purged", files_deleted: filesDeleted });
       }
       const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
       if (!row) return c.text(errText("page_not_found", 404).body, 404);
@@ -967,6 +1095,8 @@ export function createSupernoteApp(deps: AppDeps) {
         "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
         [auth.agentId, now, id],
       );
+      await syncWikilinkEdges(id, row.content);
+      await syncInboundWikilinks(row.title, id).catch(() => 0);
       return c.json({ ok: true, id, status: "normal" });
     });
 
@@ -982,8 +1112,7 @@ export function createSupernoteApp(deps: AppDeps) {
       const nextTitle = extractTitle(clean);
       const nextL0 = extractSummaryL0(clean);
       const nextHeadings = JSON.stringify(extractHeadingsL1(clean));
-      const prevTags: string[] = JSON.parse(row.tags_json || "[]");
-      const nextTags = JSON.stringify([...new Set([...prevTags, ...extractTags(clean)])]);
+      const nextTags = JSON.stringify(computeTags(row.tags_json, row.content, clean));
 
       if (nextTitle === row.title && nextL0 === row.summary_l0 && nextHeadings === row.headings_json && nextTags === row.tags_json) {
         return c.json({ ok: true, id, version: row.version, unchanged: 1 });
@@ -1036,11 +1165,15 @@ export function createSupernoteApp(deps: AppDeps) {
       const asOf = c.req.query("as_of");
       const edges = asOf
         ? await deps.storage.query(
-            "SELECT * FROM edges WHERE (src_id = ? OR dst_id = ?) AND (valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)",
+            `SELECT e.* FROM edges e LEFT JOIN memos m ON m.id = e.dst_id
+             WHERE (e.src_id = ? OR e.dst_id = ?) AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_until IS NULL OR e.valid_until > ?)
+               AND (m.id IS NULL OR m.status != 'trashed')`,
             [id, id, asOf, asOf],
           )
         : await deps.storage.query(
-            "SELECT * FROM edges WHERE (src_id = ? OR dst_id = ?) AND valid_until IS NULL AND superseded_by IS NULL",
+            `SELECT e.* FROM edges e LEFT JOIN memos m ON m.id = e.dst_id
+             WHERE (e.src_id = ? OR e.dst_id = ?) AND e.valid_until IS NULL AND e.superseded_by IS NULL
+               AND (m.id IS NULL OR m.status != 'trashed')`,
             [id, id],
           );
       return c.json({ ok: true, id, edges });
@@ -1090,10 +1223,28 @@ export function createSupernoteApp(deps: AppDeps) {
       }
       if (!body || !Array.isArray(body.files)) return c.text(errText("invalid_import_payload", 400).body, 400);
       if (body.files.length > 200) return c.text(errText("import_too_many_files", 400).body, 400);
+      // Steering #2: reject a malformed edge list before a single memo is written, so a bad
+      // payload can never leave a half-imported batch behind.
+      if (body.edges !== undefined) {
+        if (!Array.isArray(body.edges)) return c.text(errText("invalid_graph_payload", 400).body, 400);
+        for (const e of body.edges) {
+          if (!e || typeof e !== "object" || Array.isArray(e)) {
+            return c.text(errText("invalid_graph_payload", 400).body, 400);
+          }
+          if (typeof e.src !== "string" || !e.src.trim() || typeof e.rel !== "string" || !e.rel.trim() || typeof e.dst !== "string" || !e.dst.trim()) {
+            return c.text(errText("invalid_graph_payload", 400).body, 400);
+          }
+          if (e.cardinality !== undefined && e.cardinality !== "single" && e.cardinality !== "multi") {
+            return c.text(errText("invalid_graph_payload", 400).body, 400);
+          }
+        }
+      }
 
       let imported = 0;
       let skipped = 0;
+      let restored = 0;
       const wikilinkSources: Array<{ id: string; markdown: string }> = [];
+      const vectorTargets: Array<{ id: string; title: string; body: string }> = [];
       const now = new Date().toISOString();
       let totalBytes = 0;
       const enc = new TextEncoder();
@@ -1108,6 +1259,9 @@ export function createSupernoteApp(deps: AppDeps) {
         comments: Array<{ id: string; content: string; author: string; created_at: string; updated_at: string }>;
       }> = [];
       for (const f of body.files) {
+        if (!f || typeof f !== "object" || Array.isArray(f)) {
+          return c.text(errText("invalid_import_file", 400).body, 400);
+        }
         if (typeof f.path !== "string" || typeof f.content !== "string" || !f.path) {
           return c.text(errText("invalid_import_file", 400).body, 400);
         }
@@ -1140,7 +1294,11 @@ export function createSupernoteApp(deps: AppDeps) {
             }
           }
         }
-        const tags = [...new Set([...(Array.isArray(f.tags) ? f.tags.filter((t) => typeof t === "string") : []), ...extractTags(clean)])];
+        const tags = [...new Set([
+          ...(Array.isArray(f.tags) ? f.tags.filter((t) => typeof t === "string") : []),
+          ...extractFrontmatterTags(f.content),
+          ...extractTags(clean),
+        ])];
         const comments = preserveMeta && Array.isArray(f.comments)
           ? f.comments
               .filter((cm) => cm && typeof cm.content === "string" && cm.content.trim())
@@ -1164,27 +1322,47 @@ export function createSupernoteApp(deps: AppDeps) {
         });
       }
       for (const item of validated) {
-        const exists = await deps.storage.first("SELECT id FROM memos WHERE ingest_hash = ? OR id = ?", [item.hash, item.id]);
+        const exists = await deps.storage.first<{ id: string; status: string }>(
+          "SELECT id, status FROM memos WHERE ingest_hash = ? OR id = ?",
+          [item.hash, item.id],
+        );
         if (exists) {
+          if (exists.status === "trashed") {
+            // M4: importing an identical note that sits in the trash restores it.
+            await deps.storage.execute(
+              "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
+              [item.actor, now, exists.id],
+            );
+            restored++;
+            wikilinkSources.push({ id: exists.id, markdown: item.clean });
+            vectorTargets.push({ id: exists.id, title: extractTitle(item.clean), body: item.clean });
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+        try {
+          await deps.storage.execute(
+            `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'normal', ?, ?, ?)`,
+            [
+              item.id,
+              item.clean,
+              extractTitle(item.clean),
+              extractSummaryL0(item.clean),
+              JSON.stringify(extractHeadingsL1(item.clean)),
+              JSON.stringify(item.tags),
+              item.actor,
+              item.hash,
+              item.createdAt,
+              item.updatedAt,
+            ],
+          );
+        } catch {
+          // K5: a UNIQUE/constraint race skips this file instead of failing the whole batch.
           skipped++;
           continue;
         }
-        await deps.storage.execute(
-          `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'normal', ?, ?, ?)`,
-          [
-            item.id,
-            item.clean,
-            extractTitle(item.clean),
-            extractSummaryL0(item.clean),
-            JSON.stringify(extractHeadingsL1(item.clean)),
-            JSON.stringify(item.tags),
-            item.actor,
-            item.hash,
-            item.createdAt,
-            item.updatedAt,
-          ],
-        );
         for (const cm of item.comments) {
           await deps.storage.execute(
             "INSERT OR IGNORE INTO comments (id, memo_id, content, author, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1193,12 +1371,23 @@ export function createSupernoteApp(deps: AppDeps) {
         }
         imported++;
         wikilinkSources.push({ id: item.id, markdown: item.clean });
+        vectorTargets.push({ id: item.id, title: extractTitle(item.clean), body: item.clean });
+      }
+      // M4: imported notes join the vector index like REST/MCP ingests do.
+      if (deps.vector) {
+        for (const target of vectorTargets) {
+          await deps.vector.upsert(target.id, `${target.title}\n${target.body.slice(0, 2000)}`, { title: target.title }).catch(() => {});
+        }
       }
       // P2-8 Wikilink auto-graph (second pass so links inside the same import resolve too).
       let wikilinksMatched = 0;
       for (const src of wikilinkSources) {
         const synced = await syncWikilinkEdges(src.id, src.markdown);
         wikilinksMatched += synced.added;
+      }
+      // Steering #1: notes that already said [[Title]] before this import get their inbound edge.
+      for (const src of wikilinkSources) {
+        await syncInboundWikilinks(extractTitle(src.markdown), src.id).catch(() => 0);
       }
       let edgesImported = 0;
       if (auth.role === "admin" && Array.isArray(body.edges)) {
@@ -1216,21 +1405,38 @@ export function createSupernoteApp(deps: AppDeps) {
           edgesImported++;
         }
       }
-      return c.json({ ok: true, imported, skipped, edges_imported: edgesImported, wikilink_edges: wikilinksMatched });
+      return c.json({ ok: true, imported, skipped, restored, edges_imported: edgesImported, wikilink_edges: wikilinksMatched });
     });
 
     // 12. Obsidian ZIP Export
     app.get(`${prefix}/export/obsidian`, async (c) => {
       const authErr = await authenticate(c, false);
       if (authErr) return authErr;
-      const rows = await deps.storage.query<MemoRow>("SELECT id, title, content, created_at FROM memos WHERE status = 'normal'");
-      const enc = new TextEncoder();
-      const zip = buildStoreZip(
-        rows.map((r, i) => ({
-          name: `${String(i + 1).padStart(3, "0")}-${r.title.replace(/[/\\:*?"<>|]/g, "_").slice(0, 40) || r.id}.md`,
-          data: enc.encode(r.content),
-        })),
+      const rows = await deps.storage.query<MemoRow>(
+        "SELECT id, title, content, tags_json, created_at, updated_at FROM memos WHERE status = 'normal' ORDER BY updated_at DESC, id ASC",
       );
+      const enc = new TextEncoder();
+      const usedNames = new Map<string, number>();
+      const files = rows.map((r) => {
+        // `[[Title]]` resolves by file name in Obsidian, so the name must be the bare title.
+        // Slice by code point (emoji-safe) and only number real title collisions.
+        const base = [...r.title.replace(/[/\\:*?"<>|]/g, "_").replace(/[\r\n\t]+/g, " ")].slice(0, 40).join("").trim() || r.id;
+        const dedupeKey = base.toLowerCase();
+        const seen = (usedNames.get(dedupeKey) ?? 0) + 1;
+        usedNames.set(dedupeKey, seen);
+        const name = seen === 1 ? base : `${base} (${seen})`;
+        // Frontmatter keeps tags alive across an Obsidian round trip (export -> import).
+        let tags: string[] = [];
+        try {
+          const parsed = JSON.parse(r.tags_json || "[]") as unknown;
+          if (Array.isArray(parsed)) tags = parsed.filter((t): t is string => typeof t === "string");
+        } catch {
+          tags = [];
+        }
+        const frontmatter = tags.length > 0 ? `---\ntags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]\n---\n\n` : "";
+        return { name: `${name}.md`, data: enc.encode(frontmatter + r.content) };
+      });
+      const zip = buildStoreZip(files);
       return new Response(zip, {
         status: 200,
         headers: {
@@ -1271,28 +1477,50 @@ export function createSupernoteApp(deps: AppDeps) {
       if (new TextEncoder().encode(rawMcp).byteLength > 1_048_576) {
         return c.text("ERR|mcp_payload_too_large", 413);
       }
-      let rpc: { id?: unknown; method?: string; params?: Record<string, unknown> } | null = null;
+      let parsed: unknown;
       try {
-        rpc = JSON.parse(rawMcp);
+        parsed = JSON.parse(rawMcp);
       } catch {
-        rpc = null;
+        // K4: an unparseable body is a JSON-RPC Parse error (-32700), distinct from Invalid Request.
+        return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
       }
-      if (!rpc || !rpc.method) return c.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
-
-      if (rpc.method.startsWith("notifications/")) {
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return c.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
+      }
+      const rpc = parsed as { id?: unknown; method?: unknown; params?: unknown };
+      const rawId = rpc.id;
+      if (rawId !== undefined && rawId !== null && typeof rawId !== "string" && typeof rawId !== "number") {
+        return c.json(
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: id must be a string, number or null" } },
+          400,
+        );
+      }
+      const rpcId: string | number | null = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+      if (typeof rpc.method !== "string" || rpc.method.trim() === "") {
+        return c.json(
+          { jsonrpc: "2.0", id: rpcId, error: { code: -32600, message: "Invalid Request: method must be a non-empty string" } },
+          400,
+        );
+      }
+      const method = rpc.method;
+      // A request with no id, or a notifications/* method, is a notification: 202 with no body.
+      if (rawId === undefined || method.startsWith("notifications/")) {
         return c.body(null, 202);
       }
-      if (rpc.method === "initialize") {
+      const rpcError = (code: number, message: string, status: 400 | 403 | 404, errCode?: string) =>
+        c.json({ jsonrpc: "2.0", id: rpcId, error: { code, message, ...(errCode ? { data: `ERR|${errCode}` } : {}) } }, status);
+
+      if (method === "initialize") {
         return c.json({
           jsonrpc: "2.0",
-          id: rpc.id,
+          id: rpcId,
           result: { protocolVersion: "2025-03-26", serverInfo: { name: "braidlog", version: "2.0.0" }, capabilities: { tools: {} } },
         });
       }
-      if (rpc.method === "tools/list") {
+      if (method === "tools/list") {
         return c.json({
           jsonrpc: "2.0",
-          id: rpc.id,
+          id: rpcId,
           result: {
             tools: [
               { name: "query_notes", description: "Search notes with L0 summaries", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
@@ -1302,52 +1530,77 @@ export function createSupernoteApp(deps: AppDeps) {
           },
         });
       }
-      if (rpc.method === "tools/call") {
-        const name = String(rpc.params?.name ?? "");
-        const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+      if (method === "tools/call") {
+        const params = (rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params) ? rpc.params : {}) as Record<string, unknown>;
+        const name = String(params.name ?? "");
+        const rawArgs = params.arguments;
+        const args = (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>;
         if (name === "query_notes") {
           const q = String(args.q ?? "");
           const rows = await deps.storage.query(
             "SELECT id, title, summary_l0 FROM memos WHERE status = 'normal' AND instr(lower(content), lower(?)) > 0 LIMIT 10",
             [q],
           );
-          return c.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify(rows) }] } });
+          return c.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text: JSON.stringify(rows) }] } });
         }
         if (name === "read_note") {
           const row = await deps.storage.first("SELECT id, title, content, version FROM memos WHERE id = ? AND status = 'normal'", [String(args.id ?? "")]);
-          if (!row) {
-            return c.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32004, message: "Note not found" } }, 404);
-          }
-          return c.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify(row) }] } });
+          if (!row) return rpcError(-32004, "Note not found", 404);
+          return c.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text: JSON.stringify(row) }] } });
         }
         if (name === "ingest_note") {
           const auth = c.get("auth");
-          if (deps.readOnlyDemo) {
-            return c.text(errText("demo_read_only", 403).body, 403);
-          }
-          if (auth.role === "read") {
-            return c.text(errText("forbidden_read_only_token", 403).body, 403);
-          }
+          if (deps.readOnlyDemo) return rpcError(-32003, "Read-only demo: writes are disabled", 403, "demo_read_only");
+          if (auth.role === "read") return rpcError(-32003, "Read-only token cannot create notes", 403, "forbidden_read_only_token");
           const content = stripFrontmatter(String(args.content ?? ""));
-          if (!content) {
-            return c.text(errText("empty_content", 400).body, 400);
-          }
+          if (!content) return rpcError(-32602, "Empty content", 400, "empty_content");
           const hash = await sha256Hex(content);
-          const existing = await deps.storage.first<{ id: string }>("SELECT id FROM memos WHERE ingest_hash = ?", [hash]);
+          const existing = await deps.storage.first<{ id: string; version: number; status: string }>(
+            "SELECT id, version, status FROM memos WHERE ingest_hash = ?",
+            [hash],
+          );
           if (existing) {
-            return c.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, id: existing.id, dedup: 1 }) }] } });
+            const text = async (body: Record<string, unknown>) =>
+              c.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text: JSON.stringify(body) }] } });
+            if (existing.status === "trashed") {
+              // M2: dedup must restore a trashed note exactly like REST POST /ingest.
+              await deps.storage.execute(
+                "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
+                [auth.agentId, new Date().toISOString(), existing.id],
+              );
+              await syncWikilinkEdges(existing.id, content).catch(() => ({ added: 0, removed: 0 }));
+              await syncInboundWikilinks(extractTitle(content), existing.id).catch(() => 0);
+              return text({ ok: true, id: existing.id, version: existing.version, dedup: 1, restored: 1 });
+            }
+            await syncWikilinkEdges(existing.id, content).catch(() => ({ added: 0, removed: 0 }));
+            return text({ ok: true, id: existing.id, version: existing.version, dedup: 1 });
           }
           const id = crypto.randomUUID();
           const now = new Date().toISOString();
-          await deps.storage.execute(
-            "INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'normal', ?, ?, ?)",
-            [id, content, extractTitle(content), extractSummaryL0(content), JSON.stringify(extractHeadingsL1(content)), JSON.stringify(extractTags(content)), auth.agentId, hash, now, now],
-          );
-          return c.json({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, id, actor: auth.agentId }) }] } });
+          const title = extractTitle(content);
+          try {
+            await deps.storage.execute(
+              "INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'normal', ?, ?, ?)",
+              [id, content, title, extractSummaryL0(content), JSON.stringify(extractHeadingsL1(content)), JSON.stringify(extractTags(content)), auth.agentId, hash, now, now],
+            );
+          } catch {
+            const race = await deps.storage.first<{ id: string; version: number }>("SELECT id, version FROM memos WHERE ingest_hash = ?", [hash]);
+            if (race) {
+              return c.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, id: race.id, version: race.version, dedup: 1 }) }] } });
+            }
+            return rpcError(-32603, "Could not create the note", 400, "ingest_failed");
+          }
+          // M2: a new MCP note gets the same vector + wikilink work as a REST ingest.
+          if (deps.vector) {
+            await deps.vector.upsert(id, `${title}\n${extractSummaryL0(content)}\n${content.slice(0, 2000)}`, { title }).catch(() => {});
+          }
+          await syncWikilinkEdges(id, content).catch(() => ({ added: 0, removed: 0 }));
+          await syncInboundWikilinks(title, id).catch(() => 0);
+          return c.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, id, version: 1, dedup: 0, actor: auth.agentId }) }] } });
         }
-        return c.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32602, message: `Unknown tool: ${name}` } }, 400);
+        return rpcError(-32602, `Unknown tool: ${name}`, 400);
       }
-      return c.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "Method not found" } }, 404);
+      return rpcError(-32601, "Method not found", 404);
     });
   }
 
@@ -1436,12 +1689,12 @@ export function createSupernoteApp(deps: AppDeps) {
           summary: "Full markdown replace with optimistic locking (`expected_version`) and wikilink graph auto-sync",
           responses: { "200": { description: "Updated" }, "409": { description: "Version conflict" } },
         },
-        delete: { summary: "Soft delete or admin hard delete (?hard=true)", responses: { "200": { description: "Deleted" } } },
+        delete: { summary: "Soft delete or admin hard delete (?hard=true; purges unreferenced attachments)", responses: { "200": { description: "Deleted" } } },
       },
       "/api/v1/pages/{id}/blocks": { patch: { summary: "Optimistic-locked block patch (auto-syncs [[wikilink]] edges)", responses: { "200": { description: "Updated" }, "409": { description: "Version conflict" } } } },
       "/api/v1/pages/{id}/restore": { post: { summary: "Restore soft-deleted note", responses: { "200": { description: "Restored" } } } },
       "/api/v1/pages/{id}/reindex": { post: { summary: "Recompute hash/outline/vector index", responses: { "200": { description: "Reindexed" } } } },
-      "/api/v1/ingest": { post: { summary: "Create note from Markdown or TOON (auto-syncs [[wikilink]] edges)", responses: { "201": { description: "Created" } } } },
+      "/api/v1/ingest": { post: { summary: "Create note from Markdown or TOON (auto-syncs [[wikilink]] edges; body capped at 1 MiB -> 413)", responses: { "201": { description: "Created" }, "413": { description: "Payload too large" } } } },
       "/api/v1/files": {
         post: {
           summary: "Upload attachment (multipart field `file`, max 10 MB) — write token required",
@@ -1452,6 +1705,10 @@ export function createSupernoteApp(deps: AppDeps) {
         get: {
           summary: "Serve attachment bytes (immutable cache; safe inline types)",
           responses: { "200": { description: "File bytes" }, "404": { description: "Not found" } },
+        },
+        delete: {
+          summary: "Delete an attachment (admin only; 403 otherwise)",
+          responses: { "200": { description: "Deleted" }, "403": { description: "Admin role required" }, "404": { description: "Not found" } },
         },
       },
       "/api/v1/import": { post: { summary: "Bulk import Markdown/Obsidian notes, temporal edges & [[wikilink]] auto-edges", responses: { "200": { description: "Imported" } } } },

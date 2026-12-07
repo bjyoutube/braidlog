@@ -163,6 +163,8 @@ const env = {
   BUILD_SHA: "local-demo",
   READ_ONLY_DEMO: writable ? "false" : "true",
   BOOTSTRAP_TOKEN: writable ? process.env.BOOTSTRAP_TOKEN ?? "dev-token-change-me" : process.env.BOOTSTRAP_TOKEN ?? "",
+  // C1: the web UI sends this token in demo mode; node.ts registers it as a read identity.
+  BOOTSTRAP_READ_TOKEN: process.env.BOOTSTRAP_READ_TOKEN ?? "demo-public-readonly",
   NODE_NO_WARNINGS: "1",
 };
 const server = spawn(process.execPath, [join(root, "dist", "node.js")], { cwd: root, stdio: "inherit", env });

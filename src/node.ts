@@ -26,11 +26,18 @@ if (!token && !readOnlyDemo) {
   console.warn(`BOOTSTRAP_TOKEN not set; generated ephemeral admin token: ${token}`);
 }
 
+// C1: mirror worker.ts — the read-only public token the web UI sends in demo mode
+// (`Authorization: Bearer demo-public-readonly`) must resolve to a read identity here too.
+const bootstrapTokens: Record<string, { agentId: string; role: "read" | "write" | "admin" }> = {};
+if (token) bootstrapTokens[token] = { agentId: "owner-node", role: "admin" };
+const readToken = process.env.BOOTSTRAP_READ_TOKEN?.trim();
+if (readToken) bootstrapTokens[readToken] = { agentId: "demo-visitor", role: "read" };
+
 const dataDir = process.env.DATA_DIR ?? "./data";
 const app = createSupernoteApp({
   storage,
   blob: new LocalFsBlobAdapter(dataDir),
-  bootstrapTokens: token ? { [token]: { agentId: "owner-node", role: "admin" } } : undefined,
+  bootstrapTokens: Object.keys(bootstrapTokens).length > 0 ? bootstrapTokens : undefined,
   buildSha: process.env.BUILD_SHA ?? "node-local",
   readOnlyDemo,
 });
