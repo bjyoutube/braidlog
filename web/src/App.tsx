@@ -2617,7 +2617,7 @@ export function App() {
                       </button>
                     ) : null}
                   </div>
-                  <div className="flex shrink-0 flex-nowrap items-center justify-start gap-1">
+                  <div className="flex shrink-0 flex-nowrap items-center justify-start gap-1.5">
                     {/* 상태: 핀 · 보관 — 배지 대신 버튼 자체가 활성 상태를 보여준다 */}
                     <button
                       type="button"
