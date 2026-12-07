@@ -369,8 +369,9 @@ async function readFormDataCapped(
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' data: https://fonts.gstatic.com",
+  // themes.css imports Pretendard from jsDelivr and Commissioner/JetBrains Mono from Google Fonts.
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net",
+  "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net",
   "img-src 'self' data: https: blob:",
   "media-src 'self' https: blob:",
   "connect-src 'self'",

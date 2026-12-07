@@ -69,7 +69,7 @@ for (const content of notes) {
       body: JSON.stringify({ content, ...(layout?.folder ? { folder: layout.folder } : {}) }),
     });
     console.log("ingest:", title, created);
-    const createdId = created ? (JSON.parse(created).id as string | undefined) : undefined;
+    const createdId = created ? JSON.parse(created).id : undefined;
     if (createdId && layout) await applyLayout(createdId, title, layout);
     continue;
   }

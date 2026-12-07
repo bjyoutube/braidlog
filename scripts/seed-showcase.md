@@ -30,12 +30,12 @@ Search returns compact L0 summaries instead of full documents, and page reads ar
 
 | Read mode | Payload | Use case |
 | --- | --- | --- |
-| Search L0 (3 notes) | **1,293 B** | quick triage before opening anything |
-| Search L0 (10 notes) | **4,143 B** | scan the whole workspace |
+| Search L0 (3 notes) | **1,454 B** | quick triage before opening anything |
+| Search L0 (10 notes) | **4,589 B** | scan the whole workspace |
 | Summary view (10 notes) | **3,441 B** | title + L0 for a whole feed |
 | L1 outline | **2,972 B** | headings only, for planning |
-| Full body | **6,243 B** | deep read of one note |
-| `?format=toon` | **283 B** | compact pipe format for agent-to-agent hops |
+| Full body | **6,913 B** | deep read of one note |
+| `?format=toon` | **2,823 B** | the same 10 rows as 4,589 B of JSON — compact pipe format for agent-to-agent hops |
 | `?since_version=<N>` | **changed blocks only** | poll a note you already hold |
 
 Every full read carries an `ETag`; an unchanged note answers `304 Not Modified` with zero body bytes. Once you hold a note, ask for `?since_version=<your version>` and the server returns `mode: "diff"` with `changed_blocks`, `removed_block_ids` and `unchanged_count` instead of the whole body (no snapshot for that version → the full read plus `diff_fallback: "snapshot_not_found"`).
