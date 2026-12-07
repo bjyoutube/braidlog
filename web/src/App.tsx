@@ -1,7 +1,6 @@
 import {
   Activity,
   Archive,
-  ArchiveRestore,
   ArrowLeft,
   BarChart3,
   Bold,
@@ -30,7 +29,6 @@ import {
   Palette,
   Pencil,
   Pin,
-  PinOff,
   RotateCcw,
   Search,
   Send,
@@ -2618,18 +2616,9 @@ export function App() {
                         <Folder className="size-3" /> {detail.folder}
                       </button>
                     ) : null}
-                    {detail.pinned && (
-                      <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}>
-                        <Pin className="size-3" /> {t("note.pinned")}
-                      </span>
-                    )}
-                    {detail.status === "archived" && (
-                      <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--surface-2)" }}>
-                        <Archive className="size-3" /> {t("note.archived")}
-                      </span>
-                    )}
                   </div>
-                  <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+                  <div className="flex shrink-0 flex-nowrap items-center justify-start gap-1">
+                    {/* 상태: 핀 · 보관 — 배지 대신 버튼 자체가 활성 상태를 보여준다 */}
                     <button
                       type="button"
                       onClick={() => void setMemoFlag("pinned")}
@@ -2637,29 +2626,39 @@ export function App() {
                       aria-pressed={detail.pinned}
                       aria-label={detail.pinned ? t("note.unpin") : t("note.pin")}
                       title={detail.pinned ? t("note.unpin") : t("note.pin")}
-                      className="stitch-btn h-9 w-9 justify-center p-0 disabled:cursor-not-allowed disabled:opacity-45"
-                      style={{ backgroundColor: "var(--surface-2)", color: detail.pinned ? "var(--accent)" : undefined }}
+                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      style={
+                        detail.pinned
+                          ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
+                          : { color: "var(--muted)" }
+                      }
                     >
-                      {detail.pinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
+                      {detail.pinned ? <Pin className="size-4" fill="currentColor" /> : <Pin className="size-4" />}
                     </button>
                     <button
                       type="button"
                       onClick={() => void setMemoFlag("status")}
                       disabled={demoMode}
+                      aria-pressed={detail.status === "archived"}
                       aria-label={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
                       title={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
-                      className="stitch-btn h-9 w-9 justify-center p-0 disabled:cursor-not-allowed disabled:opacity-45"
-                      style={{ backgroundColor: "var(--surface-2)" }}
+                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      style={
+                        detail.status === "archived"
+                          ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
+                          : { color: "var(--muted)" }
+                      }
                     >
-                      {detail.status === "archived" ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
+                      <Archive className="size-4" fill={detail.status === "archived" ? "currentColor" : "none"} />
                     </button>
+                    <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border)]" />
                     <button
                       type="button"
                       onClick={() => void openHistory()}
                       aria-label={t("history.title")}
                       title={t("history.title")}
-                      className="stitch-btn h-9 w-9 justify-center p-0"
-                      style={{ backgroundColor: "var(--surface-2)" }}
+                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
+                      style={{ color: "var(--muted)" }}
                     >
                       <History className="size-4" />
                     </button>
@@ -2672,8 +2671,8 @@ export function App() {
                       }}
                       aria-label={copied ? t("note.copied") : t("note.copy")}
                       title={copied ? t("note.copied") : t("note.copy")}
-                      className="stitch-btn h-9 w-9 justify-center p-0"
-                      style={{ backgroundColor: "var(--surface-2)" }}
+                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
+                      style={{ color: "var(--muted)" }}
                     >
                       {copied ? <Check className="size-4 text-emerald-400" /> : <Copy className="size-4" />}
                     </button>
@@ -2689,19 +2688,20 @@ export function App() {
                       disabled={demoMode}
                       aria-label={t("note.edit")}
                       title={demoMode ? t("note.editDemoNote") : t("note.edit")}
-                      className="stitch-btn h-9 w-9 justify-center p-0 disabled:cursor-not-allowed disabled:opacity-45"
-                      style={{ backgroundColor: "var(--surface-2)" }}
+                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      style={{ color: "var(--muted)" }}
                     >
                       <Pencil className="size-4" />
                     </button>
+                    <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border)]" />
                     <button
                       type="button"
                       onClick={handleInsight}
                       disabled={demoMode || insightLoading}
                       aria-label={t("note.insightRun")}
                       title={demoMode ? t("note.insightDemoNote") : t("note.insightRun")}
-                      className="stitch-btn h-9 w-9 justify-center p-0 text-white disabled:opacity-50"
-                      style={{ backgroundColor: "var(--accent)" }}
+                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--accent-soft)] disabled:opacity-50 disabled:hover:bg-transparent"
+                      style={{ color: "var(--accent)" }}
                     >
                       <Sparkles className="size-4" />
                     </button>
@@ -2711,8 +2711,7 @@ export function App() {
                       disabled={demoMode}
                       aria-label={t("note.delete")}
                       title={demoMode ? t("note.deleteDemoNote") : t("note.delete")}
-                      className="stitch-btn h-9 w-9 justify-center p-0 text-red-500 disabled:cursor-not-allowed disabled:opacity-45"
-                      style={{ backgroundColor: "var(--surface-2)" }}
+                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 text-red-500 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                     >
                       <Trash2 className="size-4" />
                     </button>
