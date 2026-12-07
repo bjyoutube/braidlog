@@ -1500,7 +1500,7 @@ export function App() {
       return (
         <div key={path} className="flex flex-col">
           <div
-            className={`flex min-h-[32px] items-center gap-1 rounded-lg pr-1 ${active ? "stitch-accent-soft" : "hover:bg-white/5"}`}
+            className={`flex min-h-[28px] items-center gap-1 rounded-lg pr-1 ${active ? "stitch-accent-soft" : "hover:bg-white/5"}`}
             style={{ paddingLeft: 6 + depth * 12 }}
           >
             <button
@@ -1538,451 +1538,456 @@ export function App() {
     });
 
   const sidebar = (onClose?: () => void) => (
-    <>
-      <div className="mb-2 flex items-center gap-2 px-2">
-        <img src="/logo.png" alt="" width={24} height={24} className="size-6 shrink-0 rounded-md" />
-        <span className="text-[13px] font-bold tracking-wide">{t("app.title")}</span>
-      </div>
-      <div className="relative mb-3 flex items-center justify-between gap-2 px-1">
-        <button
-          type="button"
-          aria-expanded={accountMenuOpen}
-          onClick={() => {
-            setAccountMenuOpen((v) => !v);
-            setAccountSub("none");
-          }}
-          className="flex min-w-0 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-white/5"
-        >
-          <span
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[12px] font-bold"
-            style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}
-            aria-hidden="true"
-          >
-            H
-          </span>
-          <span className="flex min-w-0 flex-col leading-tight">
-            <span className="flex items-center gap-1 text-[13px] font-bold tracking-wide">
-              {t("sidebar.owner")}
-              <ChevronDown className={`size-3.5 opacity-60 transition-transform ${accountMenuOpen ? "rotate-180" : ""}`} />
-            </span>
-            <span className="truncate text-xs" style={{ color: "var(--muted)" }}>
-              {t("app.subtitle")}
-            </span>
-          </span>
-        </button>
-        {onClose && (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="shrink-0">
+        <div className="mb-2 flex items-center gap-2 px-2">
+          <img src="/logo.png" alt="" width={24} height={24} className="size-6 shrink-0 rounded-md" />
+          <span className="text-[13px] font-bold tracking-wide">{t("app.title")}</span>
+        </div>
+        <div className="relative mb-2.5 flex items-center justify-between gap-2 px-1">
           <button
             type="button"
-            aria-label="Close menu"
-            onClick={onClose}
-            className="stitch-btn h-9 w-9 hover:opacity-80"
+            aria-expanded={accountMenuOpen}
+            onClick={() => {
+              setAccountMenuOpen((v) => !v);
+              setAccountSub("none");
+            }}
+            className="flex min-w-0 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-white/5"
           >
-            <X className="size-5" />
-          </button>
-        )}
-
-        {accountMenuOpen && (
-          <>
-            <div
-              className="fixed inset-0 z-40"
-              onClick={() => {
-                setAccountMenuOpen(false);
-                setAccountSub("none");
-              }}
+            <span
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[12px] font-bold"
+              style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}
               aria-hidden="true"
-            />
-            <div
-              role="menu"
-              className="absolute left-0 right-0 top-full z-50 mt-2 overflow-hidden rounded-2xl border shadow-2xl"
-              style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             >
-              <div className="flex items-center gap-3 border-b px-4 py-3.5" style={{ borderColor: "var(--border)" }}>
-                <span
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold"
-                  style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}
-                >
-                  H
-                </span>
-                <div className="min-w-0">
-                  <div className="text-sm font-bold">{t("sidebar.owner")}</div>
-                  <div className="truncate text-xs" style={{ color: "var(--muted)" }}>
-                    {t("app.subtitle")}
+              H
+            </span>
+            <span className="flex min-w-0 flex-col leading-tight">
+              <span className="flex items-center gap-1 text-[13px] font-bold tracking-wide">
+                {t("sidebar.owner")}
+                <ChevronDown className={`size-3.5 opacity-60 transition-transform ${accountMenuOpen ? "rotate-180" : ""}`} />
+              </span>
+              <span className="truncate text-xs" style={{ color: "var(--muted)" }}>
+                {t("app.subtitle")}
+              </span>
+            </span>
+          </button>
+          {onClose && (
+            <button
+              type="button"
+              aria-label="Close menu"
+              onClick={onClose}
+              className="stitch-btn h-9 w-9 hover:opacity-80"
+            >
+              <X className="size-5" />
+            </button>
+          )}
+
+          {accountMenuOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-40"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setAccountSub("none");
+                }}
+                aria-hidden="true"
+              />
+              <div
+                role="menu"
+                className="absolute left-0 right-0 top-full z-50 mt-2 overflow-hidden rounded-2xl border shadow-2xl"
+                style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                <div className="flex items-center gap-3 border-b px-4 py-3.5" style={{ borderColor: "var(--border)" }}>
+                  <span
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold"
+                    style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}
+                  >
+                    H
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold">{t("sidebar.owner")}</div>
+                    <div className="truncate text-xs" style={{ color: "var(--muted)" }}>
+                      {t("app.subtitle")}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="flex flex-col p-1.5 text-[13px]">
-                <button
-                  type="button"
-                  onClick={() => setAccountSub((s) => (s === "token" ? "none" : "token"))}
-                  className="flex h-10 items-center justify-between rounded-xl px-3 hover:bg-white/5"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <KeyRound className="size-4 opacity-75" />
-                    {t("token.label")}
-                  </span>
-                  <ChevronRight className={`size-4 opacity-60 transition-transform ${accountSub === "token" ? "rotate-90" : ""}`} />
-                </button>
-                {accountSub === "token" && (
-                  <div className="px-2 pb-2 pt-1">
-                    <input
-                      type="password"
-                      aria-label={t("token.label")}
-                      value={token}
-                      onChange={(e) => {
-                        setToken(e.target.value);
-                        localStorage.setItem("sn2.token", e.target.value);
-                      }}
-                      placeholder={t("token.placeholder")}
-                      className="h-9 w-full rounded-lg border px-2.5 text-xs outline-none"
-                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
-                    />
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setAccountSub((s) => (s === "theme" ? "none" : "theme"))}
-                  className="flex h-10 items-center justify-between rounded-xl px-3 hover:bg-white/5"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Palette className="size-4 opacity-75" />
-                    {t("theme.label")}
-                  </span>
-                  <span className="flex items-center gap-1 text-xs" style={{ color: "var(--muted)" }}>
-                    {THEMES.find((th) => th.id === theme)?.[locale === "ko" ? "ko" : "en"] ?? theme}
-                    <ChevronRight className={`size-4 opacity-60 transition-transform ${accountSub === "theme" ? "rotate-90" : ""}`} />
-                  </span>
-                </button>
-                {accountSub === "theme" && (
-                  <div className="mx-2 mb-1.5 flex flex-col gap-0.5 rounded-xl border p-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}>
-                    {THEMES.map((th) => (
-                      <button
-                        key={th.id}
-                        type="button"
-                        onClick={() => setTheme(th.id)}
-                        className={`flex h-8 items-center justify-between rounded-lg px-2.5 text-xs ${
-                          theme === th.id ? "stitch-accent-soft font-semibold" : "hover:bg-white/5"
-                        }`}
-                      >
-                        <span>{locale === "ko" ? th.ko : th.en}</span>
-                        {theme === th.id && <Check className="size-3.5" />}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setAccountSub((s) => (s === "lang" ? "none" : "lang"))}
-                  className="flex h-10 items-center justify-between rounded-xl px-3 hover:bg-white/5"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Globe className="size-4 opacity-75" />
-                    {t("lang.label")}
-                  </span>
-                  <span className="flex items-center gap-1 text-xs" style={{ color: "var(--muted)" }}>
-                    {LOCALE_OPTIONS.find((o) => o.id === locale)?.label ?? "English"}
-                    <ChevronRight className={`size-4 opacity-60 transition-transform ${accountSub === "lang" ? "rotate-90" : ""}`} />
-                  </span>
-                </button>
-                {accountSub === "lang" && (
-                  <div className="mx-2 mb-1.5 flex flex-col gap-0.5 rounded-xl border p-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}>
-                    {LOCALE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          setLocale(opt.id);
-                          setAccountSub("none");
-                        }}
-                        className={`flex h-8 items-center justify-between rounded-lg px-2.5 text-xs ${
-                          locale === opt.id ? "stitch-accent-soft font-semibold" : "hover:bg-white/5"
-                        }`}
-                      >
-                        <span>{opt.label}</span>
-                        {locale === opt.id && <Check className="size-3.5" />}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="flex flex-col border-t p-1.5 text-[13px]" style={{ borderColor: "var(--border)" }}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    setAccountSub("none");
-                    onClose?.();
-                    openInvite();
-                  }}
-                  className="flex h-10 items-center justify-between gap-2.5 rounded-xl px-3 hover:bg-white/5"
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <UserPlus className="size-4 shrink-0 opacity-75" />
-                    <span className="truncate">{t("invite.menu")}</span>
-                  </span>
-                  {myRole && (
-                    <span className="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
-                      {roleLabel(myRole)}
+                <div className="flex flex-col p-1.5 text-[13px]">
+                  <button
+                    type="button"
+                    onClick={() => setAccountSub((s) => (s === "token" ? "none" : "token"))}
+                    className="flex h-10 items-center justify-between rounded-xl px-3 hover:bg-white/5"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <KeyRound className="size-4 opacity-75" />
+                      {t("token.label")}
                     </span>
+                    <ChevronRight className={`size-4 opacity-60 transition-transform ${accountSub === "token" ? "rotate-90" : ""}`} />
+                  </button>
+                  {accountSub === "token" && (
+                    <div className="px-2 pb-2 pt-1">
+                      <input
+                        type="password"
+                        aria-label={t("token.label")}
+                        value={token}
+                        onChange={(e) => {
+                          setToken(e.target.value);
+                          localStorage.setItem("sn2.token", e.target.value);
+                        }}
+                        placeholder={t("token.placeholder")}
+                        className="h-9 w-full rounded-lg border px-2.5 text-xs outline-none"
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                      />
+                    </div>
                   )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    setAccountSub("none");
-                    onClose?.();
-                    void openTrash();
-                  }}
-                  className="flex h-10 items-center gap-2.5 rounded-xl px-3 hover:bg-white/5"
+
+                  <button
+                    type="button"
+                    onClick={() => setAccountSub((s) => (s === "theme" ? "none" : "theme"))}
+                    className="flex h-10 items-center justify-between rounded-xl px-3 hover:bg-white/5"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Palette className="size-4 opacity-75" />
+                      {t("theme.label")}
+                    </span>
+                    <span className="flex items-center gap-1 text-xs" style={{ color: "var(--muted)" }}>
+                      {THEMES.find((th) => th.id === theme)?.[locale === "ko" ? "ko" : "en"] ?? theme}
+                      <ChevronRight className={`size-4 opacity-60 transition-transform ${accountSub === "theme" ? "rotate-90" : ""}`} />
+                    </span>
+                  </button>
+                  {accountSub === "theme" && (
+                    <div className="mx-2 mb-1.5 flex flex-col gap-0.5 rounded-xl border p-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}>
+                      {THEMES.map((th) => (
+                        <button
+                          key={th.id}
+                          type="button"
+                          onClick={() => setTheme(th.id)}
+                          className={`flex h-8 items-center justify-between rounded-lg px-2.5 text-xs ${
+                            theme === th.id ? "stitch-accent-soft font-semibold" : "hover:bg-white/5"
+                          }`}
+                        >
+                          <span>{locale === "ko" ? th.ko : th.en}</span>
+                          {theme === th.id && <Check className="size-3.5" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setAccountSub((s) => (s === "lang" ? "none" : "lang"))}
+                    className="flex h-10 items-center justify-between rounded-xl px-3 hover:bg-white/5"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Globe className="size-4 opacity-75" />
+                      {t("lang.label")}
+                    </span>
+                    <span className="flex items-center gap-1 text-xs" style={{ color: "var(--muted)" }}>
+                      {LOCALE_OPTIONS.find((o) => o.id === locale)?.label ?? "English"}
+                      <ChevronRight className={`size-4 opacity-60 transition-transform ${accountSub === "lang" ? "rotate-90" : ""}`} />
+                    </span>
+                  </button>
+                  {accountSub === "lang" && (
+                    <div className="mx-2 mb-1.5 flex flex-col gap-0.5 rounded-xl border p-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}>
+                      {LOCALE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setLocale(opt.id);
+                            setAccountSub("none");
+                          }}
+                          className={`flex h-8 items-center justify-between rounded-lg px-2.5 text-xs ${
+                            locale === opt.id ? "stitch-accent-soft font-semibold" : "hover:bg-white/5"
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {locale === opt.id && <Check className="size-3.5" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-col border-t p-1.5 text-[13px]" style={{ borderColor: "var(--border)" }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setAccountSub("none");
+                      onClose?.();
+                      openInvite();
+                    }}
+                    className="flex h-10 items-center justify-between gap-2.5 rounded-xl px-3 hover:bg-white/5"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <UserPlus className="size-4 shrink-0 opacity-75" />
+                      <span className="truncate">{t("invite.menu")}</span>
+                    </span>
+                    {myRole && (
+                      <span className="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                        {roleLabel(myRole)}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setAccountSub("none");
+                      onClose?.();
+                      void openTrash();
+                    }}
+                    className="flex h-10 items-center gap-2.5 rounded-xl px-3 hover:bg-white/5"
+                  >
+                    <Trash2 className="size-4 opacity-75" />
+                    {t("trash.menu")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      onClose?.();
+                      void exportObsidian();
+                    }}
+                    className="flex h-10 items-center gap-2.5 rounded-xl px-3 hover:bg-white/5"
+                  >
+                    <Download className="size-4 opacity-75" />
+                    {t("nav.export")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      onClose?.();
+                      setImportOpen(true);
+                    }}
+                    className="flex h-10 items-center gap-2.5 rounded-xl px-3 hover:bg-white/5"
+                  >
+                    <Upload className="size-4 opacity-75" />
+                    {t("nav.import")}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between border-t px-4 py-2.5 text-xs" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
+                  <span>Braidlog</span>
+                  <span>MIT</span>
+                </div>
+                <div
+                  className="flex items-center gap-2 border-t px-4 py-1.5 text-[11px]"
+                  style={{ borderColor: "var(--border)", color: "var(--muted)" }}
                 >
-                  <Trash2 className="size-4 opacity-75" />
-                  {t("trash.menu")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    onClose?.();
-                    void exportObsidian();
-                  }}
-                  className="flex h-10 items-center gap-2.5 rounded-xl px-3 hover:bg-white/5"
-                >
-                  <Download className="size-4 opacity-75" />
-                  {t("nav.export")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    onClose?.();
-                    setImportOpen(true);
-                  }}
-                  className="flex h-10 items-center gap-2.5 rounded-xl px-3 hover:bg-white/5"
-                >
-                  <Upload className="size-4 opacity-75" />
-                  {t("nav.import")}
-                </button>
+                  <a
+                    href="https://github.com/aipodobong/braidlog/issues/new"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hover:underline"
+                  >
+                    {t("support.bug")}
+                  </a>
+                  <span aria-hidden="true" className="opacity-40">
+                    ·
+                  </span>
+                  <a href="mailto:podobong@gmail.com" className="hover:underline">
+                    {t("support.email")}
+                  </a>
+                </div>
               </div>
-
-              <div className="flex items-center justify-between border-t px-4 py-2.5 text-xs" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
-                <span>Braidlog</span>
-                <span>MIT</span>
-              </div>
-              <div
-                className="flex items-center gap-2 border-t px-4 py-1.5 text-[11px]"
-                style={{ borderColor: "var(--border)", color: "var(--muted)" }}
-              >
-                <a
-                  href="https://github.com/aipodobong/braidlog/issues/new"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="hover:underline"
-                >
-                  {t("support.bug")}
-                </a>
-                <span aria-hidden="true" className="opacity-40">
-                  ·
-                </span>
-                <a href="mailto:podobong@gmail.com" className="hover:underline">
-                  {t("support.email")}
-                </a>
-              </div>
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* 3-column stats summary */}
-      <div
-        className="mb-3 grid grid-cols-3 overflow-hidden rounded-xl border"
-        style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}
-      >
-        {[
-          { value: workspaceTotal ?? totalNotes, label: t("stats.notes") },
-          { value: agentCount, label: t("stats.agents") },
-          { value: allTags.length, label: t("stats.tags") },
-        ].map((stat, idx) => (
-          <div
-            key={stat.label}
-            className="flex flex-col items-center justify-center gap-0.5 px-1 py-3"
-            style={idx > 0 ? { borderLeft: "1px solid var(--border)" } : undefined}
-          >
-            <span className="stitch-tabular text-[19px] font-bold leading-none">{stat.value}</span>
-            <span className="text-xs" style={{ color: "var(--muted)" }}>
-              {stat.label}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      <nav className="flex flex-col gap-0.5 text-[13.5px]">
-        {(
-          [
-            { id: "all" as const, label: t("nav.notes"), icon: <LayoutGrid className="size-[17px]" /> },
-            { id: "pinned" as const, label: t("nav.pinned"), icon: <Pin className="size-[17px]" /> },
-            { id: "archived" as const, label: t("nav.archived"), icon: <Archive className="size-[17px]" /> },
-            { id: "activity" as const, label: t("nav.activity"), icon: <Activity className="size-[17px]" /> },
-          ]
-        ).map((entry) => (
-          <button
-            key={entry.id}
-            type="button"
-            aria-pressed={!selectedId && scope === entry.id}
-            onClick={() => {
-              if (selectedId) closeDetail();
-              if (entry.id === "all") {
-                // "All notes" is the workspace view: clear every narrowing filter.
-                setSearch("");
-                setSearchText("");
-                setTagFilter(null);
-                setFolderFilter(null);
-                setActorFilter(null);
-                setScope("all");
-                void loadList("", { scope: "all", folder: null, actor: null });
-              } else {
-                applyScope(entry.id);
-              }
-              onClose?.();
-            }}
-            className={`flex h-10 items-center gap-3 rounded-lg px-3 text-left font-medium ${
-              !selectedId && scope === entry.id ? "stitch-accent-soft" : "hover:opacity-80"
-            }`}
-          >
-            {entry.icon} {entry.label}
-          </button>
-        ))}
-        <button
-          type="button"
-          onClick={() => {
-            onClose?.();
-            void openStats();
-          }}
-          className="flex h-10 items-center gap-3 rounded-lg px-3 text-left font-medium hover:opacity-80"
-        >
-          <BarChart3 className="size-[17px]" /> {t("nav.stats")}
-        </button>
-      </nav>
-
-      {/* Folder tree — click to filter, chevron to fold. */}
-      <div className="mt-4 flex min-h-0 flex-col">
-        <div className="mb-1 flex items-center justify-between px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
-          <span>{t("sidebar.folders")}</span>
-          <span className="stitch-tabular text-[10px]">{folders.length}</span>
-        </div>
-        <div className="flex max-h-56 flex-col gap-0.5 overflow-y-auto pr-0.5">
-          <button
-            type="button"
-            aria-pressed={folderFilter === null}
-            onClick={() => {
-              selectFolder(null);
-              onClose?.();
-            }}
-            className={`flex min-h-[32px] items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] ${
-              folderFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
-            }`}
-          >
-            <FolderOpen className="size-3.5 opacity-70" />
-            {t("folder.root")}
-          </button>
-          {renderFolderNodes("", 0, onClose)}
-          {folderPaths.filter(Boolean).length === 0 && (
-            <span className="px-2 py-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
-              {t("folder.empty")}
-            </span>
+            </>
           )}
         </div>
-      </div>
 
-      {/* Actor filter */}
-      {actorOptions.length > 0 && (
-        <div className="mt-4 flex min-h-0 flex-col">
-          <div className="mb-1 px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
-            {t("sidebar.actors")}
-          </div>
-          <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto px-0.5">
+      </div>
+      {/* One scroll column below the header: sections never shrink or clip. */}
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2">
+        {/* 3-column stats summary */}
+        <div
+          className="mb-2.5 grid grid-cols-3 overflow-hidden rounded-xl border"
+          style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}
+        >
+          {[
+            { value: workspaceTotal ?? totalNotes, label: t("stats.notes") },
+            { value: agentCount, label: t("stats.agents") },
+            { value: allTags.length, label: t("stats.tags") },
+          ].map((stat, idx) => (
+            <div
+              key={stat.label}
+              className="flex flex-col items-center justify-center gap-0.5 px-1 py-2"
+              style={idx > 0 ? { borderLeft: "1px solid var(--border)" } : undefined}
+            >
+              <span className="stitch-tabular text-[19px] font-bold leading-none">{stat.value}</span>
+              <span className="text-xs" style={{ color: "var(--muted)" }}>
+                {stat.label}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        <nav className="flex shrink-0 flex-col gap-0.5 text-[13px]">
+          {(
+            [
+              { id: "all" as const, label: t("nav.notes"), icon: <LayoutGrid className="size-[17px]" /> },
+              { id: "pinned" as const, label: t("nav.pinned"), icon: <Pin className="size-[17px]" /> },
+              { id: "archived" as const, label: t("nav.archived"), icon: <Archive className="size-[17px]" /> },
+              { id: "activity" as const, label: t("nav.activity"), icon: <Activity className="size-[17px]" /> },
+            ]
+          ).map((entry) => (
             <button
+              key={entry.id}
               type="button"
-              aria-pressed={actorFilter === null}
+              aria-pressed={!selectedId && scope === entry.id}
               onClick={() => {
-                selectActor(null);
+                if (selectedId) closeDetail();
+                if (entry.id === "all") {
+                  // "All notes" is the workspace view: clear every narrowing filter.
+                  setSearch("");
+                  setSearchText("");
+                  setTagFilter(null);
+                  setFolderFilter(null);
+                  setActorFilter(null);
+                  setScope("all");
+                  void loadList("", { scope: "all", folder: null, actor: null });
+                } else {
+                  applyScope(entry.id);
+                }
                 onClose?.();
               }}
-              className={`h-7 rounded-full border px-2.5 text-[11px] ${actorFilter === null ? "stitch-accent-soft" : ""}`}
-              style={{ borderColor: "var(--border)" }}
+              className={`flex h-[34px] items-center gap-2.5 rounded-lg px-2.5 text-left font-medium ${
+                !selectedId && scope === entry.id ? "stitch-accent-soft" : "hover:opacity-80"
+              }`}
             >
-              {t("actor.all")}
+              {entry.icon} {entry.label}
             </button>
-            {actorOptions.map((actor) => (
-              <button
-                key={actor}
-                type="button"
-                aria-pressed={actorFilter === actor}
-                onClick={() => {
-                  selectActor(actorFilter === actor ? null : actor);
-                  onClose?.();
-                }}
-                className={`h-7 max-w-full truncate rounded-full border px-2.5 text-[11px] ${
-                  actorFilter === actor ? "stitch-accent-soft" : ""
-                }`}
-                style={{ borderColor: "var(--border)" }}
-              >
-                🤖 {actor}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Tag filter section */}
-      <div className="mt-4 flex min-h-0 flex-col">
-        <div className="mb-1 px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
-          {t("sidebar.tagSection")}
-        </div>
-        <div className="flex max-h-52 flex-col gap-1 overflow-y-auto pr-0.5">
+          ))}
           <button
             type="button"
-            aria-pressed={tagFilter === null}
-            onClick={() => setTagFilter(null)}
-            className={`flex min-h-[36px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] ${
-              tagFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
-            }`}
+            onClick={() => {
+              onClose?.();
+              void openStats();
+            }}
+            className="flex h-[34px] items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80"
           >
-            <span className="w-3 text-center" style={{ color: "var(--muted)" }}>
-              #
-            </span>
-            {t("tag.all")}
+            <BarChart3 className="size-[17px]" /> {t("nav.stats")}
           </button>
-          {allTags.map((tag) => (
+        </nav>
+
+        {/* Folder tree — click to filter, chevron to fold. */}
+        <div className="mt-3 flex shrink-0 flex-col">
+          <div className="mb-1 flex items-center justify-between px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+            <span>{t("sidebar.folders")}</span>
+            <span className="stitch-tabular text-[10px]">{folders.length}</span>
+          </div>
+          <div className="flex flex-col gap-0.5">
             <button
-              key={tag}
               type="button"
-              aria-pressed={tagFilter === tag}
+              aria-pressed={folderFilter === null}
               onClick={() => {
-                toggleTag(tag);
+                selectFolder(null);
                 onClose?.();
               }}
-              className={`flex min-h-[36px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] ${
-                tagFilter === tag ? "stitch-accent-soft" : "hover:opacity-80"
+              className={`flex min-h-[28px] items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] ${
+                folderFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
+              }`}
+            >
+              <FolderOpen className="size-3.5 opacity-70" />
+              {t("folder.root")}
+            </button>
+            {renderFolderNodes("", 0, onClose)}
+            {folderPaths.filter(Boolean).length === 0 && (
+              <span className="px-2 py-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
+                {t("folder.empty")}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Actor filter */}
+        {actorOptions.length > 0 && (
+          <div className="mt-3 flex shrink-0 flex-col">
+            <div className="mb-1 px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+              {t("sidebar.actors")}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                aria-pressed={actorFilter === null}
+                onClick={() => {
+                  selectActor(null);
+                  onClose?.();
+                }}
+                className={`h-7 rounded-full border px-2.5 text-[11px] ${actorFilter === null ? "stitch-accent-soft" : ""}`}
+                style={{ borderColor: "var(--border)" }}
+              >
+                {t("actor.all")}
+              </button>
+              {actorOptions.map((actor) => (
+                <button
+                  key={actor}
+                  type="button"
+                  aria-pressed={actorFilter === actor}
+                  onClick={() => {
+                    selectActor(actorFilter === actor ? null : actor);
+                    onClose?.();
+                  }}
+                  className={`h-7 max-w-full truncate rounded-full border px-2.5 text-[11px] ${
+                    actorFilter === actor ? "stitch-accent-soft" : ""
+                  }`}
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  🤖 {actor}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Tag filter section */}
+        <div className="mt-3 flex shrink-0 flex-col">
+          <div className="mb-1 px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+            {t("sidebar.tagSection")}
+          </div>
+          <div className="flex flex-col gap-1">
+            <button
+              type="button"
+              aria-pressed={tagFilter === null}
+              onClick={() => setTagFilter(null)}
+              className={`flex min-h-[28px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-[12.5px] ${
+                tagFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
               }`}
             >
               <span className="w-3 text-center" style={{ color: "var(--muted)" }}>
                 #
               </span>
-              <span className="truncate">{tag}</span>
+              {t("tag.all")}
             </button>
-          ))}
-          {allTags.length === 0 && (
-            <span className="px-2.5 py-1 text-[12px]" style={{ color: "var(--muted)" }}>
-              {t("note.noTags")}
-            </span>
-          )}
+            {allTags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                aria-pressed={tagFilter === tag}
+                onClick={() => {
+                  toggleTag(tag);
+                  onClose?.();
+                }}
+                className={`flex min-h-[28px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-[12.5px] ${
+                  tagFilter === tag ? "stitch-accent-soft" : "hover:opacity-80"
+                }`}
+              >
+                <span className="w-3 text-center" style={{ color: "var(--muted)" }}>
+                  #
+                </span>
+                <span className="truncate">{tag}</span>
+              </button>
+            ))}
+            {allTags.length === 0 && (
+              <span className="px-2.5 py-1 text-[12px]" style={{ color: "var(--muted)" }}>
+                {t("note.noTags")}
+              </span>
+            )}
+          </div>
         </div>
       </div>
-    </>
+    </div>
   );
 
   return (
