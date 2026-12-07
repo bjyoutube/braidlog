@@ -4217,6 +4217,49 @@ describe("Final hardening patch (R1-R5, N1/N2, #1-#17, D-1/D-2/D-3/D-6, L4/L6)",
     expect(splitTableRow("| `a|b` and `c|d` | e |")).toEqual(["`a|b` and `c|d`", "e"]);
   });
 
+  it("124. D1: a batched UPDATE reporting `changes: 0` is still confirmed by reading the row back", async () => {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    // Cloudflare D1 can answer a batched statement with `meta.changes === 0` even when it applied;
+    // the demo proved it (a successful PUT answered 409). Mimic that here.
+    const d1ish = {
+      query: (sql: string, params?: never[]) => storage.query(sql, params),
+      first: (sql: string, params?: never[]) => storage.first(sql, params),
+      execute: (sql: string, params?: never[]) => storage.execute(sql, params),
+      batch: async (statements: Array<{ sql: string; params?: never[] }>) => {
+        const results = await storage.batch(statements);
+        return results.map((entry, index) =>
+          /^\s*(select|with)\b/i.test(statements[index].sql) ? entry : { changes: 0 },
+        );
+      },
+    };
+    const app = createSupernoteApp({
+      storage: d1ish as unknown as NodeSqliteAdapter,
+      bootstrapTokens: { "tok-write": { agentId: "rina-main", role: "write" } },
+    });
+    const note = (await asJson(
+      await app.request("/api/v1/ingest", { method: "POST", headers: W, body: JSON.stringify({ content: "# D1 Write\n\none" }) }),
+    )) as { id: string };
+
+    const put = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# D1 Write\n\ntwo" }),
+    });
+    expect(put.status).toBe(200);
+    expect(((await put.json()) as any).version).toBe(2);
+
+    // A genuinely stale lock is still a conflict, and leaves no extra snapshot behind.
+    const stale = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# D1 Write\n\nnope" }),
+    });
+    expect(stale.status).toBe(409);
+    expect(((await app.request(`/api/v1/pages/${note.id}`, { headers: W })).status) as number).toBe(200);
+    const snaps = await storage.query<{ c: number }>("SELECT COUNT(*) AS c FROM memo_snapshots WHERE memo_id = ?", [note.id]);
+    expect(snaps[0].c).toBe(1);
+  });
+
   it("123. D-1 round trip: an exported ZIP imports into a fresh workspace with ids, edges, folder, pin and comments", async () => {
     const source = suite();
     const target = await create(source.app, { content: "# Round Target\n\ntarget body" });

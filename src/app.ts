@@ -636,6 +636,23 @@ export function createSupernoteApp(deps: AppDeps) {
     return [...new Set([...explicit, ...extractTags(nextContent)])];
   }
 
+  /**
+   * Did this request's guarded write actually land?
+   *
+   * D1 answers a batched statement with `meta.changes`, but in a batch that count can come back 0
+   * (or absent) for an UPDATE that applied — verified on the live demo, where a successful PUT
+   * reported a conflict. Rather than trust that number alone, a write is confirmed by reading the
+   * row back: only the request that won the lock can leave the note at `version` with exactly
+   * `content`.
+   */
+  async function memoWriteApplied(id: string, version: number, content: string): Promise<boolean> {
+    const row = await deps.storage.first<{ version: number; content: string }>(
+      "SELECT version, content FROM memos WHERE id = ? AND status != 'trashed'",
+      [id],
+    );
+    return Boolean(row) && Number(row!.version) === version && row!.content === content;
+  }
+
   /** Keep `ingest_hash` matching the current body after edits; never collide with another note's hash (unique index). */
   async function resolveIngestHash(memoId: string, content: string): Promise<string | null> {
     const hash = await sha256Hex(content);
@@ -1937,7 +1954,7 @@ export function createSupernoteApp(deps: AppDeps) {
         },
       ]);
       // D-2: the snapshot commits only when this request's guarded UPDATE actually applied.
-      if (batchChanges(patchRes[0]) !== 1) {
+      if (batchChanges(patchRes[0]) !== 1 && !(await memoWriteApplied(id, nextVersion, nextContent))) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
       await syncWikilinkEdges(id, nextContent);
@@ -2031,7 +2048,7 @@ export function createSupernoteApp(deps: AppDeps) {
       // D-2: the snapshot above is inserted only when this transaction's own UPDATE landed (the
       // row is at `nextVersion` with exactly `nextContent`), so a lost lock never leaves a second,
       // duplicate history entry behind.
-      if (batchChanges(putRes[0]) !== 1) {
+      if (batchChanges(putRes[0]) !== 1 && !(await memoWriteApplied(id, nextVersion, nextContent))) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
       await syncWikilinkEdges(id, nextContent);
