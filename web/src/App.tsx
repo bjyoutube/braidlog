@@ -1360,13 +1360,13 @@ export function App() {
   const renderEditorToolbar = (kind: EditorKind, full: boolean, onToggleFull: () => void) => {
     const fileBlocked = demoMode || !blobEnabled;
     const fileTitle = demoMode ? t("attach.disabledDemo") : !blobEnabled ? t("attach.disabledNoBlob") : t("editor.file");
-    const btn = "stitch-btn h-7 w-7 shrink-0 justify-center p-0";
+    const btn =
+      "stitch-btn h-8 w-8 min-w-0 justify-center p-0 hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent";
     return (
       <div
         role="toolbar"
         aria-label={t("editor.toolbar")}
-        className="flex w-full flex-nowrap items-center gap-0.5 overflow-x-auto rounded-lg border p-0.5"
-        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+        className="flex min-w-0 flex-1 flex-nowrap items-center gap-0.5"
       >
         <button
           type="button"
@@ -1383,7 +1383,7 @@ export function App() {
           aria-label={t("editor.file")}
           disabled={fileBlocked}
           onClick={() => pickEditorFile(kind)}
-          className={`${btn} disabled:cursor-not-allowed disabled:opacity-40`}
+          className={btn}
         >
           <ImagePlus className="size-3.5" />
         </button>
@@ -2342,6 +2342,19 @@ export function App() {
                     className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
                     style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                   />
+                  <label
+                    className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[11px]"
+                    style={{ color: "var(--muted)" }}
+                    title={t("img.keepOriginalHint")}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={keepOriginal}
+                      onChange={(e) => setKeepOriginal(e.target.checked)}
+                      className="size-3.5 cursor-pointer accent-[var(--accent)]"
+                    />
+                    {t("img.keepOriginal")}
+                  </label>
                 </div>
                 {composerTab === "write" ? (
                   <textarea
@@ -2376,25 +2389,10 @@ export function App() {
                     )}
                   </div>
                 )}
-                <div className="mt-2 flex items-center gap-1.5">
+                <div className="mt-2 flex flex-nowrap items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     {renderEditorToolbar("draft", composerFull, () => setComposerFull((v) => !v))}
                   </div>
-                  <label
-                    className="flex shrink-0 items-center gap-1 text-[10.5px]"
-                    style={{ color: "var(--muted)" }}
-                    title={t("img.keepOriginalHint")}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={keepOriginal}
-                      onChange={(e) => setKeepOriginal(e.target.checked)}
-                      className="size-3.5"
-                    />
-                    {t("img.keepOriginal")}
-                  </label>
-                </div>
-                <div className="mt-1.5 flex items-center justify-between gap-2">
                   <span className="hidden min-w-0 truncate text-xs sm:inline" style={{ color: "var(--muted)" }}>
                     {uploading
                       ? t("attach.uploading")
@@ -2409,10 +2407,11 @@ export function App() {
                     disabled={submitting || !draft.trim()}
                     onClick={handleCreate}
                     aria-label={t("composer.submit")}
-                    className="stitch-btn h-9 w-9 shrink-0 rounded-full text-white disabled:opacity-40"
+                    title={t("composer.submit")}
+                    className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-full text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                     style={{ backgroundColor: "var(--accent)" }}
                   >
-                    <Send className="size-[17px]" />
+                    <Send className="size-4" />
                   </button>
                 </div>
               </div>
@@ -2790,6 +2789,19 @@ export function App() {
                         className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
                         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                       />
+                      <label
+                        className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[11px]"
+                        style={{ color: "var(--muted)" }}
+                        title={t("img.keepOriginalHint")}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={keepOriginal}
+                          onChange={(e) => setKeepOriginal(e.target.checked)}
+                          className="size-3.5 cursor-pointer accent-[var(--accent)]"
+                        />
+                        {t("img.keepOriginal")}
+                      </label>
                     </div>
                     {editorTab === "write" ? (
                       <textarea
@@ -2822,45 +2834,32 @@ export function App() {
                         )}
                       </div>
                     )}
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-nowrap items-center justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         {renderEditorToolbar("edit", editorFull, () => setEditorFull((v) => !v))}
                       </div>
-                      <label
-                        className="flex shrink-0 items-center gap-1 text-[10.5px]"
-                        style={{ color: "var(--muted)" }}
-                        title={t("img.keepOriginalHint")}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={keepOriginal}
-                          onChange={(e) => setKeepOriginal(e.target.checked)}
-                          className="size-3.5"
-                        />
-                        {t("img.keepOriginal")}
-                      </label>
-                    </div>
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditing(false);
-                          setEditError(null);
-                        }}
-                        className="stitch-btn h-9 px-3 text-xs"
-                        style={{ backgroundColor: "var(--surface-2)" }}
-                      >
-                        {t("note.cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={editSaving || !editDraft.trim()}
-                        onClick={() => void handleSaveEdit()}
-                        className="stitch-btn h-9 px-4 text-xs text-white disabled:opacity-45"
-                        style={{ backgroundColor: "var(--accent)" }}
-                      >
-                        {t("note.editSave")}
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditing(false);
+                            setEditError(null);
+                          }}
+                          className="stitch-btn h-8 px-2.5 text-xs"
+                          style={{ backgroundColor: "var(--surface-2)" }}
+                        >
+                          {t("note.cancel")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={editSaving || !editDraft.trim()}
+                          onClick={() => void handleSaveEdit()}
+                          className="stitch-btn h-8 px-3.5 text-xs text-white disabled:opacity-45"
+                          style={{ backgroundColor: "var(--accent)" }}
+                        >
+                          {t("note.editSave")}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ) : (
