@@ -88,6 +88,19 @@ function errText(code: string, status: 400 | 401 | 403 | 404 | 409 | 500) {
 }
 
 /**
+ * Rows touched by one statement of `storage.batch()`. Both adapters answer a write with the
+ * affected-row count (`{ changes }`) and a SELECT with its rows, so a batch can carry the
+ * optimistic-lock UPDATE and its conditional snapshot INSERT and still report a 409.
+ */
+function batchChanges(entry: unknown): number {
+  if (entry && typeof entry === "object" && "changes" in (entry as Record<string, unknown>)) {
+    const n = (entry as { changes?: unknown }).changes;
+    return typeof n === "number" ? n : 0;
+  }
+  return Array.isArray(entry) ? entry.length : 0;
+}
+
+/**
  * Read-only endpoints an anonymous visitor may call **only** when READ_ONLY_DEMO=true.
  * Every write, delete, token/admin and telemetry route stays behind a Bearer token.
  * (`GET /api/v1/files/:key` is public in every mode: attachment keys are immutable UUIDs.)
@@ -891,6 +904,11 @@ export function createSupernoteApp(deps: AppDeps) {
       if (!body || typeof body.expected_version !== "number" || !Array.isArray(body.ops)) {
         return c.text(errText("invalid_patch_payload", 400).body, 400);
       }
+      // An empty op list or an unknown op used to bump the version with no visible change.
+      const PATCH_OPS = new Set(["replace", "insert", "delete"]);
+      if (body.ops.length === 0 || !body.ops.every((op) => op && typeof op.op === "string" && PATCH_OPS.has(op.op))) {
+        return c.text(errText("invalid_patch_payload", 400).body, 400);
+      }
       if (body.expected_version !== row.version) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
@@ -923,36 +941,45 @@ export function createSupernoteApp(deps: AppDeps) {
       }
 
       const nextContent = blocksToMarkdown(blocks);
+      // A patch that leaves nothing behind would erase the note without saying so; PUT
+      // refuses empty content, so PATCH must match it (`ERR|empty_content`).
+      if (!nextContent.trim()) return c.text(errText("empty_content", 400).body, 400);
       const nextTitle = extractTitle(nextContent);
       const nextVersion = row.version + 1;
       const now = new Date().toISOString();
       const nextTags = computeTags(row.tags_json, row.content, nextContent);
       const nextHash = await resolveIngestHash(id, nextContent);
 
-      const upd = await deps.storage.execute(
-        `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?
-         WHERE id = ? AND version = ? AND status != 'trashed'`,
-        [
-          nextContent,
-          nextTitle,
-          extractSummaryL0(nextContent),
-          JSON.stringify(extractHeadingsL1(nextContent)),
-          JSON.stringify(nextTags),
-          nextVersion,
-          auth.agentId,
-          now,
-          nextHash,
-          id,
-          body.expected_version,
-        ],
-      );
-      if (upd.changes === 0) {
+      // Optimistic lock and history stay in one transaction: the snapshot only inserts when
+      // the guarded UPDATE applied, so a failed write can never leave a stray snapshot behind.
+      const patchRes = await deps.storage.batch([
+        {
+          sql: `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?
+                WHERE id = ? AND version = ? AND status != 'trashed'`,
+          params: [
+            nextContent,
+            nextTitle,
+            extractSummaryL0(nextContent),
+            JSON.stringify(extractHeadingsL1(nextContent)),
+            JSON.stringify(nextTags),
+            nextVersion,
+            auth.agentId,
+            now,
+            nextHash,
+            id,
+            body.expected_version,
+          ],
+        },
+        {
+          sql: `INSERT INTO memo_snapshots (id, memo_id, version, content, reason, actor, created_at)
+                SELECT ?, ?, ?, ?, 'patch', ?, ?
+                WHERE EXISTS (SELECT 1 FROM memos WHERE id = ? AND version = ? AND status != 'trashed')`,
+          params: [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now, id, nextVersion],
+        },
+      ]);
+      if (batchChanges(patchRes[0]) === 0) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
-      await deps.storage.execute(
-        "INSERT INTO memo_snapshots (id, memo_id, version, content, reason, actor, created_at) VALUES (?, ?, ?, ?, 'patch', ?, ?)",
-        [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now],
-      );
       await syncWikilinkEdges(id, nextContent);
       if (nextTitle !== row.title) await syncRenamedWikilinks(id, nextTitle);
       if (deps.vector) {
@@ -991,30 +1018,35 @@ export function createSupernoteApp(deps: AppDeps) {
       const nextTags = computeTags(row.tags_json, row.content, nextContent);
       const nextHash = await resolveIngestHash(id, nextContent);
 
-      const upd = await deps.storage.execute(
-        `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?
-         WHERE id = ? AND version = ? AND status != 'trashed'`,
-        [
-          nextContent,
-          nextTitle,
-          extractSummaryL0(nextContent),
-          JSON.stringify(extractHeadingsL1(nextContent)),
-          JSON.stringify(nextTags),
-          nextVersion,
-          auth.agentId,
-          now,
-          nextHash,
-          id,
-          body.expected_version,
-        ],
-      );
-      if (upd.changes === 0) {
+      // See PATCH above: the optimistic lock and its history snapshot commit together.
+      const putRes = await deps.storage.batch([
+        {
+          sql: `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?
+                WHERE id = ? AND version = ? AND status != 'trashed'`,
+          params: [
+            nextContent,
+            nextTitle,
+            extractSummaryL0(nextContent),
+            JSON.stringify(extractHeadingsL1(nextContent)),
+            JSON.stringify(nextTags),
+            nextVersion,
+            auth.agentId,
+            now,
+            nextHash,
+            id,
+            body.expected_version,
+          ],
+        },
+        {
+          sql: `INSERT INTO memo_snapshots (id, memo_id, version, content, reason, actor, created_at)
+                SELECT ?, ?, ?, ?, 'edit', ?, ?
+                WHERE EXISTS (SELECT 1 FROM memos WHERE id = ? AND version = ? AND status != 'trashed')`,
+          params: [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now, id, nextVersion],
+        },
+      ]);
+      if (batchChanges(putRes[0]) === 0) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
-      await deps.storage.execute(
-        "INSERT INTO memo_snapshots (id, memo_id, version, content, reason, actor, created_at) VALUES (?, ?, ?, ?, 'edit', ?, ?)",
-        [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now],
-      );
       await syncWikilinkEdges(id, nextContent);
       if (nextTitle !== row.title) await syncRenamedWikilinks(id, nextTitle);
       if (deps.vector) {
@@ -1136,6 +1168,18 @@ export function createSupernoteApp(deps: AppDeps) {
         edges?: Array<{ src: string; rel: string; dst: string; cardinality?: "single" | "multi"; memo_id?: string; valid_from?: string; valid_until?: string }>;
       } | null;
       if (!body || !Array.isArray(body.edges)) return c.text(errText("invalid_graph_payload", 400).body, 400);
+      // Validate the whole batch up front: a half-applied batch on a DB CHECK constraint
+      // (cardinality) used to surface as a 500 after earlier edges were already inserted.
+      const isId = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+      const validEdges = body.edges.every(
+        (e) =>
+          Boolean(e) &&
+          isId(e.src) &&
+          isId(e.rel) &&
+          isId(e.dst) &&
+          (e.cardinality === undefined || e.cardinality === "single" || e.cardinality === "multi"),
+      );
+      if (!validEdges) return c.text(errText("invalid_graph_payload", 400).body, 400);
 
       const now = new Date().toISOString();
       let inserted = 0;
@@ -1176,6 +1220,16 @@ export function createSupernoteApp(deps: AppDeps) {
                AND (m.id IS NULL OR m.status != 'trashed')`,
             [id, id],
           );
+      // Remy's test report: an unknown id used to answer `200 {edges: []}`. Custom entity ids
+      // created via POST /graph/sync keep their 200 as long as they carry edges; an id with no
+      // edges and no live memo behind it (a stray UUID, a trashed note) is a page miss.
+      if (edges.length === 0) {
+        const memo = await deps.storage.first<{ id: string }>(
+          "SELECT id FROM memos WHERE id = ? AND status != 'trashed'",
+          [id],
+        );
+        if (!memo) return c.text(errText("page_not_found", 404).body, 404);
+      }
       return c.json({ ok: true, id, edges });
     });
 
@@ -1264,6 +1318,12 @@ export function createSupernoteApp(deps: AppDeps) {
         }
         if (typeof f.path !== "string" || typeof f.content !== "string" || !f.path) {
           return c.text(errText("invalid_import_file", 400).body, 400);
+        }
+        // `_braidlog/` (manifest.json) is export metadata, not a note: re-importing our own
+        // Obsidian ZIP must not turn the manifest into a memo.
+        if (f.path.startsWith("_braidlog/")) {
+          skipped++;
+          continue;
         }
         const fileBytes = enc.encode(f.content).byteLength;
         totalBytes += fileBytes;
@@ -1413,11 +1473,67 @@ export function createSupernoteApp(deps: AppDeps) {
       const authErr = await authenticate(c, false);
       if (authErr) return authErr;
       const rows = await deps.storage.query<MemoRow>(
-        "SELECT id, title, content, tags_json, created_at, updated_at FROM memos WHERE status = 'normal' ORDER BY updated_at DESC, id ASC",
+        "SELECT * FROM memos WHERE status = 'normal' ORDER BY updated_at DESC, id ASC",
       );
       const enc = new TextEncoder();
+      // The `.md` files stay plain Obsidian notes; `_braidlog/manifest.json` carries what a
+      // Markdown file cannot (ids, versions, actors, comments, edges) so the ZIP is also a
+      // complete round-trip backup. Import skips the `_braidlog/` folder on the way back.
+      const commentRows = await deps.storage.query<{
+        id: string;
+        memo_id: string;
+        content: string;
+        author: string;
+        created_at: string;
+        updated_at: string;
+      }>("SELECT id, memo_id, content, author, created_at, updated_at FROM comments ORDER BY created_at ASC");
+      const edgeRows = await deps.storage.query<{
+        id: string;
+        src_id: string;
+        rel: string;
+        dst_id: string;
+        cardinality: string;
+        valid_from: string | null;
+        valid_until: string | null;
+        superseded_by: string | null;
+        memo_id: string | null;
+        created_at: string;
+      }>(
+        "SELECT id, src_id, rel, dst_id, cardinality, valid_from, valid_until, superseded_by, memo_id, created_at FROM edges ORDER BY created_at ASC",
+      );
+      const commentsByMemo = new Map<string, typeof commentRows>();
+      for (const cm of commentRows) {
+        const list = commentsByMemo.get(cm.memo_id);
+        if (list) list.push(cm);
+        else commentsByMemo.set(cm.memo_id, [cm]);
+      }
+      const edgesByMemo = new Map<string, Array<Record<string, unknown>>>();
+      const addEdge = (memoId: string, direction: "out" | "in", e: (typeof edgeRows)[number]) => {
+        const entry = {
+          direction,
+          id: e.id,
+          src_id: e.src_id,
+          rel: e.rel,
+          dst_id: e.dst_id,
+          cardinality: e.cardinality,
+          valid_from: e.valid_from,
+          valid_until: e.valid_until,
+          superseded_by: e.superseded_by,
+          memo_id: e.memo_id,
+          created_at: e.created_at,
+        };
+        const list = edgesByMemo.get(memoId);
+        if (list) list.push(entry);
+        else edgesByMemo.set(memoId, [entry]);
+      };
+      for (const e of edgeRows) {
+        addEdge(e.src_id, "out", e);
+        if (e.dst_id !== e.src_id) addEdge(e.dst_id, "in", e);
+      }
       const usedNames = new Map<string, number>();
-      const files = rows.map((r) => {
+      const files: Array<{ name: string; data: Uint8Array }> = [];
+      const manifestNotes: Array<Record<string, unknown>> = [];
+      for (const r of rows) {
         // `[[Title]]` resolves by file name in Obsidian, so the name must be the bare title.
         // Slice by code point (emoji-safe) and only number real title collisions.
         const base = [...r.title.replace(/[/\\:*?"<>|]/g, "_").replace(/[\r\n\t]+/g, " ")].slice(0, 40).join("").trim() || r.id;
@@ -1434,8 +1550,36 @@ export function createSupernoteApp(deps: AppDeps) {
           tags = [];
         }
         const frontmatter = tags.length > 0 ? `---\ntags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]\n---\n\n` : "";
-        return { name: `${name}.md`, data: enc.encode(frontmatter + r.content) };
-      });
+        const fileName = `${name}.md`;
+        files.push({ name: fileName, data: enc.encode(frontmatter + r.content) });
+        manifestNotes.push({
+          id: r.id,
+          title: r.title,
+          file: fileName,
+          version: r.version,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+          last_actor: r.last_actor,
+          tags,
+          comments: (commentsByMemo.get(r.id) ?? []).map((cm) => ({
+            id: cm.id,
+            author: cm.author,
+            content: cm.content,
+            created_at: cm.created_at,
+            updated_at: cm.updated_at,
+          })),
+          edges: edgesByMemo.get(r.id) ?? [],
+        });
+      }
+      const manifest = {
+        format: "braidlog",
+        version: 1,
+        app_version: "2.0.0",
+        exported_at: new Date().toISOString(),
+        note_count: manifestNotes.length,
+        notes: manifestNotes,
+      };
+      files.push({ name: "_braidlog/manifest.json", data: enc.encode(`${JSON.stringify(manifest, null, 2)}\n`) });
       const zip = buildStoreZip(files);
       return new Response(zip, {
         status: 200,
@@ -1719,6 +1863,16 @@ export function createSupernoteApp(deps: AppDeps) {
       "/api/v1/mcp": { post: { summary: "MCP JSON-RPC 2.0 endpoint", responses: { "200": { description: "JSON-RPC response" } } } },
     };
     return c.json(doc);
+  });
+
+  // Unknown `/api*` route or unsupported method: keep the `ERR|<code>` wire format instead of
+  // Hono's plain "404 Not Found" (Remy's test report). Non-API paths fall through to the default
+  // 404 so the SPA fallback in worker.ts / node.ts still decides what the browser sees.
+  app.notFound((c) => {
+    if (c.req.path === "/api" || c.req.path.startsWith("/api/")) {
+      return c.text("ERR|not_found", 404);
+    }
+    return c.text("404 Not Found", 404);
   });
 
   return app;

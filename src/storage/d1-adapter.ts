@@ -24,7 +24,10 @@ export class D1StorageAdapter implements StorageAdapter {
   async batch(statements: StatementSpec[]): Promise<unknown[]> {
     const prepared = statements.map((s) => this.db.prepare(s.sql).bind(...(s.params ?? [])));
     const results = await this.db.batch(prepared);
-    return results.map((r) => r.results ?? []);
+    // Mirror NodeSqliteAdapter: a SELECT yields its rows, a write yields `{ changes }`.
+    // (Callers relied on rows before; without the count a batched optimistic lock could not
+    // tell "update applied" from "row vanished" and would silently answer 200.)
+    return results.map((r, i) => (/^\s*(select|with)\b/i.test(statements[i].sql) ? (r.results ?? []) : { changes: r.meta?.changes ?? 0 }));
   }
 }
 

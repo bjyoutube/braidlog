@@ -1858,6 +1858,207 @@ describe("Security & stability regressions (M1-M5, K1-K6, steering #131898/#1319
     expect(write.status).toBe(403);
     expect(await write.text()).toBe("ERR|demo_read_only");
   });
+
+  it("62. Graph read: an id with no edges and no live memo is 404 page_not_found, custom entity ids keep 200", async () => {
+    const { app } = setupTestApp();
+
+    // Remy's report: a stray UUID used to answer 200 with an empty edge list.
+    const missing = await app.request("/api/v1/graph/00000000-0000-0000-0000-000000000000", { headers: H_READ });
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toBe("ERR|page_not_found");
+
+    // Page ids created by POST /graph/sync that carry edges stay readable (non-UUID entity ids).
+    await app.request("/api/v1/graph/sync", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ edges: [{ src: "car:101", rel: "price", dst: "1900", cardinality: "single" }] }),
+    });
+    const entity = await app.request("/api/v1/graph/car:101", { headers: H_READ });
+    expect(entity.status).toBe(200);
+    expect(((await asJson(entity)) as { edges: unknown[] }).edges.length).toBe(1);
+
+    // A live note with no edges is still a real page: 200 with an empty list (test 58 depends on it).
+    const lonely = (await asJson(await ingest(app, "# Lonely Note\n\nno links here"))) as { id: string };
+    const lonelyRes = await app.request(`/api/v1/graph/${lonely.id}`, { headers: H_READ });
+    expect(lonelyRes.status).toBe(200);
+    expect(((await asJson(lonelyRes)) as { edges: unknown[] }).edges).toEqual([]);
+
+    // A trashed note with no edges is gone from the graph read too.
+    await app.request(`/api/v1/pages/${lonely.id}`, { method: "DELETE", headers: H_WRITE });
+    const trashed = await app.request(`/api/v1/graph/${lonely.id}`, { headers: H_READ });
+    expect(trashed.status).toBe(404);
+    expect(await trashed.text()).toBe("ERR|page_not_found");
+  });
+
+  it("63. Unknown /api route or unsupported method answers ERR|not_found, non-API paths keep the plain 404", async () => {
+    const { app } = setupTestApp();
+
+    const badMethod = await app.request("/api/v1/query?limit=1", { method: "DELETE", headers: H_READ });
+    expect(badMethod.status).toBe(404);
+    expect(await badMethod.text()).toBe("ERR|not_found");
+
+    const unknown = await app.request("/api/v1/nope", { headers: H_READ });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.text()).toBe("ERR|not_found");
+
+    const shortPrefix = await app.request("/api/nope", { headers: H_READ });
+    expect(shortPrefix.status).toBe(404);
+    expect(await shortPrefix.text()).toBe("ERR|not_found");
+
+    // SPA routes must not change: worker.ts / node.ts still own the non-API fallback.
+    const spa = await app.request("/some/spa/route");
+    expect(spa.status).toBe(404);
+    expect(await spa.text()).not.toContain("ERR|");
+  });
+
+  it("64. graph/sync validates every edge up front: 400, no partial batch, no 500", async () => {
+    const { app } = setupTestApp();
+    // The first edge is valid; the second fails the DB CHECK constraint. Nothing may land.
+    const bad = await app.request("/api/v1/graph/sync", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({
+        edges: [
+          { src: "batch:1", rel: "ok", dst: "x" },
+          { src: "batch:1", rel: "bad", dst: "y", cardinality: "many" },
+        ],
+      }),
+    });
+    expect(bad.status).toBe(400);
+    expect(await bad.text()).toBe("ERR|invalid_graph_payload");
+    const leftover = await app.request("/api/v1/graph/batch:1", { headers: H_READ });
+    expect(leftover.status).toBe(404);
+
+    for (const edges of [
+      [{ src: "", rel: "r", dst: "x" }],
+      [{ src: "s", rel: "   ", dst: "x" }],
+      [{ src: "s", rel: "r" }],
+      [{ src: "s", rel: "r", dst: "x", cardinality: "multi" }, { src: "s", rel: "r2", dst: "y", cardinality: null }],
+    ]) {
+      const res = await app.request("/api/v1/graph/sync", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ edges }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe("ERR|invalid_graph_payload");
+    }
+  });
+
+  it("65. PATCH blocks rejects empty / unknown / erase-all ops; lock and snapshot commit together", async () => {
+    const { app, storage } = setupTestApp();
+    const { id } = (await asJson(await ingest(app, "# Patch Guard\n\nOnly line"))) as { id: string };
+    const blocks = (
+      (await asJson(await app.request(`/api/v1/pages/${id}?include=blocks`, { headers: H_READ }))) as {
+        blocks: Array<{ id: string }>;
+      }
+    ).blocks;
+    const patch = (payload: unknown) =>
+      app.request(`/api/v1/pages/${id}/blocks`, {
+        method: "PATCH",
+        headers: H_WRITE,
+        body: JSON.stringify(payload),
+      });
+
+    const emptyOps = await patch({ expected_version: 1, ops: [] });
+    expect(emptyOps.status).toBe(400);
+    expect(await emptyOps.text()).toBe("ERR|invalid_patch_payload");
+
+    const unknownOp = await patch({ expected_version: 1, ops: [{ op: "append", target: blocks[0].id, text: "x" }] });
+    expect(unknownOp.status).toBe(400);
+    expect(await unknownOp.text()).toBe("ERR|invalid_patch_payload");
+
+    const eraseAll = await patch({ expected_version: 1, ops: blocks.map((b) => ({ op: "delete", target: b.id })) });
+    expect(eraseAll.status).toBe(400);
+    expect(await eraseAll.text()).toBe("ERR|empty_content");
+
+    // Rejected requests never bump the version, so the note is still at v1.
+    const still = (await asJson(await app.request(`/api/v1/pages/${id}`, { headers: H_READ }))) as { version: number };
+    expect(still.version).toBe(1);
+
+    // A stale lock answers 409 with no snapshot written.
+    const stale = await patch({ expected_version: 9, ops: [{ op: "replace", target: blocks[blocks.length - 1].id, text: "nope" }] });
+    expect(stale.status).toBe(409);
+    expect(await stale.text()).toBe("ERR|version_conflict");
+    const before = await storage.query<{ c: number }>("SELECT COUNT(*) AS c FROM memo_snapshots WHERE memo_id = ?", [id]);
+    expect(before[0].c).toBe(0);
+
+    const ok = await patch({ expected_version: 1, ops: [{ op: "replace", target: blocks[blocks.length - 1].id, text: "Edited line" }] });
+    expect(ok.status).toBe(200);
+    const snaps = await storage.query<{ version: number; reason: string; content: string }>(
+      "SELECT version, reason, content FROM memo_snapshots WHERE memo_id = ?",
+      [id],
+    );
+    expect(snaps.length).toBe(1);
+    expect(snaps[0].version).toBe(1);
+    expect(snaps[0].reason).toBe("patch");
+    expect(snaps[0].content).toContain("Only line");
+  });
+
+  it("66. Obsidian export ships _braidlog/manifest.json; `.md` files stay plain and re-import clean", async () => {
+    const { app, storage } = setupTestApp();
+    const target = (await asJson(await ingest(app, "# Manifest Target\n\nbody"))) as { id: string };
+    const src = (await asJson(await ingest(app, "# Manifest Source\n\n[[Manifest Target]]", ["zipped"]))) as { id: string };
+    await storage.execute(
+      "INSERT INTO comments (id, memo_id, content, author, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ["cm-1", src.id, "note to self", "muse", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"],
+    );
+
+    const zip = await app.request("/api/v1/export/obsidian", { headers: H_READ });
+    expect(zip.status).toBe(200);
+    const entries = readZipEntries(new Uint8Array(await zip.arrayBuffer()));
+    const manifestEntry = entries.find((e) => e.name === "_braidlog/manifest.json");
+    expect(manifestEntry).toBeTruthy();
+    const manifest = JSON.parse(manifestEntry!.text) as {
+      version: number;
+      exported_at: string;
+      note_count: number;
+      notes: Array<{
+        id: string;
+        title: string;
+        file: string;
+        version: number;
+        created_at: string;
+        updated_at: string;
+        last_actor: string;
+        tags: string[];
+        comments: Array<{ content: string }>;
+        edges: Array<{ direction: string; src_id: string; dst_id: string; rel: string }>;
+      }>;
+    };
+    expect(manifest.version).toBe(1);
+    expect(manifest.exported_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(manifest.note_count).toBe(2);
+    const note = manifest.notes.find((n) => n.id === src.id)!;
+    expect(note.title).toBe("Manifest Source");
+    expect(note.file).toBe("Manifest Source.md");
+    expect(note.version).toBe(1);
+    expect(note.last_actor).toBe("rina-main");
+    expect(note.tags).toContain("zipped");
+    expect(note.comments.map((c) => c.content)).toEqual(["note to self"]);
+    expect(note.edges.some((e) => e.direction === "out" && e.rel === "wikilink" && e.dst_id === target.id)).toBe(true);
+    const targetNote = manifest.notes.find((n) => n.id === target.id)!;
+    expect(targetNote.edges.some((e) => e.direction === "in" && e.src_id === src.id)).toBe(true);
+    expect(
+      entries
+        .filter((e) => e.name.endsWith(".md"))
+        .map((e) => e.name)
+        .sort(),
+    ).toEqual(["Manifest Source.md", "Manifest Target.md"]);
+
+    // Re-importing the same ZIP must skip `_braidlog/` and still import both notes.
+    const fresh = new NodeSqliteAdapter(":memory:", initSql);
+    const app2 = createSupernoteApp({ storage: fresh, bootstrapTokens: { "tok-write": { agentId: "rina-main", role: "write" } } });
+    const back = await app2.request("/api/v1/import", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ files: entries.map((e) => ({ path: e.name, content: e.text })) }),
+    });
+    expect(back.status).toBe(200);
+    expect((await asJson(back)).imported).toBe(2);
+    const notesOnly = await fresh.first<{ c: number }>("SELECT COUNT(*) AS c FROM memos");
+    expect(notesOnly?.c).toBe(2);
+  });
 });
 
 describe("Markdown link safety (M5)", () => {

@@ -114,6 +114,8 @@ export function App() {
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<"auth" | "error" | null>(null);
   const [totalNotes, setTotalNotes] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [search, setSearch] = useState("");
   const [searchText, setSearchText] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -212,6 +214,9 @@ export function App() {
       const tot = Number(data.total ?? list.length);
       setItems(list);
       setTotalNotes(tot);
+      // Keyset cursor from `/api/v1/query` (list mode): a workspace bigger than one page
+      // keeps the rest one press away instead of silently ending at 40 notes.
+      setNextCursor((data.next_cursor as string | null | undefined) ?? null);
       setListError(null);
       if (!q.trim()) {
         setAllItems(list);
@@ -221,6 +226,35 @@ export function App() {
       setListError("error");
     } finally {
       setListLoading(false);
+    }
+  };
+
+  const loadMore = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetch(`/api/v1/query?limit=40&cursor=${encodeURIComponent(nextCursor)}`, {
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        setListError("error");
+        return;
+      }
+      const data = await res.json();
+      const page = (data.items ?? []) as MemoSummary[];
+      setItems((prev) => {
+        const seen = new Set(prev.map((i) => i.id));
+        const merged = [...prev, ...page.filter((i) => !seen.has(i.id))];
+        setAllItems(merged);
+        return merged;
+      });
+      setTotalNotes(Number(data.total ?? totalNotes));
+      setNextCursor((data.next_cursor as string | null | undefined) ?? null);
+      setListError(null);
+    } catch {
+      setListError("error");
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -1265,6 +1299,7 @@ export function App() {
                   {tagFilter ? t("empty.filter") : search ? t("empty.search") : t("empty.notes")}
                 </div>
               ) : (
+                <>
                 <div
                   className={
                     viewMode === "gallery"
@@ -1338,6 +1373,18 @@ export function App() {
                     );
                   })}
                 </div>
+                {!search && !tagFilter && nextCursor && (
+                  <button
+                    type="button"
+                    onClick={() => void loadMore()}
+                    disabled={loadingMore}
+                    className="stitch-btn mt-3 h-10 w-full justify-center text-[13px] font-medium disabled:opacity-60"
+                    style={{ backgroundColor: "var(--surface-2)", color: "var(--text)" }}
+                  >
+                    {loadingMore ? t("common.loadingMore") : t("common.loadMore")}
+                  </button>
+                )}
+                </>
               )}
             </div>
           ) : detail ? (
