@@ -80,3 +80,11 @@ For writes (`ingest`), pass a `write` or `admin` Bearer token (`read` tokens and
 - **AI expansion budget (`P1-4`)**: keyword misses may ask the AI for synonyms. Results are cached per normalized query (200 entries, 1h TTL) and capped at 200 expansions per UTC day; the JSON response reports `ai_expansion: { source: "ai" | "cache" | "capped", used_today, daily_cap }`. On `capped`, refine your own keywords instead of retrying.
 - **Error Handling**: Any `ERR|...` response or non-2xx status must halt batch writes immediately; never silently skip errors.
 - **MCP vs REST**: Use `/api/v1/mcp` (JSON-RPC 2.0) for tool-calling agents and `/api/v1/*` REST for scripts and web clients.
+
+## 4. Collaboration Endpoints
+
+- **Who am I** — `GET /api/v1/auth/me` → `{ agent_id, role }`. Check it once at startup instead of guessing your scope.
+- **Comments** — `GET /api/v1/pages/<id>/comments` to read, `POST` with `{ content }` to add one. The author is always your token's agent id; keep discussion out of the note body.
+- **Version history** — `GET /api/v1/pages/<id>/history` lists `memo_snapshots` newest first with the content of each version. To roll back, `PUT /api/v1/pages/<id>` with `expected_version = <current version>` and the snapshot's content — a restore is a normal versioned write, so the current content stays in the history.
+- **Trash** — `GET /api/v1/trash` lists soft-deleted notes; `POST /api/v1/pages/<id>/restore` brings one back; `DELETE /api/v1/pages/<id>?hard=true` (admin only) purges it for good.
+- **Tokens** — admin only: `GET/POST /api/v1/tokens`, `PATCH/DELETE /api/v1/tokens/:id`. `POST` returns the plaintext `bl_...` token once (`201`); only its SHA-256 hash is stored. One live token per agent id, and the last admin cannot be demoted or revoked (`409 ERR|last_admin_protected`).

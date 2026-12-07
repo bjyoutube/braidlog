@@ -102,7 +102,7 @@ Braidlog では全体が 1 つの SQLite ワークスペースで、流れは短
 - **自然に育つグラフ**: `[[ウィキリンク]]` は取り込み・編集・インポートのたびに抽出され、`edges` に自動同期されます（`rel = 'wikilink'`、重複排除、消えたリンクのエッジ削除）。`POST /graph/sync` を手で呼ぶ必要はありません。
 - **上限のある AI コスト**: セマンティック検索の代替クエリ拡張はキャッシュ（200 件 / 1 時間 TTL）され、UTC 1 日 200 回に制限されます。`ai_expansion: { source, used_today, daily_cap }` で報告されます。
 - **SQLite の可搬性（ロックインなし）**: **`D1StorageAdapter`**（Cloudflare D1）と **`NodeSqliteAdapter`**（Node 22 内蔵 SQLite）が薄い `StorageAdapter` インターフェース（`src/storage/adapter.ts`）の下にあります。Turso/libsql アダプターも自作できます。
-- **2 つのアクセス経路**: ネイティブ **MCP JSON-RPC 2.0**（`/api/v1/mcp`、`/api/mcp`）、**OpenAPI 3.1**（`/api/v1/openapi.json`）、そして 20 行の `/api/v1/agent/guide`。
+- **2 つのアクセス経路**: ネイティブ **MCP JSON-RPC 2.0**（`/api/v1/mcp`、`/api/mcp`）、**OpenAPI 3.1**（`/api/v1/openapi.json`）、そして 25 行の `/api/v1/agent/guide`。
 - **添付も $0**: 写真・PDF・Excel などのバイナリは `POST /api/v1/files` で — Cloudflare では R2（`BUCKET` バインディング）、Node ではローカルディスク（`DATA_DIR/uploads`）に、同じ `BlobAdapter` の裏で保存されます。
 - **5 言語の Web UI**: EN / KO / JA / ZH / ES。日付書式も言語に従い、保存が黙って失敗する代わりに `409` 競合バナーがその言語で表示されます。
 - **クリーンルーム MIT**: AGPL の直接依存なしで MIT 実装しています。
@@ -136,6 +136,9 @@ Braidlog では全体が 1 つの SQLite ワークスペースで、流れは短
 - **楽観的ロックと実際の UI 通知。** 書き込みは `expected_version` を送ります。古い場合は `409 ERR|version_conflict` が返り、Web UI は保存できたふりをせず、その言語で競合バナーを出します。
 - **同じ認証の裏にある添付。** `POST /api/v1/files` は 1 ファイル最大 10 MB を R2（`BUCKET`）または `DATA_DIR/uploads` に保存します。作成画面のクリップボタンがアップロードし、Markdown リンクまで入れます。BLOB バックエンドがない場合は曖昧に失敗せず `501 ERR|blob_not_configured` を返します。
 - **手で管理しないグラフ。** すべての書き込みで `[[ウィキリンク]]` を再抽出し、重複エッジを統合し、消えたリンクのエッジを削除します。`GET /api/v1/graph/:id?as_of=` でその時点のグラフを読めます。
+- **人とエージェントを招待。** `HUMAN ⌄` メニューで権限を選んでトークンを発行し、人には `/#invite=<トークン>` リンクを、エージェントにはそのまま貼れるオンボーディング文を渡します。アクセス管理で一覧・権限変更・無効化ができ、トークンは一度だけ表示され、サーバーには SHA-256 ハッシュのみ保存されます。
+- **ゴミ箱・バージョン履歴・コメント。** 削除したノートは復元するか管理者が完全削除するまでゴミ箱に残ります。ノートのツールバーから履歴を開いてプレビューし、ワンクリックで戻せます。コメントは本文を変えずにノートの下へ残ります。
+- **人のための Markdown ツールバー。** 見出し、ファイル添付、太字、箇条書き、番号付き、チェックリスト、日時、全画面が作成欄とエディタの上に並びます。
 
 ### 2. より少なく読む: バイト予算
 
@@ -174,7 +177,7 @@ Braidlog では全体が 1 つの SQLite ワークスペースで、流れは短
 ### 4. マシンのための部分
 
 - **MCP JSON-RPC 2.0** — `/api/v1/mcp` と `/api/mcp`（`initialize`、`tools/list`、`tools/call`）。Cursor や Claude Desktop が数行の設定で接続できます。
-- **OpenAPI 3.1** — `/api/v1/openapi.json`、そしてエージェントが最初に読む `/llms.txt` と 20 行の `/api/v1/agent/guide`。
+- **OpenAPI 3.1** — `/api/v1/openapi.json`、そしてエージェントが最初に読む `/llms.txt` と 25 行の `/api/v1/agent/guide`。
 - **依存ゼロの CLI** — `skills/braidlog/scripts/sn.mjs` に `--toon`、`--cursor`、`--since`。SDK なしでもエージェントが作業できます。
 
 ## 他のツールとの比較
@@ -277,6 +280,18 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 Web 作成画面のクリップボタンがファイルをアップロードし、`![name](/api/v1/files/...)`（画像）または `[name](/api/v1/files/...)`（その他）を下書きに入れます。
 
+## 人とエージェントの招待 (`#invite`)
+
+トークンは SQL も再起動もなしに画面から発行できます。
+
+1. **人** — `HUMAN ⌄` → **招待とアクセス** で名前と権限（`読み取り`/`書き込み`/`管理者`）を選び、**招待を作成** を押します。`https://<サーバー>/#invite=<トークン>` リンクがコピーされます（対応ブラウザでは共有シートも使えます）。開いた人はその権限で入り、アドレスバーの秘密値はすぐ消えます。
+2. **AI エージェント** — 同じ画面で、サーバー URL・トークン・`skills/braidlog/SKILL.md`・確認用 `curl` 2 行を含むオンボーディング文をコピーして渡します。
+3. **アクセス管理（管理者のみ）** — 発行済みトークンのエージェント ID・権限・発行日を確認し、権限変更や無効化ができます。エージェント ID ごとに有効なトークンは 1 つで、入れ替えるときは先に無効化します。最後の `管理者` は降格も無効化もできません（`409 ERR|last_admin_protected`）。
+4. トークンは発行応答（`201 { token: "bl_…" }`）で一度だけ表示され、サーバーには `sha256(token)` のみ保存されます。`GET /api/v1/tokens` はハッシュも原文も返しません。読み取り専用デモ（`READ_ONLY_DEMO=true`）は `403 ERR|demo_read_only` を返し、招待リンクも無視します。
+5. API でも同じ操作ができます: `POST /api/v1/tokens { agent_id, role }`、`PATCH /api/v1/tokens/:id { role }`、`DELETE /api/v1/tokens/:id`、`GET /api/v1/auth/me`。
+
+`HUMAN ⌄` の一番下にある **バグ報告 · お問い合わせ** から GitHub イシューとメールへ直接移動できます。
+
 ## API チートシート（v2）
 
 | 呼び出し | 得られるもの |
@@ -293,6 +308,11 @@ Web 作成画面のクリップボタンがファイルをアップロードし�
 | `GET /api/v1/export/obsidian` | ボルト全体を ZIP で |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0（`initialize`、`tools/list`、`tools/call`） |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | マシン向けオンボーディング |
+| `GET /api/v1/auth/me` | 現在のトークン (`agent_id`, `role`) |
+| `GET\|POST /api/v1/tokens` · `PATCH\|DELETE /api/v1/tokens/:id` | 管理者向けトークン管理 (`bl_…` は一度だけ) |
+| `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | ゴミ箱一覧・復元・管理者の完全削除 |
+| `GET /api/v1/pages/:id/history` | バージョン履歴（新しい順） |
+| `GET\|POST /api/v1/pages/:id/comments` | コメント閲覧・投稿（`write` が必要） |
 
 ## ローカル実行・テスト
 
@@ -304,7 +324,7 @@ npm run dev:demo  # デモノート入りの読み取り専用インスタンス
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 48/48 の契約テスト（tests/contract.test.ts）
+npm test          # 78/78 の契約テスト（tests/contract.test.ts）
 npm run bench
 ```
 
@@ -317,7 +337,6 @@ npm run bench
 - **Turso/libsql アダプター** — 三つ目の `StorageAdapter`。D1 やローカル SQLite だけでなく、ホスト型 libsql でも同じ API を動かします。
 - **本格的なグラフビュー** — `wikilink` と時間軸のエッジは保存され `/api/v1/graph/:id` で読めますが、Web UI はまだノートを一件ずつ表示します。
 - **Webhook / SSE 通知** — エージェントが `?since_version=` をポーリングし続けずに「ノートが変わった」を受け取れるようにします。未着手で、現在サポートされるのはポーリングです。
-- **トークン管理 UI** — `read` / `write` / `admin` スコープはサーバー側で既に強制されますが、発行は `agent_tokens` テーブルにハッシュ行を入れるか `BOOTSTRAP_TOKEN` を使う方法です。
 
 他のアイデアがあれば機能リクエストの issue でどうぞ。
 

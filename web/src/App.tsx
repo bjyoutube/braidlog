@@ -1,28 +1,41 @@
 import {
   ArrowLeft,
   BarChart3,
+  Bold,
   Check,
+  Clock,
   ChevronDown,
   ChevronRight,
   Download,
   Copy,
   Globe,
+  Hash,
+  History,
+  ImagePlus,
   KeyRound,
   LayoutGrid,
   List,
+  ListChecks,
+  ListOrdered,
+  Maximize2,
   Menu,
+  MessageSquare,
+  Minimize2,
   Palette,
-  Paperclip,
   Pencil,
+  RotateCcw,
   Search,
   Send,
+  Share2,
   Sparkles,
   Trash2,
   Upload,
+  UserPlus,
   X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createTranslator, LOCALE_OPTIONS, type Locale } from "./i18n";
+import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection, type EditorKind } from "./lib/editor";
 import { MarkdownView } from "./lib/markdown";
 
 const THEMES = [
@@ -52,6 +65,71 @@ interface MemoDetail {
   version: number;
   last_actor: string;
   updated_at: string;
+}
+
+type Role = "read" | "write" | "admin";
+
+interface TokenRow {
+  id: string;
+  agent_id: string;
+  role: Role;
+  created_at: string;
+}
+
+interface TrashRow {
+  id: string;
+  title: string;
+  summary_l0: string;
+  updated_at: string;
+  last_actor: string;
+  deleted_at: string | null;
+}
+
+interface HistoryRow {
+  id: string;
+  version: number;
+  content: string;
+  reason: string;
+  actor: string;
+  created_at: string;
+}
+
+interface CommentRow {
+  id: string;
+  content: string;
+  author: string;
+  created_at: string;
+}
+
+/**
+ * Magic invite link: `/#invite=<token>`. Read before React mounts so the secret never
+ * stays in the address bar (the hash is history-visible and can end up in a shared link).
+ */
+function readInviteToken(): string | null {
+  const m = window.location.hash.match(/^#invite=([A-Za-z0-9._~-]{8,256})$/);
+  return m ? m[1] : null;
+}
+
+/** The onboarding prompt an owner can paste into any agent (Claude Code, Cursor, Muse, ...). */
+function agentOnboardingPrompt(origin: string, token: string): string {
+  return [
+    "You are joining a Braidlog workspace as an AI agent.",
+    "",
+    `Server: ${origin}`,
+    `Token: ${token}`,
+    "Skill (read this first): skills/braidlog/SKILL.md in the Braidlog project (or ask the owner for it).",
+    "",
+    "Quick check:",
+    `  curl -s "${origin}/api/v1/auth/me" -H "Authorization: Bearer ${token}"`,
+    `  curl -s "${origin}/api/v1/query?limit=5" -H "Authorization: Bearer ${token}"`,
+    "",
+    "Rules:",
+    "- Read cheap first: L0 search (GET /api/v1/query), then ?view=outline, then the full note.",
+    "- Identity comes from the Bearer token only; never spoof X-Agent-Id.",
+    "- Every edit sends expected_version; on ERR|version_conflict re-read, merge and retry.",
+    "- Use POST /api/v1/pages/<id>/comments for discussion instead of editing the note body.",
+    "- Errors look like ERR|<code>; stop and report rather than guessing.",
+  ].join("\n");
 }
 
 function tagsOf(item: MemoSummary): string[] {
@@ -131,8 +209,6 @@ export function App() {
   const [submitting, setSubmitting] = useState(false);
   const [demoMode, setDemoMode] = useState(false);
   const [blobEnabled, setBlobEnabled] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [attachState, setAttachState] = useState("");
 
   // Mobile drawer swipe state (zero flash on close)
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -145,7 +221,6 @@ export function App() {
   const [outlineWidth, setOutlineWidth] = useState<number>(() => Number(localStorage.getItem("sn2.outlineW")) || 240);
   const mainRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
 
   // AI Insight, Wikilink preview, Delete confirm, Stats & Import modals
   const [insightMd, setInsightMd] = useState("");
@@ -161,6 +236,39 @@ export function App() {
   const [statsRows, setStatsRows] = useState<Array<{ agent_id: string; calls: number; res_bytes: number }>>([]);
   const [importOpen, setImportOpen] = useState(false);
 
+  // Collaboration & admin surfaces: who am I, invites, trash, history, comments.
+  const [myRole, setMyRole] = useState<Role | null>(null);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteKind, setInviteKind] = useState<"human" | "agent">("human");
+  const [inviteName, setInviteName] = useState("");
+  const [inviteRole, setInviteRole] = useState<Role>("write");
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteMsg, setInviteMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [inviteOutput, setInviteOutput] = useState("");
+  const [inviteShare, setInviteShare] = useState<{ url: string; text: string } | null>(null);
+  const [tokens, setTokens] = useState<TokenRow[]>([]);
+  const [tokensLoading, setTokensLoading] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashRows, setTrashRows] = useState<TrashRow[]>([]);
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRows, setHistoryRows] = useState<HistoryRow[]>([]);
+  const [historyCurrent, setHistoryCurrent] = useState<number | null>(null);
+  const [historyPick, setHistoryPick] = useState<string | null>(null);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [comments, setComments] = useState<CommentRow[]>([]);
+  const [commentDraft, setCommentDraft] = useState("");
+  const [commentBusy, setCommentBusy] = useState(false);
+  const [toast, setToast] = useState("");
+
+  // Markdown toolbar (composer + inline editor): cursors, uploads and fullscreen.
+  const draftRef = useRef<HTMLTextAreaElement>(null);
+  const editRef = useRef<HTMLTextAreaElement>(null);
+  const toolbarFileRef = useRef<HTMLInputElement>(null);
+  const [toolbarTarget, setToolbarTarget] = useState<EditorKind>("draft");
+  const [composerFull, setComposerFull] = useState(false);
+  const [editorFull, setEditorFull] = useState(false);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("sn2.theme", theme);
@@ -171,6 +279,11 @@ export function App() {
     localStorage.setItem("sn2.locale", locale);
   }, [locale]);
 
+  const showToast = (message: string) => {
+    setToast(message);
+    window.setTimeout(() => setToast(""), 4000);
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -179,6 +292,11 @@ export function App() {
       setImportOpen(false);
       setStatsOpen(false);
       setThemeMenuOpen(false);
+      setInviteOpen(false);
+      setTrashOpen(false);
+      setHistoryOpen(false);
+      setComposerFull(false);
+      setEditorFull(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -259,6 +377,11 @@ export function App() {
   };
 
   useEffect(() => {
+    // `#invite=<token>` must leave the address bar as soon as we know whether this
+    // instance is writable: the hash is shared with screenshots, history and pasted links.
+    const invite = readInviteToken();
+    const clearInviteHash = () =>
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
     fetch("/api/v1/health")
       .then((r) => (r.ok ? r.json() : null))
       .then((h: { read_only_demo?: boolean; blob_enabled?: boolean } | null) => {
@@ -270,10 +393,65 @@ export function App() {
           // even when an older token is still sitting in localStorage.
           setToken("demo-public-readonly");
           localStorage.setItem("sn2.token", "demo-public-readonly");
+          if (invite) {
+            clearInviteHash();
+            showToast(t("invite.inviteDemoIgnored"));
+          }
+          return;
+        }
+        if (invite) {
+          localStorage.setItem("sn2.token", invite);
+          clearInviteHash();
+          showToast(t("invite.inviteApplied"));
+          // Same token as before still needs a workspace reload; a new one refetches via the [token] effect.
+          if (invite === token) void loadList("");
+          else setToken(invite);
         }
       })
       .catch(() => {});
+    // Runs once: the hash is consumed here, and the locale of this first paint is fine for toast text.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // The current token's role decides whether admin-only controls (manage access, purge) show.
+  useEffect(() => {
+    if (!token) {
+      setMyRole(null);
+      return;
+    }
+    let alive = true;
+    fetch("/api/v1/auth/me", { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((me: { role?: Role } | null) => {
+        if (alive) setMyRole(me?.role ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  // Comments follow the open note (by id, so a version reload does not refetch needlessly).
+  const detailId = detail?.id ?? null;
+  useEffect(() => {
+    if (!detailId) {
+      setComments([]);
+      setCommentDraft("");
+      return;
+    }
+    let alive = true;
+    fetch(`/api/v1/pages/${encodeURIComponent(detailId)}/comments`, { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { items?: CommentRow[] } | null) => {
+        if (alive) setComments(d?.items ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailId, token]);
 
   useEffect(() => {
     if (!token) {
@@ -400,6 +578,7 @@ export function App() {
 
   const closeDetail = () => {
     detailReqRef.current++;
+    setEditorFull(false);
     if (window.history.state?.memoId) {
       window.history.back();
     } else {
@@ -500,48 +679,6 @@ export function App() {
     }
   };
 
-  const attachDisabledReason = demoMode
-    ? t("attach.disabledDemo")
-    : !blobEnabled
-      ? t("attach.disabledNoBlob")
-      : "";
-
-  const uploadFile = async (fileList: FileList | null) => {
-    const file = fileList?.[0];
-    if (!file || uploading) return;
-    if (attachDisabledReason) {
-      setAttachState(attachDisabledReason);
-      window.setTimeout(() => setAttachState(""), 4200);
-      if (fileRef.current) fileRef.current.value = "";
-      return;
-    }
-    setUploading(true);
-    setAttachState(t("attach.uploading"));
-    try {
-      const form = new FormData();
-      form.set("file", file);
-      const res = await fetch("/api/v1/files", {
-        method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        body: form,
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const j = (await res.json()) as { url: string; content_type: string };
-      const safeName = file.name.replace(/[[\]]/g, "");
-      const markdown = /^image\//.test(j.content_type)
-        ? `![${safeName}](${j.url})`
-        : `[${safeName}](${j.url})`;
-      setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n${markdown}` : markdown));
-      setAttachState(t("attach.done"));
-    } catch {
-      setAttachState(t("attach.failed"));
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
-      window.setTimeout(() => setAttachState(""), 4200);
-    }
-  };
-
   const handleDelete = async () => {
     if (!detail) return;
     const res = await fetch(`/api/v1/pages/${detail.id}`, { method: "DELETE", headers: authHeaders() });
@@ -618,6 +755,445 @@ export function App() {
     if (r.ok) setStatsRows((await r.json()).agents ?? []);
     setStatsOpen(true);
   };
+
+  // --- Copy helper: clipboard API first, hidden textarea fallback for older webviews ---
+  const copyText = async (text: string): Promise<boolean> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  // --- Invite / access management ---
+  const loadTokens = async () => {
+    setTokensLoading(true);
+    try {
+      const r = await fetch("/api/v1/tokens", { headers: authHeaders() });
+      if (r.ok) setTokens(((await r.json()).items ?? []) as TokenRow[]);
+    } catch {
+      // the list is optional chrome; a failure leaves the panel empty
+    } finally {
+      setTokensLoading(false);
+    }
+  };
+
+  const openInvite = () => {
+    setInviteOpen(true);
+    setInviteMsg(null);
+    setInviteOutput("");
+    setInviteShare(null);
+    if (myRole === "admin") void loadTokens();
+  };
+
+  const createInvite = async () => {
+    if (inviteBusy) return;
+    if (demoMode) {
+      setInviteMsg({ kind: "err", text: t("invite.demoDisabled") });
+      return;
+    }
+    const name = inviteName.trim();
+    if (!name) {
+      setInviteMsg({ kind: "err", text: t("invite.nameLabel") });
+      return;
+    }
+    setInviteBusy(true);
+    setInviteMsg(null);
+    setInviteOutput("");
+    setInviteShare(null);
+    try {
+      const res = await fetch("/api/v1/tokens", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ agent_id: name, role: inviteRole }),
+      });
+      if (!res.ok) {
+        const code = (await res.text()).trim();
+        const text =
+          code === "ERR|agent_exists"
+            ? t("invite.agentExists")
+            : code === "ERR|last_admin_protected"
+              ? t("invite.lastAdmin")
+              : t("invite.createFailed");
+        setInviteMsg({ kind: "err", text });
+        return;
+      }
+      const data = (await res.json()) as { token: string };
+      const origin = window.location.origin;
+      if (inviteKind === "human") {
+        const link = `${origin}/#invite=${data.token}`;
+        setInviteOutput(link);
+        setInviteShare({ url: link, text: `${t("invite.title")} · Braidlog` });
+        const ok = await copyText(link);
+        setInviteMsg({ kind: ok ? "ok" : "err", text: ok ? t("invite.humanLinkCopied") : t("invite.createFailed") });
+      } else {
+        const prompt = agentOnboardingPrompt(origin, data.token);
+        setInviteOutput(prompt);
+        setInviteShare(null);
+        const ok = await copyText(prompt);
+        setInviteMsg({ kind: ok ? "ok" : "err", text: ok ? t("invite.agentPromptCopied") : t("invite.createFailed") });
+      }
+      setInviteName("");
+      if (myRole === "admin") await loadTokens();
+    } catch {
+      setInviteMsg({ kind: "err", text: t("invite.createFailed") });
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
+  const shareInvite = async () => {
+    if (!inviteShare || !navigator.share) return;
+    try {
+      await navigator.share({ title: "Braidlog", text: inviteShare.text, url: inviteShare.url });
+    } catch {
+      // the user dismissed the share sheet
+    }
+  };
+
+  const changeTokenRole = async (id: string, role: Role) => {
+    try {
+      const res = await fetch(`/api/v1/tokens/${id}`, {
+        method: "PATCH",
+        headers: authHeaders(),
+        body: JSON.stringify({ role }),
+      });
+      if (res.ok) {
+        setTokens((prev) => prev.map((tk) => (tk.id === id ? { ...tk, role } : tk)));
+        return;
+      }
+      const code = (await res.text()).trim();
+      showToast(code === "ERR|last_admin_protected" ? t("invite.lastAdmin") : t("error.actionFailed"));
+      await loadTokens();
+    } catch {
+      showToast(t("error.actionFailed"));
+    }
+  };
+
+  const revokeToken = async (row: TokenRow) => {
+    if (!window.confirm(t("invite.revokeConfirm"))) return;
+    try {
+      const res = await fetch(`/api/v1/tokens/${row.id}`, { method: "DELETE", headers: authHeaders() });
+      if (res.ok) {
+        setTokens((prev) => prev.filter((tk) => tk.id !== row.id));
+        return;
+      }
+      const code = (await res.text()).trim();
+      showToast(code === "ERR|last_admin_protected" ? t("invite.lastAdmin") : t("error.actionFailed"));
+    } catch {
+      showToast(t("error.actionFailed"));
+    }
+  };
+
+  // --- Trash ---
+  const openTrash = async () => {
+    setTrashOpen(true);
+    setTrashBusy(true);
+    setTrashRows([]);
+    try {
+      const r = await fetch("/api/v1/trash", { headers: authHeaders() });
+      if (r.ok) setTrashRows(((await r.json()).items ?? []) as TrashRow[]);
+      else showToast(t("error.actionFailed"));
+    } catch {
+      showToast(t("error.actionFailed"));
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
+  const restoreTrashed = async (id: string) => {
+    setTrashBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${id}/restore`, { method: "POST", headers: authHeaders() });
+      if (res.ok) {
+        setTrashRows((prev) => prev.filter((row) => row.id !== id));
+        showToast(t("trash.restored"));
+        await loadList(search);
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
+  const purgeTrashed = async (id: string) => {
+    if (!window.confirm(t("trash.purgeConfirm"))) return;
+    setTrashBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${id}?hard=true`, { method: "DELETE", headers: authHeaders() });
+      if (res.ok) {
+        setTrashRows((prev) => prev.filter((row) => row.id !== id));
+        await loadList(search);
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
+  // --- Version history ---
+  const openHistory = async () => {
+    if (!detail) return;
+    setHistoryOpen(true);
+    setHistoryBusy(true);
+    setHistoryRows([]);
+    setHistoryPick(null);
+    setHistoryCurrent(detail.version);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}/history`, { headers: authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setHistoryRows((data.items ?? []) as HistoryRow[]);
+        setHistoryCurrent(Number(data.current?.version ?? detail.version));
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } catch {
+      showToast(t("error.actionFailed"));
+    } finally {
+      setHistoryBusy(false);
+    }
+  };
+
+  const restoreVersion = async () => {
+    if (!detail || !historyPick || demoMode) return;
+    const snap = historyRows.find((row) => row.id === historyPick);
+    if (!snap) return;
+    if (!window.confirm(t("history.restoreConfirm"))) return;
+    setHistoryBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body: JSON.stringify({ expected_version: detail.version, content_md: snap.content }),
+      });
+      if (res.ok) {
+        setHistoryOpen(false);
+        showToast(t("history.restored"));
+        await openDetail(detail.id);
+        await loadList(search);
+      } else if (res.status === 409) {
+        showToast(t("note.editConflict"));
+        await openHistory();
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setHistoryBusy(false);
+    }
+  };
+
+  // --- Comments ---
+  const postComment = async () => {
+    if (!detail || demoMode || commentBusy || !commentDraft.trim()) return;
+    setCommentBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}/comments`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ content: commentDraft.trim() }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { comment: CommentRow };
+        setComments((prev) => [...prev, data.comment]);
+        setCommentDraft("");
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setCommentBusy(false);
+    }
+  };
+
+  const roleLabel = (role: Role) =>
+    role === "read" ? t("role.read") : role === "write" ? t("role.write") : t("role.admin");
+
+  // --- Markdown toolbar (composer + inline editor) ---
+  const editorValue = (kind: EditorKind) => (kind === "draft" ? draft : editDraft);
+  const setEditorValue = (kind: EditorKind, next: string) => {
+    if (kind === "draft") setDraft(next);
+    else setEditDraft(next);
+  };
+  const editorEl = (kind: EditorKind) => (kind === "draft" ? draftRef.current : editRef.current);
+
+  const applyEditorResult = (kind: EditorKind, result: { text: string; selStart: number; selEnd: number }) => {
+    setEditorValue(kind, result.text);
+    const el = editorEl(kind);
+    if (!el) return;
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(result.selStart, result.selEnd);
+    });
+  };
+
+  const runToolbarAction = (kind: EditorKind, action: "heading" | "bold" | "bullet" | "numbered" | "check" | "stamp") => {
+    const el = editorEl(kind);
+    const value = editorValue(kind);
+    const start = el?.selectionStart ?? value.length;
+    const end = el?.selectionEnd ?? value.length;
+    const result =
+      action === "heading"
+        ? toggleHeading(value, start, end)
+        : action === "bold"
+          ? wrapSelection(value, start, end, "**", "**", t("editor.bold"))
+          : action === "bullet"
+            ? prefixLines(value, start, end, () => "- ")
+            : action === "numbered"
+              ? prefixLines(value, start, end, (i) => `${i + 1}. `)
+              : action === "check"
+                ? prefixLines(value, start, end, () => "- [ ] ")
+                : insertText(value, start, end, localStamp());
+    applyEditorResult(kind, result);
+  };
+
+  const pickEditorFile = (kind: EditorKind) => {
+    if (demoMode) {
+      showToast(t("attach.disabledDemo"));
+      return;
+    }
+    if (!blobEnabled) {
+      showToast(t("attach.disabledNoBlob"));
+      return;
+    }
+    setToolbarTarget(kind);
+    toolbarFileRef.current?.click();
+  };
+
+  const handleEditorFile = async (fileList: FileList | null) => {
+    const file = fileList?.[0];
+    if (toolbarFileRef.current) toolbarFileRef.current.value = "";
+    if (!file) return;
+    try {
+      const form = new FormData();
+      form.set("file", file);
+      const res = await fetch("/api/v1/files", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const uploaded = (await res.json()) as { url: string; content_type: string };
+      const safeName = file.name.replace(/[[\]]/g, "");
+      const markdown = /^image\//.test(uploaded.content_type)
+        ? `![${safeName}](${uploaded.url})`
+        : `[${safeName}](${uploaded.url})`;
+      const kind = toolbarTarget;
+      const value = editorValue(kind);
+      const el = editorEl(kind);
+      const start = el?.selectionStart ?? value.length;
+      const end = el?.selectionEnd ?? value.length;
+      applyEditorResult(kind, insertText(value, start, end, markdown));
+      showToast(t("attach.done"));
+    } catch {
+      showToast(t("attach.failed"));
+    }
+  };
+
+  const renderEditorToolbar = (kind: EditorKind, full: boolean, onToggleFull: () => void) => {
+    const fileBlocked = demoMode || !blobEnabled;
+    const fileTitle = demoMode ? t("attach.disabledDemo") : !blobEnabled ? t("attach.disabledNoBlob") : t("editor.file");
+    const btn = "stitch-btn h-7 w-7 shrink-0 justify-center p-0";
+    return (
+      <div
+        role="toolbar"
+        aria-label={t("editor.toolbar")}
+        className="flex w-full flex-nowrap items-center gap-0.5 overflow-x-auto rounded-lg border p-0.5"
+        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+      >
+        <button
+          type="button"
+          title={t("editor.heading")}
+          aria-label={t("editor.heading")}
+          onClick={() => runToolbarAction(kind, "heading")}
+          className={btn}
+        >
+          <Hash className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title={fileTitle}
+          aria-label={t("editor.file")}
+          disabled={fileBlocked}
+          onClick={() => pickEditorFile(kind)}
+          className={`${btn} disabled:cursor-not-allowed disabled:opacity-40`}
+        >
+          <ImagePlus className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title={t("editor.bold")}
+          aria-label={t("editor.bold")}
+          onClick={() => runToolbarAction(kind, "bold")}
+          className={btn}
+        >
+          <Bold className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title={t("editor.bullet")}
+          aria-label={t("editor.bullet")}
+          onClick={() => runToolbarAction(kind, "bullet")}
+          className={btn}
+        >
+          <List className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title={t("editor.numbered")}
+          aria-label={t("editor.numbered")}
+          onClick={() => runToolbarAction(kind, "numbered")}
+          className={btn}
+        >
+          <ListOrdered className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title={t("editor.checklist")}
+          aria-label={t("editor.checklist")}
+          onClick={() => runToolbarAction(kind, "check")}
+          className={btn}
+        >
+          <ListChecks className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title={t("editor.timestamp")}
+          aria-label={t("editor.timestamp")}
+          onClick={() => runToolbarAction(kind, "stamp")}
+          className={btn}
+        >
+          <Clock className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          title={full ? t("editor.collapse") : t("editor.expand")}
+          aria-label={full ? t("editor.collapse") : t("editor.expand")}
+          aria-pressed={full}
+          onClick={onToggleFull}
+          className={btn}
+        >
+          {full ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+        </button>
+      </div>
+    );
+  };
+
+  const historyPreview = historyRows.find((row) => row.id === historyPick) ?? null;
 
   const headings = headingsOf(detail?.content_md ?? "");
 
@@ -811,6 +1387,39 @@ export function App() {
                   type="button"
                   onClick={() => {
                     setAccountMenuOpen(false);
+                    setAccountSub("none");
+                    onClose?.();
+                    openInvite();
+                  }}
+                  className="flex h-10 items-center justify-between gap-2.5 rounded-xl px-3 hover:bg-white/5"
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <UserPlus className="size-4 shrink-0 opacity-75" />
+                    <span className="truncate">{t("invite.menu")}</span>
+                  </span>
+                  {myRole && (
+                    <span className="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                      {roleLabel(myRole)}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    setAccountSub("none");
+                    onClose?.();
+                    void openTrash();
+                  }}
+                  className="flex h-10 items-center gap-2.5 rounded-xl px-3 hover:bg-white/5"
+                >
+                  <Trash2 className="size-4 opacity-75" />
+                  {t("trash.menu")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
                     onClose?.();
                     void exportObsidian();
                   }}
@@ -836,6 +1445,25 @@ export function App() {
               <div className="flex items-center justify-between border-t px-4 py-2.5 text-xs" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
                 <span>Braidlog</span>
                 <span>MIT</span>
+              </div>
+              <div
+                className="flex items-center gap-2 border-t px-4 py-1.5 text-[11px]"
+                style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+              >
+                <a
+                  href="https://github.com/aipodobong/braidlog/issues/new"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="hover:underline"
+                >
+                  {t("support.bug")}
+                </a>
+                <span aria-hidden="true" className="opacity-40">
+                  ·
+                </span>
+                <a href="mailto:podobong@gmail.com" className="hover:underline">
+                  {t("support.email")}
+                </a>
               </div>
             </div>
           </>
@@ -941,6 +1569,12 @@ export function App() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden">
+      <input
+        ref={toolbarFileRef}
+        type="file"
+        className="hidden"
+        onChange={(e) => void handleEditorFile(e.target.files)}
+      />
       {/* Desktop Sidebar */}
       <aside
         className="hidden w-64 shrink-0 flex-col border-r p-3 md:flex"
@@ -1164,47 +1798,28 @@ export function App() {
               )}
 
               {/* Composer */}
-              <div className="stitch-card p-3.5">
+              <div
+                className={
+                  composerFull
+                    ? "stitch-card fixed inset-0 z-40 flex flex-col gap-2 rounded-none p-3 sm:p-4"
+                    : "stitch-card p-3.5"
+                }
+              >
                 <textarea
-                  rows={3}
+                  ref={draftRef}
+                  rows={composerFull ? 20 : 3}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   placeholder={t("composer.placeholder")}
-                  className="w-full resize-none bg-transparent text-[14px] leading-relaxed outline-none"
+                  className={`w-full resize-none bg-transparent text-[14px] leading-relaxed outline-none ${
+                    composerFull ? "min-h-0 flex-1" : ""
+                  }`}
                 />
+                <div className="mt-2">{renderEditorToolbar("draft", composerFull, () => setComposerFull((v) => !v))}</div>
                 <div className="mt-1.5 flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => fileRef.current?.click()}
-                      disabled={uploading || Boolean(attachDisabledReason)}
-                      title={attachDisabledReason || t("attach.add")}
-                      aria-label={t("attach.add")}
-                      className="stitch-btn h-9 w-9 hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-45"
-                    >
-                      <Paperclip className="size-[17px]" />
-                    </button>
-                    <input
-                      ref={fileRef}
-                      type="file"
-                      className="hidden"
-                      onChange={(e) => void uploadFile(e.target.files)}
-                    />
-                    {attachState ? (
-                      <span
-                        className="truncate text-xs"
-                        style={{ color: attachState === t("attach.failed") ? "#f87171" : "var(--muted)" }}
-                      >
-                        {attachState}
-                      </span>
-                    ) : (
-                      attachDisabledReason && (
-                        <span className="hidden truncate text-xs sm:inline" style={{ color: "var(--muted)" }}>
-                          {attachDisabledReason}
-                        </span>
-                      )
-                    )}
-                  </div>
+                  <span className="hidden min-w-0 truncate text-xs sm:inline" style={{ color: "var(--muted)" }}>
+                    {demoMode ? t("attach.disabledDemo") : !blobEnabled ? t("attach.disabledNoBlob") : ""}
+                  </span>
                   <button
                     type="button"
                     disabled={submitting || !draft.trim()}
@@ -1403,6 +2018,16 @@ export function App() {
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
+                      onClick={() => void openHistory()}
+                      aria-label={t("history.title")}
+                      title={t("history.title")}
+                      className="stitch-btn h-9 w-9 justify-center p-0"
+                      style={{ backgroundColor: "var(--surface-2)" }}
+                    >
+                      <History className="size-4" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         void navigator.clipboard.writeText(detail.content_md);
                         setCopied(true);
@@ -1474,7 +2099,13 @@ export function App() {
                 )}
 
                 {editing ? (
-                  <div className="flex flex-col gap-3">
+                  <div
+                    className={
+                      editorFull
+                        ? "fixed inset-0 z-40 flex flex-col gap-3 overflow-y-auto bg-[var(--bg)] p-3 sm:p-4"
+                        : "flex flex-col gap-3"
+                    }
+                  >
                     {editError && (
                       <div
                         role="alert"
@@ -1493,12 +2124,16 @@ export function App() {
                       </div>
                     )}
                     <textarea
-                      rows={16}
+                      ref={editRef}
+                      rows={editorFull ? 24 : 16}
                       value={editDraft}
                       onChange={(e) => setEditDraft(e.target.value)}
-                      className="w-full rounded-xl border p-3 font-mono text-[13px] leading-relaxed outline-none"
+                      className={`w-full rounded-xl border p-3 font-mono text-[13px] leading-relaxed outline-none ${
+                        editorFull ? "min-h-0 flex-1" : ""
+                      }`}
                       style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
                     />
+                    {renderEditorToolbar("edit", editorFull, () => setEditorFull((v) => !v))}
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
@@ -1525,6 +2160,67 @@ export function App() {
                 ) : (
                   <MarkdownView content={detail.content_md} onWikiClick={handleWikiClick} />
                 )}
+
+                {/* Comments — the note stays one voice; discussion sits underneath it. */}
+                <section className="mt-6 border-t pt-4" style={{ borderColor: "var(--border)" }}>
+                  <div className="mb-2 flex items-center gap-1.5 text-xs font-bold" style={{ color: "var(--muted)" }}>
+                    <MessageSquare className="size-3.5" />
+                    {t("comments.title")} · {comments.length}
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {comments.length === 0 && (
+                      <span className="text-xs" style={{ color: "var(--muted)" }}>
+                        {t("comments.empty")}
+                      </span>
+                    )}
+                    {comments.map((cm) => (
+                      <article
+                        key={cm.id}
+                        className="rounded-xl border p-2.5"
+                        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                      >
+                        <div
+                          className="mb-1 flex items-center justify-between gap-2 text-[11px]"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          <span className="truncate">🤖 {cm.author}</span>
+                          <time className="stitch-tabular shrink-0" dateTime={cm.created_at}>
+                            {formatStamp(cm.created_at, locale)}
+                          </time>
+                        </div>
+                        <p className="whitespace-pre-wrap text-[13px] leading-relaxed">{cm.content}</p>
+                      </article>
+                    ))}
+                  </div>
+                  {demoMode ? (
+                    <p className="mt-2 text-xs" style={{ color: "var(--muted)" }}>
+                      {t("comments.demoDisabled")}
+                    </p>
+                  ) : (
+                    <div className="mt-2 flex items-end gap-1.5">
+                      <textarea
+                        rows={2}
+                        value={commentDraft}
+                        onChange={(e) => setCommentDraft(e.target.value)}
+                        placeholder={t("comments.placeholder")}
+                        aria-label={t("comments.placeholder")}
+                        className="min-w-0 flex-1 resize-none rounded-xl border p-2.5 text-[13px] leading-relaxed outline-none"
+                        style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+                      />
+                      <button
+                        type="button"
+                        disabled={commentBusy || !commentDraft.trim()}
+                        onClick={() => void postComment()}
+                        aria-label={t("comments.send")}
+                        title={t("comments.send")}
+                        className="stitch-btn h-9 w-9 shrink-0 justify-center rounded-full text-white disabled:opacity-40"
+                        style={{ backgroundColor: "var(--accent)" }}
+                      >
+                        <Send className="size-4" />
+                      </button>
+                    </div>
+                  )}
+                </section>
               </div>
 
               {/* Desktop Draggable Outline Divider */}
@@ -1681,6 +2377,393 @@ export function App() {
         </div>
       )}
 
+      {/* Invite / Access Modal */}
+      {inviteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4 sm:items-center"
+          onClick={() => setInviteOpen(false)}
+        >
+          <div
+            className="my-auto w-full max-w-md rounded-2xl border p-5 shadow-xl"
+            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold">{t("invite.title")}</h3>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setInviteOpen(false)}
+                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <p className="mb-3 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+              {t("invite.secureNote")}
+            </p>
+
+            {demoMode ? (
+              <div className="flex flex-col gap-3">
+                <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+                  {t("invite.demoDisabled")}
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyText(`${window.location.origin}/`);
+                    setInviteMsg({
+                      kind: ok ? "ok" : "err",
+                      text: ok ? t("invite.humanLinkCopied") : t("error.actionFailed"),
+                    });
+                  }}
+                  className="stitch-btn h-10 w-full justify-center gap-2 text-xs font-medium"
+                  style={{ backgroundColor: "var(--surface-2)" }}
+                >
+                  <Copy className="size-4" /> {t("invite.copyDemoLink")}
+                </button>
+              </div>
+            ) : (
+              <>
+                <div
+                  className="mb-3 grid grid-cols-2 gap-1 rounded-xl border p-1"
+                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+                  role="group"
+                  aria-label={t("invite.title")}
+                >
+                  {(["human", "agent"] as const).map((kind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      aria-pressed={inviteKind === kind}
+                      onClick={() => setInviteKind(kind)}
+                      className={`flex h-9 items-center justify-center gap-1.5 rounded-lg text-xs font-medium ${
+                        inviteKind === kind ? "stitch-accent-soft" : "hover:bg-white/5"
+                      }`}
+                    >
+                      {kind === "human" ? <UserPlus className="size-3.5" /> : <Sparkles className="size-3.5" />}
+                      {kind === "human" ? t("invite.human") : t("invite.agent")}
+                    </button>
+                  ))}
+                </div>
+                <label className="mb-1 block text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                  {t("invite.nameLabel")}
+                </label>
+                <input
+                  value={inviteName}
+                  maxLength={64}
+                  onChange={(e) => setInviteName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void createInvite();
+                  }}
+                  placeholder={t("invite.nameLabel")}
+                  className="h-9 w-full rounded-lg border px-2.5 text-xs outline-none"
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                />
+                <label className="mb-1 mt-3 block text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                  {t("invite.roleLabel")}
+                </label>
+                <select
+                  value={inviteRole}
+                  onChange={(e) => setInviteRole(e.target.value as Role)}
+                  aria-label={t("invite.roleLabel")}
+                  className="h-9 w-full rounded-lg border px-2 text-xs outline-none"
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                >
+                  <option value="read">{roleLabel("read")}</option>
+                  <option value="write">{roleLabel("write")}</option>
+                  <option value="admin">{roleLabel("admin")}</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={inviteBusy}
+                  onClick={() => void createInvite()}
+                  className="stitch-btn mt-3 h-10 w-full justify-center gap-2 text-xs font-semibold text-white disabled:opacity-50"
+                  style={{ backgroundColor: "var(--accent)" }}
+                >
+                  <UserPlus className="size-4" /> {t("invite.create")}
+                </button>
+              </>
+            )}
+
+            {inviteMsg && (
+              <p
+                role="status"
+                className="mt-3 text-xs leading-relaxed"
+                style={{ color: inviteMsg.kind === "ok" ? "#34d399" : "#f87171" }}
+              >
+                {inviteMsg.text}
+              </p>
+            )}
+
+            {inviteOutput && (
+              <div className="mt-2">
+                <textarea
+                  readOnly
+                  rows={inviteKind === "agent" ? 7 : 2}
+                  value={inviteOutput}
+                  onFocus={(e) => e.currentTarget.select()}
+                  aria-label={t("invite.create")}
+                  className="w-full resize-none rounded-lg border p-2 font-mono text-[11px] leading-relaxed"
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                />
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await copyText(inviteOutput);
+                      if (ok) {
+                        setInviteMsg({
+                          kind: "ok",
+                          text: inviteKind === "agent" ? t("invite.agentPromptCopied") : t("invite.humanLinkCopied"),
+                        });
+                      }
+                    }}
+                    className="stitch-btn h-8 gap-1.5 px-2.5 text-xs"
+                    style={{ backgroundColor: "var(--surface-2)" }}
+                  >
+                    <Copy className="size-3.5" /> {t("invite.copyAgain")}
+                  </button>
+                  {inviteShare && typeof navigator !== "undefined" && "share" in navigator && (
+                    <button
+                      type="button"
+                      onClick={() => void shareInvite()}
+                      className="stitch-btn h-8 gap-1.5 px-2.5 text-xs"
+                      style={{ backgroundColor: "var(--surface-2)" }}
+                    >
+                      <Share2 className="size-3.5" /> {t("invite.share")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {myRole === "admin" && (
+              <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+                <div className="mb-2 text-xs font-bold" style={{ color: "var(--muted)" }}>
+                  {t("invite.manage")}
+                </div>
+                {tokensLoading && (
+                  <span className="text-xs" style={{ color: "var(--muted)" }}>
+                    {t("common.loadingMore")}
+                  </span>
+                )}
+                <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto">
+                  {tokens.map((tk) => (
+                    <div
+                      key={tk.id}
+                      className="flex items-center gap-1.5 rounded-lg border p-1.5"
+                      style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                    >
+                      <span className="min-w-0 flex-1 truncate text-xs">🤖 {tk.agent_id}</span>
+                      <select
+                        value={tk.role}
+                        onChange={(e) => void changeTokenRole(tk.id, e.target.value as Role)}
+                        aria-label={`${tk.agent_id} · ${t("invite.roleLabel")}`}
+                        className="h-7 shrink-0 rounded-md border px-1 text-[11px] outline-none"
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                      >
+                        <option value="read">{roleLabel("read")}</option>
+                        <option value="write">{roleLabel("write")}</option>
+                        <option value="admin">{roleLabel("admin")}</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => void revokeToken(tk)}
+                        aria-label={`${t("invite.revoke")} ${tk.agent_id}`}
+                        title={t("invite.revoke")}
+                        className="stitch-btn h-7 w-7 shrink-0 justify-center p-0 text-red-500"
+                        style={{ backgroundColor: "var(--bg)" }}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Trash Modal */}
+      {trashOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4 sm:items-center"
+          onClick={() => setTrashOpen(false)}
+        >
+          <div
+            className="my-auto w-full max-w-md rounded-2xl border p-5 shadow-xl"
+            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold">{t("trash.title")}</h3>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setTrashOpen(false)}
+                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            {trashBusy && trashRows.length === 0 && (
+              <span className="text-xs" style={{ color: "var(--muted)" }}>
+                {t("common.loadingMore")}
+              </span>
+            )}
+            {!trashBusy && trashRows.length === 0 && (
+              <p className="py-4 text-center text-xs" style={{ color: "var(--muted)" }}>
+                {t("trash.empty")}
+              </p>
+            )}
+            <div className="flex max-h-[60vh] flex-col gap-1.5 overflow-y-auto">
+              {trashRows.map((row) => (
+                <div
+                  key={row.id}
+                  className="flex flex-col gap-1.5 rounded-xl border p-2.5"
+                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                >
+                  <span className="truncate text-[13px] font-semibold">{row.title}</span>
+                  <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                    🤖 {row.last_actor} · {formatStamp(row.updated_at, locale)}
+                  </span>
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      disabled={trashBusy}
+                      onClick={() => void restoreTrashed(row.id)}
+                      className="stitch-btn h-8 gap-1.5 px-2.5 text-xs disabled:opacity-45"
+                      style={{ backgroundColor: "var(--bg)" }}
+                    >
+                      <RotateCcw className="size-3.5" /> {t("trash.restore")}
+                    </button>
+                    {myRole === "admin" && (
+                      <button
+                        type="button"
+                        disabled={trashBusy}
+                        onClick={() => void purgeTrashed(row.id)}
+                        title={t("trash.purgeConfirm")}
+                        className="stitch-btn h-8 gap-1.5 px-2.5 text-xs text-red-500 disabled:opacity-45"
+                        style={{ backgroundColor: "var(--bg)" }}
+                      >
+                        <Trash2 className="size-3.5" /> {t("trash.purge")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {myRole !== "admin" && trashRows.length > 0 && (
+              <p className="mt-2 text-[11px]" style={{ color: "var(--muted)" }}>
+                {t("trash.adminOnly")}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Version History Modal */}
+      {historyOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4 sm:items-center"
+          onClick={() => setHistoryOpen(false)}
+        >
+          <div
+            className="my-auto w-full max-w-2xl rounded-2xl border p-5 shadow-xl"
+            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold">
+                {t("history.title")}
+                {historyCurrent !== null && (
+                  <span className="ml-2 text-xs font-normal" style={{ color: "var(--muted)" }}>
+                    {t("history.current")} v{historyCurrent}
+                  </span>
+                )}
+              </h3>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setHistoryOpen(false)}
+                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            {historyBusy && historyRows.length === 0 && (
+              <span className="text-xs" style={{ color: "var(--muted)" }}>
+                {t("common.loadingMore")}
+              </span>
+            )}
+            {!historyBusy && historyRows.length === 0 && (
+              <p className="py-6 text-center text-xs" style={{ color: "var(--muted)" }}>
+                {t("history.empty")}
+              </p>
+            )}
+            <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+              {historyRows.map((row) => (
+                <button
+                  key={row.id}
+                  type="button"
+                  aria-pressed={historyPick === row.id}
+                  onClick={() => setHistoryPick(row.id)}
+                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs ${
+                    historyPick === row.id ? "stitch-accent-soft" : "hover:opacity-80"
+                  }`}
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
+                >
+                  <span className="stitch-tabular shrink-0 font-semibold">v{row.version}</span>
+                  <span className="min-w-0 flex-1 truncate" style={{ color: "var(--muted)" }}>
+                    {row.reason} · 🤖 {row.actor}
+                  </span>
+                  <time className="shrink-0 text-[11px]" style={{ color: "var(--muted)" }} dateTime={row.created_at}>
+                    {formatStamp(row.created_at, locale)}
+                  </time>
+                </button>
+              ))}
+            </div>
+            {historyPreview && (
+              <div className="mt-3">
+                <div className="mb-1 text-[11px]" style={{ color: "var(--muted)" }}>
+                  {t("history.preview")} · v{historyPreview.version}
+                </div>
+                <div
+                  className="max-h-64 overflow-y-auto rounded-xl border p-3"
+                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+                >
+                  <MarkdownView content={historyPreview.content} onWikiClick={handleWikiClick} />
+                </div>
+                <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+                  {demoMode && (
+                    <p className="m-0 mr-auto text-[11px]" style={{ color: "var(--muted)" }}>
+                      {t("note.editDemoNote")}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={historyBusy || demoMode || historyPreview.version === historyCurrent}
+                    onClick={() => void restoreVersion()}
+                    className="stitch-btn h-9 gap-1.5 px-3 text-xs font-semibold text-white disabled:opacity-45"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    <RotateCcw className="size-3.5" /> {t("history.restore")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Import Modal */}
       {importOpen && (
         <div
@@ -1713,6 +2796,17 @@ export function App() {
               className="w-full text-xs"
             />
           </div>
+        </div>
+      )}
+
+      {/* Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="pointer-events-none fixed bottom-4 left-1/2 z-[60] w-max max-w-[92vw] -translate-x-1/2 truncate rounded-full border px-4 py-2 text-xs shadow-lg"
+          style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
+        >
+          {toast}
         </div>
       )}
 

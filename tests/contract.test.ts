@@ -8,6 +8,7 @@ import { NodeSqliteAdapter } from "../src/storage/sqlite-adapter.js";
 import type { VectorAdapter } from "../src/storage/adapter.js";
 import { blocksToMarkdown, markdownToBlocks } from "../src/lib/note-utils.js";
 import { createTranslator } from "../web/src/i18n.js";
+import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection } from "../web/src/lib/editor.js";
 
 const initSql = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
 const ftsSql = readFileSync(new URL("../migrations/0002_fts5.sql", import.meta.url), "utf8");
@@ -52,7 +53,9 @@ describe("Braidlog Contract Suite (48 checks)", () => {
     expect(guide.status).toBe(200);
     const guideText = await guide.text();
     expect(guideText).toContain("Braidlog");
-    expect(guideText.split("\n").length).toBe(20);
+    expect(guideText.split("\n").length).toBe(25);
+    expect(guideText).toContain("/api/v1/tokens");
+    expect(guideText).toContain("GET /api/v1/trash");
 
     const spec = await app.request("/api/v1/openapi.json");
     expect(spec.status).toBe(200);
@@ -63,7 +66,11 @@ describe("Braidlog Contract Suite (48 checks)", () => {
     const llmsText = await llms.text();
     expect(llmsText).toContain("/api/v1/agent/guide");
     expect(llmsText).toContain("/api/v1/mcp");
-    expect(llmsText.split("\n").length).toBeLessThanOrEqual(20);
+    expect(llmsText).toContain("/api/v1/tokens");
+    expect(llmsText).toContain("/api/v1/trash");
+    expect(llmsText).toContain("/history");
+    expect(llmsText).toContain("/comments");
+    expect(llmsText.split("\n").length).toBeLessThanOrEqual(30);
   });
 
   it("2. Scoped auth enforces read-only vs write tokens with ERR| codes", async () => {
@@ -1250,9 +1257,10 @@ describe("READ_ONLY_DEMO public read access (5 checks)", () => {
     });
     expect(mcp.status).toBe(401);
 
-    // There is no token-management API in Braidlog v2, so the path is simply absent.
+    // Token management exists now, but a read-only demo never issues or lists tokens.
     const tokens = await demo.request("/api/v1/tokens");
-    expect(tokens.status).toBe(404);
+    expect(tokens.status).toBe(403);
+    expect(await tokens.text()).toBe("ERR|demo_read_only");
   });
 
   it("43. READ_ONLY_DEMO: a bogus Bearer token is rejected, never downgraded to the demo actor", async () => {
@@ -2094,5 +2102,390 @@ describe("Markdown link safety (M5)", () => {
     expect(isSafeUrl("mailto:a@b.c", { mailto: true })).toBe(true);
     expect(isSafeUrl("mailto:a@b.c")).toBe(false);
     expect(isSafeUrl("")).toBe(false);
+  });
+});
+
+describe("Collaboration & admin features (14 checks)", () => {
+  const A_ADMIN = { Authorization: "Bearer tok-admin", "Content-Type": "application/json" };
+  const H_WRITE_ONLY = { Authorization: "Bearer tok-write", "Content-Type": "application/json" };
+  const H_READ_ONLY = { Authorization: "Bearer tok-read" };
+
+  function setupAdminApp(readOnlyDemo = false) {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      readOnlyDemo,
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner-admin", role: "admin" },
+        "tok-write": { agentId: "rina-main", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    return { app, storage };
+  }
+
+  const seed = async (app: ReturnType<typeof setupAdminApp>["app"], content: string) =>
+    (await asJson(
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: H_WRITE_ONLY,
+        body: JSON.stringify({ content }),
+      }),
+    )) as { id: string };
+
+  it("67. Token API is admin-only: 401 anonymous, 403 read/write, 403 demo_read_only", async () => {
+    const { app } = setupAdminApp();
+    const anon = await app.request("/api/v1/tokens");
+    expect(anon.status).toBe(401);
+    expect(await anon.text()).toBe("ERR|unauthorized");
+
+    for (const headers of [H_READ_ONLY, H_WRITE_ONLY, { Authorization: "Bearer tok-admin" }]) {
+      const res = await app.request("/api/v1/tokens", { headers });
+      // `tok-admin` without a body is a valid GET and must pass the gate.
+      if (headers.Authorization === "Bearer tok-admin") expect(res.status).toBe(200);
+      else {
+        expect(res.status).toBe(403);
+        expect(await res.text()).toBe("ERR|admin_required");
+      }
+    }
+
+    const demo = setupAdminApp(true).app;
+    const demoAnon = await demo.request("/api/v1/tokens");
+    expect(demoAnon.status).toBe(403);
+    expect(await demoAnon.text()).toBe("ERR|demo_read_only");
+    const demoAdmin = await demo.request("/api/v1/tokens", { headers: A_ADMIN });
+    expect(demoAdmin.status).toBe(403);
+    expect(await demoAdmin.text()).toBe("ERR|demo_read_only");
+  });
+
+  it("68. Issue a token once, list it without hashes, change its role, revoke it", async () => {
+    const { app } = setupAdminApp();
+    const created = await app.request("/api/v1/tokens", {
+      method: "POST",
+      headers: A_ADMIN,
+      body: JSON.stringify({ agent_id: "keyring-3", role: "write" }),
+    });
+    expect(created.status).toBe(201);
+    const issued = (await created.json()) as { id: string; token: string; role: string; agent_id: string };
+    expect(issued.agent_id).toBe("keyring-3");
+    expect(issued.role).toBe("write");
+    expect(issued.token).toMatch(/^bl_[0-9a-f]{32}$/);
+
+    // The fresh token authenticates as its own agent, not as the admin who issued it.
+    const me = (await asJson(await app.request("/api/v1/auth/me", { headers: { Authorization: `Bearer ${issued.token}` } }))) as any;
+    expect(me.agent_id).toBe("keyring-3");
+    expect(me.role).toBe("write");
+    expect((await app.request("/api/v1/query", { headers: { Authorization: `Bearer ${issued.token}` } })).status).toBe(200);
+
+    // Validation + uniqueness.
+    const dup = await app.request("/api/v1/tokens", { method: "POST", headers: A_ADMIN, body: JSON.stringify({ agent_id: "keyring-3", role: "read" }) });
+    expect(dup.status).toBe(409);
+    expect(await dup.text()).toBe("ERR|agent_exists");
+    for (const bad of [{ agent_id: "bad/id", role: "read" }, { agent_id: "", role: "read" }, { agent_id: "ok-name", role: "root" }, { agent_id: "x".repeat(65), role: "read" }]) {
+      const res = await app.request("/api/v1/tokens", { method: "POST", headers: A_ADMIN, body: JSON.stringify(bad) });
+      expect(res.status).toBe(400);
+    }
+
+    // List never leaks hashes or plaintext.
+    const listed = await app.request("/api/v1/tokens", { headers: A_ADMIN });
+    const listBody = await listed.text();
+    expect(listBody).toContain("keyring-3");
+    expect(listBody).not.toContain(issued.token);
+    expect(listBody).not.toContain("token_hash");
+    const listJson = JSON.parse(listBody) as { items: Array<{ id: string; agent_id: string; role: string; created_at: string }> };
+    const row = listJson.items.find((it) => it.agent_id === "keyring-3")!;
+    expect(Object.keys(row).sort()).toEqual(["agent_id", "created_at", "id", "role"]);
+
+    // Role changes take effect on the next request.
+    const promoted = await app.request(`/api/v1/tokens/${issued.id}`, { method: "PATCH", headers: A_ADMIN, body: JSON.stringify({ role: "admin" }) });
+    expect(promoted.status).toBe(200);
+    expect(((await promoted.json()) as any).role).toBe("admin");
+    const badRole = await app.request(`/api/v1/tokens/${issued.id}`, { method: "PATCH", headers: A_ADMIN, body: JSON.stringify({ role: "owner" }) });
+    expect(badRole.status).toBe(400);
+    expect(await badRole.text()).toBe("ERR|invalid_role");
+    const missing = await app.request("/api/v1/tokens/does-not-exist", { method: "PATCH", headers: A_ADMIN, body: JSON.stringify({ role: "read" }) });
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toBe("ERR|token_not_found");
+
+    // `keyring-3` is the only admin row now, so revoking it is refused until a second
+    // admin exists (bootstrap tokens are not rows in `agent_tokens`).
+    const lastAdmin = await app.request(`/api/v1/tokens/${issued.id}`, { method: "DELETE", headers: A_ADMIN });
+    expect(lastAdmin.status).toBe(409);
+    expect(await lastAdmin.text()).toBe("ERR|last_admin_protected");
+    await app.request("/api/v1/tokens", { method: "POST", headers: A_ADMIN, body: JSON.stringify({ agent_id: "admin-two", role: "admin" }) });
+
+    // Revoke: the token stops working immediately.
+    const revoked = await app.request(`/api/v1/tokens/${issued.id}`, { method: "DELETE", headers: A_ADMIN });
+    expect(revoked.status).toBe(200);
+    expect(((await revoked.json()) as any).revoked).toBe(1);
+    expect((await app.request("/api/v1/query", { headers: { Authorization: `Bearer ${issued.token}` } })).status).toBe(401);
+    expect((await app.request(`/api/v1/tokens/${issued.id}`, { method: "DELETE", headers: A_ADMIN })).status).toBe(404);
+  });
+
+  it("69. Last admin token cannot be demoted or revoked (409 last_admin_protected)", async () => {
+    const { app } = setupAdminApp();
+    const issue = async (agent_id: string) =>
+      (await asJson(await app.request("/api/v1/tokens", { method: "POST", headers: A_ADMIN, body: JSON.stringify({ agent_id, role: "admin" }) }))) as { id: string };
+    const a = await issue("admin-a");
+    const b = await issue("admin-b");
+
+    expect((await app.request(`/api/v1/tokens/${a.id}`, { method: "DELETE", headers: A_ADMIN })).status).toBe(200);
+    const lastDemote = await app.request(`/api/v1/tokens/${b.id}`, { method: "PATCH", headers: A_ADMIN, body: JSON.stringify({ role: "write" }) });
+    expect(lastDemote.status).toBe(409);
+    expect(await lastDemote.text()).toBe("ERR|last_admin_protected");
+    const lastRevoke = await app.request(`/api/v1/tokens/${b.id}`, { method: "DELETE", headers: A_ADMIN });
+    expect(lastRevoke.status).toBe(409);
+    expect(await lastRevoke.text()).toBe("ERR|last_admin_protected");
+
+    // With a second admin in place the same demotion is allowed again.
+    await issue("admin-c");
+    expect((await app.request(`/api/v1/tokens/${b.id}`, { method: "PATCH", headers: A_ADMIN, body: JSON.stringify({ role: "write" }) })).status).toBe(200);
+  });
+
+  it("70. GET /trash lists only trashed notes, read+ only, never public in the demo", async () => {
+    const { app, storage } = setupAdminApp();
+    const keep = await seed(app, "# Kept\n\nLive note.");
+    const gone = await seed(app, "# Gone\n\nTrashed note.");
+    expect((await app.request(`/api/v1/pages/${gone.id}`, { method: "DELETE", headers: H_WRITE_ONLY })).status).toBe(200);
+
+    const list = (await asJson(await app.request("/api/v1/trash", { headers: H_READ_ONLY }))) as any;
+    expect(list.ok).toBe(true);
+    expect(list.total).toBe(1);
+    expect(list.items[0].id).toBe(gone.id);
+    expect(list.items[0].title).toBe("Gone");
+    expect(Object.keys(list.items[0])).toEqual(expect.arrayContaining(["summary_l0", "updated_at", "last_actor"]));
+    expect(list.items.some((it: any) => it.id === keep.id)).toBe(false);
+
+    expect((await app.request("/api/v1/trash")).status).toBe(401);
+
+    // Demo: anonymous and tokenless callers stay 401 — trash is not a public read path.
+    const demo = setupTestApp({ storage, readOnlyDemo: true }).app;
+    expect((await demo.request("/api/v1/trash")).status).toBe(401);
+    expect((await demo.request("/api/v1/trash", { headers: H_READ_ONLY })).status).toBe(200);
+  });
+
+  it("71. Version history returns snapshots newest first with content; 404 on unknown/trashed", async () => {
+    const { app, storage } = setupAdminApp();
+    const note = await seed(app, "# History Note\n\nv1 body");
+    for (const body of ["v2 body", "v3 body"]) {
+      const res = await app.request(`/api/v1/pages/${note.id}`, { method: "PUT", headers: H_WRITE_ONLY, body: JSON.stringify({ expected_version: 1, content_md: `# History Note\n\n${body}` }) });
+      // expected_version must be the live one, so read it back each round.
+      if (res.status === 409) {
+        const fresh = (await asJson(await app.request(`/api/v1/pages/${note.id}`, { headers: H_READ_ONLY }))) as any;
+        await app.request(`/api/v1/pages/${note.id}`, { method: "PUT", headers: H_WRITE_ONLY, body: JSON.stringify({ expected_version: fresh.version, content_md: `# History Note\n\n${body}` }) });
+      }
+    }
+    const history = (await asJson(await app.request(`/api/v1/pages/${note.id}/history`, { headers: H_READ_ONLY }))) as any;
+    expect(history.ok).toBe(true);
+    expect(history.current.version).toBe(3);
+    expect(history.items.map((it: any) => it.version)).toEqual([2, 1]);
+    expect(history.items[0].content).toContain("v2 body");
+    expect(history.items[1].content).toContain("v1 body");
+    expect(history.total).toBe(2);
+
+    const limited = (await asJson(await app.request(`/api/v1/pages/${note.id}/history?limit=1`, { headers: H_READ_ONLY }))) as any;
+    expect(limited.items.length).toBe(1);
+    expect(limited.total).toBe(2);
+
+    expect((await app.request("/api/v1/pages/nope/history", { headers: H_READ_ONLY })).status).toBe(404);
+    await app.request(`/api/v1/pages/${note.id}`, { method: "DELETE", headers: H_WRITE_ONLY });
+    const trashed = await app.request(`/api/v1/pages/${note.id}/history`, { headers: H_READ_ONLY });
+    expect(trashed.status).toBe(404);
+    expect(await trashed.text()).toBe("ERR|page_not_found");
+
+    // History is a public read in the read-only demo, like page reads.
+    const demo = setupTestApp({ storage, readOnlyDemo: true }).app;
+    const live = await seed(app, "# Demo History\n\nbody");
+    expect((await demo.request(`/api/v1/pages/${live.id}/history`)).status).toBe(200);
+  });
+
+  it("72. Restoring a history snapshot is a normal PUT with expected_version", async () => {
+    const { app } = setupAdminApp();
+    const note = await seed(app, "# Rollback\n\nfirst draft");
+    await app.request(`/api/v1/pages/${note.id}`, { method: "PUT", headers: H_WRITE_ONLY, body: JSON.stringify({ expected_version: 1, content_md: "# Rollback\n\nsecond draft" }) });
+    const history = (await asJson(await app.request(`/api/v1/pages/${note.id}/history`, { headers: H_READ_ONLY }))) as any;
+    const snapshot = history.items[0];
+    const restore = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: H_WRITE_ONLY,
+      body: JSON.stringify({ expected_version: history.current.version, content_md: snapshot.content }),
+    });
+    expect(restore.status).toBe(200);
+    const page = (await asJson(await app.request(`/api/v1/pages/${note.id}`, { headers: H_READ_ONLY }))) as any;
+    expect(page.content_md).toBe(snapshot.content);
+    expect(page.version).toBe(3);
+  });
+
+  it("73. Comments: read+ list, write+ post with token identity, demo_read_only on POST", async () => {
+    const { app, storage } = setupAdminApp();
+    const note = await seed(app, "# Talk\n\nComment target.");
+
+    expect((await app.request(`/api/v1/pages/${note.id}/comments`)).status).toBe(401);
+    const empty = (await asJson(await app.request(`/api/v1/pages/${note.id}/comments`, { headers: H_READ_ONLY }))) as any;
+    expect(empty.total).toBe(0);
+
+    const readPost = await app.request(`/api/v1/pages/${note.id}/comments`, { method: "POST", headers: H_READ_ONLY, body: JSON.stringify({ content: "hi" }) });
+    expect(readPost.status).toBe(403);
+    expect(await readPost.text()).toBe("ERR|forbidden_read_only_token");
+
+    const bad = await app.request(`/api/v1/pages/${note.id}/comments`, { method: "POST", headers: H_WRITE_ONLY, body: JSON.stringify({ content: "   " }) });
+    expect(bad.status).toBe(400);
+    expect(await bad.text()).toBe("ERR|empty_content");
+    const huge = await app.request(`/api/v1/pages/${note.id}/comments`, { method: "POST", headers: H_WRITE_ONLY, body: JSON.stringify({ content: "x".repeat(32_769) }) });
+    expect(huge.status).toBe(400);
+    expect(await huge.text()).toBe("ERR|comment_too_large");
+
+    const posted = await app.request(`/api/v1/pages/${note.id}/comments`, { method: "POST", headers: H_WRITE_ONLY, body: JSON.stringify({ content: " 첫 댓글 " }) });
+    expect(posted.status).toBe(201);
+    const created = (await posted.json()) as any;
+    expect(created.comment.author).toBe("rina-main");
+    expect(created.comment.content).toBe("첫 댓글");
+
+    const list = (await asJson(await app.request(`/api/v1/pages/${note.id}/comments`, { headers: H_READ_ONLY }))) as any;
+    expect(list.total).toBe(1);
+    expect(list.items[0].author).toBe("rina-main");
+
+    expect((await app.request("/api/v1/pages/nope/comments", { headers: H_READ_ONLY })).status).toBe(404);
+    await app.request(`/api/v1/pages/${note.id}`, { method: "DELETE", headers: H_WRITE_ONLY });
+    expect((await app.request(`/api/v1/pages/${note.id}/comments`, { headers: H_READ_ONLY })).status).toBe(404);
+    expect((await app.request(`/api/v1/pages/${note.id}/comments`, { method: "POST", headers: H_WRITE_ONLY, body: JSON.stringify({ content: "late" }) })).status).toBe(404);
+
+    // Demo: comments are readable without a token, but never writable.
+    const demo = setupTestApp({ storage, readOnlyDemo: true }).app;
+    const demoNote = await seed(app, "# Demo Talk\n\nbody");
+    expect((await demo.request(`/api/v1/pages/${demoNote.id}/comments`)).status).toBe(200);
+    const demoPost = await demo.request(`/api/v1/pages/${demoNote.id}/comments`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "nope" }) });
+    expect(demoPost.status).toBe(403);
+    expect(await demoPost.text()).toBe("ERR|demo_read_only");
+  });
+
+  it("74. Purge from trash is admin-only and removes the note for good", async () => {
+    const { app } = setupAdminApp();
+    const note = await seed(app, "# Purge Me\n\nbody");
+    await app.request(`/api/v1/pages/${note.id}`, { method: "DELETE", headers: H_WRITE_ONLY });
+    const writePurge = await app.request(`/api/v1/pages/${note.id}?hard=true`, { method: "DELETE", headers: H_WRITE_ONLY });
+    expect(writePurge.status).toBe(403);
+    expect(await writePurge.text()).toBe("ERR|hard_delete_forbidden");
+    const adminPurge = await app.request(`/api/v1/pages/${note.id}?hard=true`, { method: "DELETE", headers: A_ADMIN });
+    expect(adminPurge.status).toBe(200);
+    const trash = (await asJson(await app.request("/api/v1/trash", { headers: H_READ_ONLY }))) as any;
+    expect(trash.items.some((it: any) => it.id === note.id)).toBe(false);
+  });
+
+  it("75. /auth/me answers the token's role; demo says read + read_only_demo", async () => {
+    const { app, storage } = setupAdminApp();
+    const admin = (await asJson(await app.request("/api/v1/auth/me", { headers: A_ADMIN }))) as any;
+    expect(admin).toMatchObject({ ok: true, agent_id: "owner-admin", role: "admin", read_only_demo: false });
+    const reader = (await asJson(await app.request("/api/v1/auth/me", { headers: H_READ_ONLY }))) as any;
+    expect(reader.role).toBe("read");
+    expect((await app.request("/api/v1/auth/me")).status).toBe(401);
+
+    const demo = setupTestApp({ storage, readOnlyDemo: true }).app;
+    const demoMe = (await asJson(await demo.request("/api/v1/auth/me", { headers: H_READ_ONLY }))) as any;
+    expect(demoMe).toMatchObject({ agent_id: "muse", role: "read", read_only_demo: true });
+    expect((await demo.request("/api/v1/auth/me")).status).toBe(401);
+  });
+
+  it("76. OpenAPI documents tokens, trash, history and comments", async () => {
+    const { app } = setupAdminApp();
+    const doc = (await asJson(await app.request("/api/v1/openapi.json"))) as any;
+    for (const path of ["/api/v1/tokens", "/api/v1/tokens/{id}", "/api/v1/trash", "/api/v1/pages/{id}/history", "/api/v1/pages/{id}/comments", "/api/v1/auth/me"]) {
+      expect(doc.paths[path]).toBeTruthy();
+    }
+    expect(doc.paths["/api/v1/pages/{id}/comments"].post).toBeTruthy();
+  });
+
+  it("77. New UI copy exists in all 5 locales (no English fallback)", () => {
+    const en = createTranslator("en");
+    const keys = [
+      "invite.menu",
+      "invite.title",
+      "invite.human",
+      "invite.agent",
+      "invite.nameLabel",
+      "invite.roleLabel",
+      "invite.create",
+      "invite.createFailed",
+      "invite.demoDisabled",
+      "invite.copyDemoLink",
+      "invite.humanLinkCopied",
+      "invite.agentPromptCopied",
+      "invite.share",
+      "invite.manage",
+      "invite.revoke",
+      "invite.revokeConfirm",
+      "invite.agentExists",
+      "invite.lastAdmin",
+      "invite.inviteApplied",
+      "invite.inviteDemoIgnored",
+      "trash.menu",
+      "trash.title",
+      "trash.empty",
+      "trash.restore",
+      "trash.purge",
+      "trash.purgeConfirm",
+      "trash.restored",
+      "history.title",
+      "history.current",
+      "history.empty",
+      "history.restore",
+      "history.restoreConfirm",
+      "history.restored",
+      "history.preview",
+      "comments.title",
+      "comments.empty",
+      "comments.placeholder",
+      "comments.send",
+      "comments.demoDisabled",
+      "error.actionFailed",
+      "invite.copyAgain",
+      "invite.secureNote",
+      "trash.adminOnly",
+      "support.bug",
+      "support.email",
+      "editor.toolbar",
+      "editor.heading",
+      "editor.file",
+      "editor.bold",
+      "editor.bullet",
+      "editor.numbered",
+      "editor.checklist",
+      "editor.timestamp",
+      "editor.expand",
+      "editor.collapse",
+      "role.read",
+      "role.write",
+      "role.admin",
+    ] as const;
+    for (const key of keys) {
+      expect(en(key).length).toBeGreaterThan(0);
+      for (const locale of ["ko", "ja", "zh", "es"] as const) {
+        const message = createTranslator(locale)(key);
+        expect(message.length).toBeGreaterThan(0);
+        expect(message).not.toBe(en(key));
+      }
+    }
+  });
+});
+
+describe("Editor toolbar helpers (1 check)", () => {
+  it("78. Heading toggle, bullet/numbered/checklist prefixes, bold wrap, insert and timestamp", () => {
+    const heading = toggleHeading("body line", 3, 3);
+    expect(heading.text).toBe("# body line");
+    expect(toggleHeading(heading.text, heading.selStart, heading.selStart).text).toBe("body line");
+    expect(toggleHeading("## keep level", 0, 0).text).toBe("keep level");
+
+    expect(prefixLines("one\ntwo", 0, 7, () => "- ").text).toBe("- one\n- two");
+    expect(prefixLines("one\ntwo", 0, 7, (i) => `${i + 1}. `).text).toBe("1. one\n2. two");
+    // An existing marker is replaced, not stacked.
+    expect(prefixLines("- one\ntwo", 0, 9, () => "- [ ] ").text).toBe("- [ ] one\n- [ ] two");
+
+    expect(wrapSelection("say hi", 4, 6, "**", "**", "bold").text).toBe("say **hi**");
+    const empty = wrapSelection("", 0, 0, "**", "**", "굵게");
+    expect(empty.text).toBe("**굵게**");
+    expect(empty.selStart).toBe(2);
+
+    expect(insertText("abc", 1, 1, "[X]").text).toBe("a[X]bc");
+    expect(localStamp(new Date(2026, 11, 7, 9, 5))).toBe("2026-12-07 09:05");
   });
 });

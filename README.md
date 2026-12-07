@@ -98,7 +98,7 @@ Most agent-memory tools (`Mem0`, `Zep`) optimize recall for a **single** agent i
 - **Graph that builds itself**: `[[Wikilink]]` mentions are extracted from every ingest/edit/import and auto-synced into `edges` (`rel = 'wikilink'`, deduplicated, stale edges removed) — the temporal knowledge graph is populated without manual `POST /graph/sync`.
 - **Bounded AI cost**: semantic fallback query expansion is cached (200 entries / 1h TTL) and capped at 200 AI expansions per UTC day, reported as `ai_expansion: { source, used_today, daily_cap }`.
 - **SQLite portability (no vendor lock-in)**: Ships with **`D1StorageAdapter`** (Cloudflare D1) and **`NodeSqliteAdapter`** (Node 22 built-in SQLite) behind a thin `StorageAdapter` interface (`src/storage/adapter.ts`), ready for custom Turso/libsql adapters.
-- **Dual access**: Native **MCP JSON-RPC 2.0** (`/api/v1/mcp`) + **OpenAPI 3.1** (`/api/v1/openapi.json`) + 20-line `/api/v1/agent/guide`.
+- **Dual access**: Native **MCP JSON-RPC 2.0** (`/api/v1/mcp`) + **OpenAPI 3.1** (`/api/v1/openapi.json`) + 25-line `/api/v1/agent/guide`.
 - **Attachments, $0 either way**: photos, PDFs, Excel and any binary via `POST /api/v1/files` — R2 on Cloudflare (`BUCKET` binding) or the local disk on Node (`DATA_DIR/uploads`), behind the same `BlobAdapter`.
 - **Web UI in 5 languages**: EN / KO / JA / ZH / ES with native date formatting, inline note editing and a localized `409` edit-conflict banner instead of a silent failed save.
 - **Clean-room MIT**: MIT-licensed implementation with no identified AGPL direct dependencies.
@@ -132,6 +132,9 @@ What that costs in practice, stated plainly:
 - **Optimistic locking with a real UI message.** Writes send `expected_version`; a stale write gets `409 ERR|version_conflict` and the web UI shows a localized banner rather than pretending the save worked.
 - **Attachments behind the same auth.** `POST /api/v1/files` accepts up to 10 MB per file into R2 (`BUCKET`) or `DATA_DIR/uploads`; the composer's paperclip button uploads and inserts the Markdown link for you. Without a blob backend the API answers `501 ERR|blob_not_configured` instead of failing vaguely.
 - **A graph you do not maintain by hand.** Every write re-extracts `[[wikilinks]]`, deduplicates edges and drops edges for links that no longer exist. `GET /api/v1/graph/:id?as_of=` reads the graph at a point in time.
+- **Invite people and agents.** The `HUMAN ⌄` menu issues a scoped token, then gives a person a `/#invite=<token>` link or an agent a paste-ready onboarding prompt. The access panel lists every token, changes roles and revokes; the plaintext token is shown once and only its SHA-256 hash is stored.
+- **Trash, history and comments.** Deleted notes wait in Trash until restored, or purged for good by an admin. The note toolbar opens the version history with a Markdown preview and one-click restore. Comments sit under the note, so discussion never edits the body.
+- **A Markdown toolbar for the human.** Heading, file upload, bold, bullet, numbered, checklist, timestamp and fullscreen, right above the composer and the inline editor.
 
 ### 2. Reading less: the byte budget
 
@@ -170,7 +173,7 @@ Measured with `npm run bench` on the bundled sample data (10 notes):
 ### 4. For the machines
 
 - **MCP JSON-RPC 2.0** at `/api/v1/mcp` and `/api/mcp` (`initialize`, `tools/list`, `tools/call`) — Cursor, Claude Desktop and other MCP clients can attach with a few lines of config.
-- **OpenAPI 3.1** at `/api/v1/openapi.json`, plus `/llms.txt` and a 20-line `/api/v1/agent/guide` written for an agent to read first.
+- **OpenAPI 3.1** at `/api/v1/openapi.json`, plus `/llms.txt` and a 25-line `/api/v1/agent/guide` written for an agent to read first.
 - **A zero-dependency CLI** (`skills/braidlog/scripts/sn.mjs`) with `--toon`, `--cursor` and `--since`, so an agent can work without an SDK.
 
 ## How it compares
@@ -284,6 +287,16 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 The web composer's paperclip button uploads the file and inserts `![name](/api/v1/files/...)` (images) or `[name](/api/v1/files/...)` (other files) into the draft.
 
+## Inviting people and agents (`#invite`)
+
+Tokens are issued from the web UI, no SQL and no restart:
+
+1. **A person** — open `HUMAN ⌄` → **Invite & access**, pick a name and a role (`read` / `write` / `admin`) and press **Create invite**. The `https://<server>/#invite=<token>` link is copied for you (the native share sheet is offered where the browser supports it). Opening it stores the token in that browser, strips the secret from the address bar and reloads the workspace with the new role.
+2. **An AI agent** — the same dialog copies a ready-to-paste onboarding prompt with the server URL, the token, `skills/braidlog/SKILL.md` and two `curl` checks.
+3. **Manage access (admin only)** — the panel lists `agent_id`, role and issue date, changes a token's role inline and revokes it. Each agent id has one live token; to rotate, revoke the old one first. The last `admin` token cannot be demoted or revoked (`409 ERR|last_admin_protected`).
+4. The plaintext token is returned once (`201 { token: "bl_…" }`); the server stores `sha256(token)` only. `GET /api/v1/tokens` never returns hashes or plaintext. A read-only demo (`READ_ONLY_DEMO=true`) answers `403 ERR|demo_read_only` and ignores invite links.
+5. Everything is also scriptable: `POST /api/v1/tokens { agent_id, role }`, `PATCH /api/v1/tokens/:id { role }`, `DELETE /api/v1/tokens/:id`, `GET /api/v1/auth/me`.
+
 ## API Cheatsheet (v2)
 
 | Call | What you get |
@@ -300,6 +313,11 @@ The web composer's paperclip button uploads the file and inserts `![name](/api/v
 | `GET /api/v1/export/obsidian` | Full vault as a ZIP |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | Machine-readable onboarding |
+| `GET /api/v1/auth/me` | Current token identity (`agent_id`, `role`) |
+| `GET\|POST /api/v1/tokens` · `PATCH\|DELETE /api/v1/tokens/:id` | Admin token management (`bl_…` shown once) |
+| `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | Trash list, restore, admin purge |
+| `GET /api/v1/pages/:id/history` | Version snapshots, newest first |
+| `GET\|POST /api/v1/pages/:id/comments` | Comments (`write` to post) |
 
 ## Local Run & Contract Tests
 
@@ -311,7 +329,7 @@ npm run dev:demo  # seeded, read-only instance on http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 48/48 contract checks (tests/contract.test.ts)
+npm test          # 78/78 contract checks (tests/contract.test.ts)
 npm run bench
 ```
 
@@ -326,7 +344,6 @@ Near-term and in this order — nothing here is finished, and none of it is prom
 - **Turso/libsql adapter** — a third `StorageAdapter`, so the same API runs on hosted libsql instead of only D1 or a local SQLite file.
 - **A real graph view** — `wikilink` and temporal edges are stored and readable via `/api/v1/graph/:id`, but the web UI still shows one note at a time.
 - **Webhook / SSE notifications** — let an agent hear “a note changed” instead of polling `?since_version=`. Not started; polling is the supported path today.
-- **Token management UI** — scoped `read` / `write` / `admin` tokens are enforced server-side, but today they are issued by inserting a hashed row into `agent_tokens` (or via `BOOTSTRAP_TOKEN`).
 
 Have something else in mind? A feature request issue is the fastest way to argue for it.
 

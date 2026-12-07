@@ -102,7 +102,7 @@ Braidlog에서는 이 전체가 SQLite 워크스페이스 하나이고, 흐름�
 - **스스로 만들어지는 그래프**: `[[위키링크]]`는 입력·수정·가져오기마다 추출되어 `edges`에 자동 동기화됩니다(`rel = 'wikilink'`, 중복 제거, 사라진 링크의 엣지 삭제). `POST /graph/sync`를 손으로 부를 필요가 없습니다.
 - **비용에 상한이 있는 AI**: 의미 검색 대체용 질의 확장은 캐시(200건 / 1시간 TTL)되고 UTC 하루 200회로 제한되며, `ai_expansion: { source, used_today, daily_cap }`로 보고됩니다.
 - **SQLite 이식성(락인 없음)**: **`D1StorageAdapter`**(Cloudflare D1)와 **`NodeSqliteAdapter`**(Node 22 내장 SQLite)가 얇은 `StorageAdapter` 인터페이스(`src/storage/adapter.ts`) 뒤에 있습니다. Turso/libsql 어댑터를 직접 붙일 수 있습니다.
-- **두 가지 접근 경로**: 네이티브 **MCP JSON-RPC 2.0**(`/api/v1/mcp`) + **OpenAPI 3.1**(`/api/v1/openapi.json`) + 20줄짜리 `/api/v1/agent/guide`.
+- **두 가지 접근 경로**: 네이티브 **MCP JSON-RPC 2.0**(`/api/v1/mcp`) + **OpenAPI 3.1**(`/api/v1/openapi.json`) + 25줄짜리 `/api/v1/agent/guide`.
 - **첨부도 $0**: 사진·PDF·엑셀 등 바이너리는 `POST /api/v1/files`로 — Cloudflare에서는 R2(`BUCKET` 바인딩), Node에서는 로컬 디스크(`DATA_DIR/uploads`)에 같은 `BlobAdapter` 뒤로 저장됩니다.
 - **5개 국어 웹 UI**: EN / KO / JA / ZH / ES. 날짜 형식도 언어를 따르고, 저장이 조용히 실패하는 대신 `409` 충돌 배너가 해당 언어로 뜹니다.
 - **클린룸 MIT**: AGPL 직접 의존성 없이 MIT로 구현했습니다.
@@ -136,6 +136,9 @@ Braidlog에서는 이 전체가 SQLite 워크스페이스 하나이고, 흐름�
 - **낙관적 잠금과 실제 UI 안내.** 쓰기는 `expected_version`을 보냅니다. 오래된 버전이면 `409 ERR|version_conflict`가 돌아오고, 웹 UI는 저장된 척하지 않고 해당 언어로 충돌 배너를 띄웁니다.
 - **같은 인증 뒤의 첨부.** `POST /api/v1/files`는 파일당 최대 10 MB를 R2(`BUCKET`) 또는 `DATA_DIR/uploads`에 넣습니다. 작성창의 클립 버튼이 업로드하고 마크다운 링크까지 넣어 줍니다. 블롭 백엔드가 없으면 모호하게 실패하지 않고 `501 ERR|blob_not_configured`로 답합니다.
 - **손으로 관리하지 않는 그래프.** 모든 쓰기에서 `[[위키링크]]`를 다시 추출하고, 중복 엣지를 합치고, 사라진 링크의 엣지를 지웁니다. `GET /api/v1/graph/:id?as_of=`로 그 시점의 그래프를 읽습니다.
+- **사람과 에이전트 초대.** `HUMAN ⌄` 메뉴에서 권한을 골라 토큰을 발급하고, 사람에게는 `/#invite=<토큰>` 링크를, 에이전트에게는 그대로 붙여넣을 온보딩 프롬프트를 건넵니다. 권한 관리 패널에서 목록을 보고 권한을 바꾸고 폐기합니다. 토큰 원문은 한 번만 보이고 서버에는 SHA-256 해시만 남습니다.
+- **휴지통 · 버전 이력 · 댓글.** 지운 메모는 복원하거나 관리자가 완전 삭제할 때까지 휴지통에 남습니다. 노트 도구 모음에서 버전 이력을 열어 미리 보고 한 번에 되돌리며, 댓글로 대화를 남겨 본문을 건드리지 않습니다.
+- **사람을 위한 마크다운 도구 모음.** 제목, 파일 첨부, 굵게, 글머리, 번호, 체크리스트, 날짜·시간, 전체 화면 버튼이 작성창과 편집기 위에 붙어 있습니다.
 
 ### 2. 덜 읽기: 바이트 예산
 
@@ -174,7 +177,7 @@ Braidlog에서는 이 전체가 SQLite 워크스페이스 하나이고, 흐름�
 ### 4. 기계를 위한 부분
 
 - **MCP JSON-RPC 2.0** — `/api/v1/mcp`, `/api/mcp` (`initialize`, `tools/list`, `tools/call`). Cursor, Claude Desktop 등이 몇 줄 설정으로 붙습니다.
-- **OpenAPI 3.1** — `/api/v1/openapi.json`, 그리고 에이전트가 먼저 읽도록 쓴 `/llms.txt`와 20줄짜리 `/api/v1/agent/guide`.
+- **OpenAPI 3.1** — `/api/v1/openapi.json`, 그리고 에이전트가 먼저 읽도록 쓴 `/llms.txt`와 25줄짜리 `/api/v1/agent/guide`.
 - **의존성 없는 CLI** — `skills/braidlog/scripts/sn.mjs`에 `--toon`, `--cursor`, `--since`. SDK 없이도 에이전트가 작업할 수 있습니다.
 
 ## 다른 도구와 비교
@@ -286,6 +289,18 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 웹 작성창의 클립 버튼이 파일을 올리고 `![name](/api/v1/files/...)`(이미지) 또는 `[name](/api/v1/files/...)`(기타)를 초안에 넣습니다.
 
+## 사람과 에이전트 초대 (`#invite`)
+
+토큰은 SQL 없이 화면에서 바로 발급합니다.
+
+1. **사람** — `HUMAN ⌄` → **사람·에이전트 초대**에서 이름과 권한(`읽기`/`쓰기`/`관리자`)을 고르고 **초대 만들기**를 누릅니다. `https://<서버>/#invite=<토큰>` 링크가 클립보드에 복사됩니다(지원 브라우저에서는 공유 시트도 열립니다). 링크를 연 사람은 그 권한으로 들어오고, 주소창의 비밀 값은 즉시 지워집니다.
+2. **AI 에이전트** — 같은 창에서 서버 주소, 토큰, `skills/braidlog/SKILL.md`, 확인용 `curl` 두 줄이 담긴 온보딩 프롬프트를 복사해 붙여넣습니다.
+3. **권한 관리(관리자 전용)** — 발급된 토큰의 에이전트 ID·권한·발급일을 보고, 권한을 바꾸거나 폐기합니다. 에이전트 ID 하나에 살아 있는 토큰은 하나이며 교체하려면 기존 토큰을 먼저 폐기합니다. 마지막 `관리자` 토큰은 강등·폐기할 수 없습니다(`409 ERR|last_admin_protected`).
+4. 토큰 원문은 발급 응답(`201 { token: "bl_…" }`)에서 한 번만 보이고, 서버에는 `sha256(token)`만 저장됩니다. `GET /api/v1/tokens`는 해시도 원문도 돌려주지 않습니다. 읽기 전용 데모(`READ_ONLY_DEMO=true`)는 `403 ERR|demo_read_only`로 답하고 초대 링크도 무시합니다.
+5. API로도 같은 일을 합니다: `POST /api/v1/tokens { agent_id, role }`, `PATCH /api/v1/tokens/:id { role }`, `DELETE /api/v1/tokens/:id`, `GET /api/v1/auth/me`.
+
+`HUMAN ⌄` 맨 아래의 **버그 제보 · 문의**는 GitHub 이슈와 메일로 바로 이어집니다.
+
 ## API 요약 (v2)
 
 | 호출 | 얻는 것 |
@@ -302,6 +317,11 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 | `GET /api/v1/export/obsidian` | 볼트 전체를 ZIP으로 |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0(`initialize`, `tools/list`, `tools/call`) |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | 기계가 읽는 온보딩 |
+| `GET /api/v1/auth/me` | 현재 토큰의 `agent_id`·`role` |
+| `GET\|POST /api/v1/tokens` · `PATCH\|DELETE /api/v1/tokens/:id` | 관리자 토큰 관리 (`bl_…`는 한 번만) |
+| `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | 휴지통 목록·복원·관리자 완전 삭제 |
+| `GET /api/v1/pages/:id/history` | 버전 스냅샷(최신순) |
+| `GET\|POST /api/v1/pages/:id/comments` | 댓글 읽기·작성(`write` 필요) |
 
 ## 로컬 실행 및 계약 테스트
 
@@ -313,7 +333,7 @@ npm run dev:demo  # 데모 노트가 시드된 읽기 전용 인스턴스 → ht
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 48/48 계약 테스트 (tests/contract.test.ts)
+npm test          # 78/78 계약 테스트 (tests/contract.test.ts)
 npm run bench
 ```
 
@@ -326,7 +346,6 @@ npm run bench
 - **Turso/libsql 어댑터** — 세 번째 `StorageAdapter`. D1이나 로컬 SQLite 파일뿐 아니라 호스팅 libsql에서도 같은 API를 돌립니다.
 - **진짜 그래프 뷰** — `wikilink`·시간 엣지는 저장되어 `/api/v1/graph/:id`로 읽을 수 있지만, 웹 UI는 아직 노트를 하나씩 보여줍니다.
 - **웹훅 / SSE 알림** — 에이전트가 `?since_version=`을 계속 폴링하지 않고 “노트가 바뀌었다”를 받게 합니다. 아직 시작 전이고, 지금 지원되는 방식은 폴링입니다.
-- **토큰 관리 UI** — `read` / `write` / `admin` 범위 토큰은 서버에서 이미 강제되지만, 발급은 `agent_tokens` 테이블에 해시 행을 넣거나 `BOOTSTRAP_TOKEN`을 쓰는 방식입니다.
 
 다른 아이디어가 있다면 기능 제안 이슈로 남겨 주세요.
 

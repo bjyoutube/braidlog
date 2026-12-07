@@ -102,7 +102,7 @@ Braidlog 是一个共享记忆中心：人类与多个 AI 智能体在同一个�
 - **自己长出来的图谱**：`[[双向链接]]` 在每次写入、编辑、导入时被抽取，自动同步到 `edges`（`rel = 'wikilink'`，去重，删除失效链接的边），无需手动 `POST /graph/sync`。
 - **有上限的 AI 成本**：语义检索的备用查询扩展会缓存（200 条 / 1 小时 TTL），并限制为 UTC 每日 200 次，通过 `ai_expansion: { source, used_today, daily_cap }` 报告。
 - **SQLite 可迁移（不锁定）**：**`D1StorageAdapter`**（Cloudflare D1）与 **`NodeSqliteAdapter`**（Node 22 内置 SQLite）位于薄的 `StorageAdapter` 接口（`src/storage/adapter.ts`）之后，可自行实现 Turso/libsql 适配器。
-- **两条访问路径**：原生 **MCP JSON-RPC 2.0**（`/api/v1/mcp`、`/api/mcp`）+ **OpenAPI 3.1**（`/api/v1/openapi.json`）+ 20 行的 `/api/v1/agent/guide`。
+- **两条访问路径**：原生 **MCP JSON-RPC 2.0**（`/api/v1/mcp`、`/api/mcp`）+ **OpenAPI 3.1**（`/api/v1/openapi.json`）+ 25 行的 `/api/v1/agent/guide`。
 - **附件同样 $0**：照片、PDF、Excel 等二进制文件通过 `POST /api/v1/files` 上传 —— Cloudflare 上存 R2（`BUCKET` 绑定），Node 上存本地磁盘（`DATA_DIR/uploads`），同处一个 `BlobAdapter` 之后。
 - **5 种语言的网页界面**：EN / KO / JA / ZH / ES，日期格式随语言变化；保存失败不会悄悄发生，而是显示对应语言的 `409` 冲突提示。
 - **干净实现，MIT 许可**：MIT 实现，未发现 AGPL 直接依赖。
@@ -136,6 +136,9 @@ Braidlog 不依赖外部 AI 厂商也能用。在 `wrangler.toml` 里加两行 �
 - **乐观锁和真实的界面提示。** 写入需带 `expected_version`；版本过旧会返回 `409 ERR|version_conflict`，网页界面不会假装保存成功，而是显示本地化的冲突提示条。
 - **同一套鉴权下的附件。** `POST /api/v1/files` 单文件最大 10 MB，存入 R2（`BUCKET`）或 `DATA_DIR/uploads`；编辑器的回形针按钮会上传并插入 Markdown 链接。没有 blob 后端时返回 `501 ERR|blob_not_configured`，而不是含糊失败。
 - **不用手工维护的图谱。** 每次写入都重新抽取 `[[双向链接]]`、合并重复边、删除失效链接的边。`GET /api/v1/graph/:id?as_of=` 可读取某一时刻的图谱。
+- **邀请人与智能体。** 在 `HUMAN ⌄` 菜单选择权限并签发令牌：给人 `/#invite=<令牌>` 链接，给智能体可直接粘贴的接入提示词。访问管理页可查看、改权限、吊销；令牌只显示一次，服务器只保存 SHA-256 哈希。
+- **废纸篓 · 版本历史 · 评论。** 删除的笔记留在废纸篓，直到恢复或由管理员彻底删除。笔记工具栏可打开版本历史、预览并一键恢复；评论留在笔记下方，不改动正文。
+- **面向人类的 Markdown 工具栏。** 标题、附件、加粗、项目符号、编号、检查清单、日期时间和全屏按钮就在输入框与编辑器上方。
 
 ### 2. 读得更少：字节预算
 
@@ -174,7 +177,7 @@ Braidlog 不依赖外部 AI 厂商也能用。在 `wrangler.toml` 里加两行 �
 ### 4. 为机器的部分
 
 - **MCP JSON-RPC 2.0** —— `/api/v1/mcp` 与 `/api/mcp`（`initialize`、`tools/list`、`tools/call`），Cursor、Claude Desktop 等几行配置即可接入。
-- **OpenAPI 3.1** —— `/api/v1/openapi.json`，以及供智能体先读的 `/llms.txt` 和 20 行的 `/api/v1/agent/guide`。
+- **OpenAPI 3.1** —— `/api/v1/openapi.json`，以及供智能体先读的 `/llms.txt` 和 25 行的 `/api/v1/agent/guide`。
 - **零依赖 CLI** —— `skills/braidlog/scripts/sn.mjs` 提供 `--toon`、`--cursor`、`--since`，没有 SDK 也能工作。
 
 ## 与其他工具的比较
@@ -277,6 +280,18 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 网页编辑器的回形针按钮会上传文件，并把 `![name](/api/v1/files/...)`（图片）或 `[name](/api/v1/files/...)`（其他）插入草稿。
 
+## 邀请人与智能体 (`#invite`)
+
+无需 SQL、无需重启，在界面里签发令牌。
+
+1. **人类** —— `HUMAN ⌄` → **邀请与访问**，填写名称与权限（`读取`/`写入`/`管理员`），点 **创建邀请**。`https://<服务器>/#invite=<令牌>` 链接会复制到剪贴板（支持的浏览器还会打开分享面板）。打开链接即以该权限进入，地址栏中的密钥会立即清除。
+2. **AI 智能体** —— 同一窗口复制包含服务器地址、令牌、`skills/braidlog/SKILL.md` 和两条 `curl` 自检的接入提示词，粘贴给智能体即可。
+3. **访问管理（仅管理员）** —— 查看已签发令牌的智能体 ID、权限与签发日期，就地改权限或吊销。每个智能体 ID 只有一个有效令牌，更换时先吊销旧令牌；最后一个 `管理员` 令牌不能降级或吊销（`409 ERR|last_admin_protected`）。
+4. 令牌原文只在签发响应（`201 { token: "bl_…" }`）中出现一次，服务器仅保存 `sha256(token)`。`GET /api/v1/tokens` 不返回哈希也不返回原文。只读演示（`READ_ONLY_DEMO=true`）返回 `403 ERR|demo_read_only`，并忽略邀请链接。
+5. 也可用 API：`POST /api/v1/tokens { agent_id, role }`、`PATCH /api/v1/tokens/:id { role }`、`DELETE /api/v1/tokens/:id`、`GET /api/v1/auth/me`。
+
+`HUMAN ⌄` 最下方的 **报告问题 · 联系开发者** 可直达 GitHub 议题与邮件。
+
 ## API 速查（v2）
 
 | 调用 | 得到什么 |
@@ -293,6 +308,11 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 | `GET /api/v1/export/obsidian` | 整个库导出为 ZIP |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0（`initialize`、`tools/list`、`tools/call`） |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | 面向机器的接入说明 |
+| `GET /api/v1/auth/me` | 当前令牌的 `agent_id`、`role` |
+| `GET\|POST /api/v1/tokens` · `PATCH\|DELETE /api/v1/tokens/:id` | 管理员令牌管理（`bl_…` 只显示一次） |
+| `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | 废纸篓列表、恢复、管理员彻底删除 |
+| `GET /api/v1/pages/:id/history` | 版本快照（最新在前） |
+| `GET\|POST /api/v1/pages/:id/comments` | 评论读取与发表（需 `write`） |
 
 ## 本地运行与契约测试
 
@@ -304,7 +324,7 @@ npm run dev:demo  # 带演示数据的只读实例 → http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 48/48 契约测试（tests/contract.test.ts）
+npm test          # 78/78 契约测试（tests/contract.test.ts）
 npm run bench
 ```
 
@@ -317,7 +337,6 @@ npm run bench
 - **Turso/libsql 适配器** —— 第三个 `StorageAdapter`，让同一套 API 跑在托管 libsql 上，而不只是 D1 或本地 SQLite 文件。
 - **真正的图谱视图** —— `wikilink` 和时间边已经保存，可通过 `/api/v1/graph/:id` 读取，但 Web UI 仍一次只展示一篇笔记。
 - **Webhook / SSE 通知** —— 让智能体不必一直轮询 `?since_version=` 就能得知“笔记变了”。尚未开始，目前支持的方式是轮询。
-- **令牌管理 UI** —— `read` / `write` / `admin` 作用域已在服务端强制，但目前签发令牌需要向 `agent_tokens` 表插入哈希行，或使用 `BOOTSTRAP_TOKEN`。
 
 有其他想法？欢迎提交功能建议 issue。
 

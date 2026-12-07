@@ -81,6 +81,11 @@ const AGENT_GUIDE = [
   "17. Keyset paging: GET /api/v1/query?cursor=<updated_at>|<id> returns next_cursor (list mode; offset still works).",
   "18. Wikilinks: [[Note Title]] mentions auto-sync `wikilink` graph edges on ingest/PUT/PATCH/import.",
   "19. Compact list: GET /api/v1/query?format=toon works for both search and list mode (?q= optional).",
+  "20. Who am I: GET /api/v1/auth/me returns your agent_id + role (read|write|admin).",
+  "21. Tokens (admin): GET/POST /api/v1/tokens, PATCH/DELETE /api/v1/tokens/:id; the plaintext `bl_...` token is shown once; the last admin cannot be demoted or revoked.",
+  "22. Trash: GET /api/v1/trash lists trashed notes; POST /api/v1/pages/:id/restore restores one; DELETE ?hard=true (admin) purges for good.",
+  "23. History: GET /api/v1/pages/:id/history returns memo_snapshots newest first; restore a version with PUT /api/v1/pages/:id + expected_version.",
+  "24. Comments: GET/POST /api/v1/pages/:id/comments (write+ to post; author = your token's agent id).",
 ].join("\n");
 
 function errText(code: string, status: 400 | 401 | 403 | 404 | 409 | 500) {
@@ -109,9 +114,28 @@ function batchChanges(entry: unknown): number {
 const DEMO_PUBLIC_READ_PATHS: RegExp[] = [
   /^\/api(?:\/v1)?\/query$/,
   /^\/api(?:\/v1)?\/pages\/[^/]+$/,
+  /^\/api(?:\/v1)?\/pages\/[^/]+\/history$/,
+  /^\/api(?:\/v1)?\/pages\/[^/]+\/comments$/,
   /^\/api(?:\/v1)?\/graph\/[^/]+$/,
   /^\/api(?:\/v1)?\/export\/obsidian$/,
 ];
+
+/**
+ * Token issuance (`POST /api/v1/tokens`). A fresh token is `bl_` + 32 lowercase hex
+ * characters (16 random bytes); only its SHA-256 hash is stored, and the plaintext is
+ * returned exactly once. `agent_id` is human-chosen, so it is limited to a safe pattern
+ * (letters/digits including Hangul, plus . _ @ : + - and spaces, max 64 chars).
+ */
+const TOKEN_PREFIX = "bl_";
+const AGENT_ID_RE = /^[\p{L}\p{N}][\p{L}\p{N}._@:+ -]{0,63}$/u;
+const TOKEN_ROLES = new Set(["read", "write", "admin"]);
+const MAX_COMMENT_BYTES = 32_768;
+
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return [...buf].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 function isDemoPublicRead(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
@@ -439,6 +463,206 @@ export function createSupernoteApp(deps: AppDeps) {
         blob_enabled: Boolean(deps.blob),
       }),
     );
+
+    // 2a. Who am I — the web UI asks once per token so it can show admin-only controls.
+    app.get(`${prefix}/auth/me`, async (c) => {
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      const auth = c.get("auth");
+      return c.json({
+        ok: true,
+        agent_id: auth.agentId,
+        role: auth.role,
+        read_only_demo: Boolean(deps.readOnlyDemo),
+      });
+    });
+
+    // 2b. Token management (admin only). The plaintext token is returned once, on creation;
+    // every read path answers id/agent_id/role/created_at so a hash can never leak.
+    const requireAdmin = async (c: {
+      req: { header: (k: string) => string | undefined; method: string; path: string };
+      set: (k: "auth", v: AuthIdentity) => void;
+      get: (k: "auth") => AuthIdentity;
+      text: (body: string, status: 403) => Response;
+    }): Promise<Response | null> => {
+      // A read-only demo never issues or lists tokens, whichever credential arrives.
+      if (deps.readOnlyDemo) return c.text(errText("demo_read_only", 403).body, 403);
+      // Authenticate as a plain read first, so a `read`/`write` token gets the honest
+      // `admin_required` answer instead of `forbidden_read_only_token` on a GET.
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      if (c.get("auth").role !== "admin") return c.text(errText("admin_required", 403).body, 403);
+      return null;
+    };
+
+    app.get(`${prefix}/tokens`, async (c) => {
+      const adminErr = await requireAdmin(c);
+      if (adminErr) return adminErr;
+      const rows = await deps.storage.query<{ id: string; agent_id: string; role: string; created_at: string }>(
+        "SELECT id, agent_id, role, created_at FROM agent_tokens ORDER BY created_at ASC, id ASC",
+      );
+      return c.json({ ok: true, total: rows.length, items: rows });
+    });
+
+    app.post(`${prefix}/tokens`, async (c) => {
+      const adminErr = await requireAdmin(c);
+      if (adminErr) return adminErr;
+      const body = (await c.req.json().catch(() => null)) as { agent_id?: unknown; role?: unknown } | null;
+      const agentId = typeof body?.agent_id === "string" ? body.agent_id.trim() : "";
+      const role = body?.role;
+      if (!agentId || agentId.length > 64 || !AGENT_ID_RE.test(agentId)) {
+        return c.text(errText("invalid_agent_id", 400).body, 400);
+      }
+      if (typeof role !== "string" || !TOKEN_ROLES.has(role)) {
+        return c.text(errText("invalid_role", 400).body, 400);
+      }
+      // `agent_tokens.agent_id` is UNIQUE: one live token per agent id. Rotating means
+      // revoking the old token first, which never silently revives a leaked one.
+      const clash = await deps.storage.first<{ id: string }>("SELECT id FROM agent_tokens WHERE agent_id = ?", [agentId]);
+      if (clash) return c.text(errText("agent_exists", 409).body, 409);
+      const token = `${TOKEN_PREFIX}${randomHex(16)}`;
+      const tokenHash = await sha256Hex(token);
+      const id = crypto.randomUUID();
+      try {
+        await deps.storage.execute(
+          "INSERT INTO agent_tokens (id, agent_id, token_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
+          [id, agentId, tokenHash, role, new Date().toISOString()],
+        );
+      } catch {
+        return c.text(errText("agent_exists", 409).body, 409);
+      }
+      return c.json({ ok: true, id, agent_id: agentId, role, token }, 201);
+    });
+
+    app.patch(`${prefix}/tokens/:id`, async (c) => {
+      const adminErr = await requireAdmin(c);
+      if (adminErr) return adminErr;
+      const id = c.req.param("id");
+      const row = await deps.storage.first<{ id: string; agent_id: string; role: string }>(
+        "SELECT id, agent_id, role FROM agent_tokens WHERE id = ?",
+        [id],
+      );
+      if (!row) return c.text(errText("token_not_found", 404).body, 404);
+      const body = (await c.req.json().catch(() => null)) as { role?: unknown } | null;
+      const role = body?.role;
+      if (typeof role !== "string" || !TOKEN_ROLES.has(role)) {
+        return c.text(errText("invalid_role", 400).body, 400);
+      }
+      if (row.role === "admin" && role !== "admin") {
+        const admins = await deps.storage.first<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM agent_tokens WHERE role = 'admin'",
+        );
+        if ((admins?.c ?? 0) <= 1) return c.text(errText("last_admin_protected", 409).body, 409);
+      }
+      await deps.storage.execute("UPDATE agent_tokens SET role = ? WHERE id = ?", [role, id]);
+      return c.json({ ok: true, id: row.id, agent_id: row.agent_id, role });
+    });
+
+    app.delete(`${prefix}/tokens/:id`, async (c) => {
+      const adminErr = await requireAdmin(c);
+      if (adminErr) return adminErr;
+      const id = c.req.param("id");
+      const row = await deps.storage.first<{ id: string; agent_id: string; role: string }>(
+        "SELECT id, agent_id, role FROM agent_tokens WHERE id = ?",
+        [id],
+      );
+      if (!row) return c.text(errText("token_not_found", 404).body, 404);
+      if (row.role === "admin") {
+        const admins = await deps.storage.first<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM agent_tokens WHERE role = 'admin'",
+        );
+        if ((admins?.c ?? 0) <= 1) return c.text(errText("last_admin_protected", 409).body, 409);
+      }
+      await deps.storage.execute("DELETE FROM agent_tokens WHERE id = ?", [id]);
+      return c.json({ ok: true, id: row.id, agent_id: row.agent_id, revoked: 1 });
+    });
+
+    // 2c. Trash — authenticated read+ only. Deliberately NOT a public demo path: a
+    // deleted note is still the owner's data, and `READ_ONLY_DEMO` does not open it.
+    app.get(`${prefix}/trash`, async (c) => {
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      const rows = await deps.storage.query<{
+        id: string;
+        title: string;
+        summary_l0: string;
+        updated_at: string;
+        last_actor: string;
+        deleted_at: string | null;
+      }>(
+        "SELECT id, title, summary_l0, updated_at, last_actor, deleted_at FROM memos WHERE status = 'trashed' ORDER BY deleted_at DESC, updated_at DESC, id ASC",
+      );
+      return c.json({ ok: true, total: rows.length, items: rows });
+    });
+
+    // 2d. Version history — read+ (public in READ_ONLY_DEMO for a live note).
+    app.get(`${prefix}/pages/:id/history`, async (c) => {
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      const id = c.req.param("id");
+      const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
+      if (!row) return c.text(errText("page_not_found", 404).body, 404);
+      const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 200);
+      const [countRows, items] = (await deps.storage.batch([
+        { sql: "SELECT COUNT(*) AS c FROM memo_snapshots WHERE memo_id = ?", params: [id] },
+        {
+          sql: `SELECT id, version, content, reason, actor, created_at FROM memo_snapshots
+                WHERE memo_id = ? ORDER BY version DESC, created_at DESC LIMIT ?`,
+          params: [id, limit],
+        },
+      ])) as [Array<{ c: number }>, Array<Record<string, unknown>>];
+      return c.json({
+        ok: true,
+        id,
+        current: { version: row.version, title: row.title, updated_at: row.updated_at, last_actor: row.last_actor },
+        total: countRows[0]?.c ?? items.length,
+        limit,
+        items,
+      });
+    });
+
+    // 2e. Comments — read+ to list, write+ to post (the author is always the token identity).
+    app.get(`${prefix}/pages/:id/comments`, async (c) => {
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      const id = c.req.param("id");
+      const memo = await deps.storage.first<{ id: string }>("SELECT id FROM memos WHERE id = ? AND status != 'trashed'", [id]);
+      if (!memo) return c.text(errText("page_not_found", 404).body, 404);
+      const items = await deps.storage.query<{
+        id: string;
+        content: string;
+        author: string;
+        created_at: string;
+        updated_at: string;
+      }>(
+        "SELECT id, content, author, created_at, updated_at FROM comments WHERE memo_id = ? ORDER BY created_at ASC, id ASC",
+        [id],
+      );
+      return c.json({ ok: true, id, total: items.length, items });
+    });
+
+    app.post(`${prefix}/pages/:id/comments`, async (c) => {
+      const authErr = await authenticate(c, true);
+      if (authErr) return authErr;
+      const auth = c.get("auth");
+      const id = c.req.param("id");
+      const memo = await deps.storage.first<{ id: string }>("SELECT id FROM memos WHERE id = ? AND status != 'trashed'", [id]);
+      if (!memo) return c.text(errText("page_not_found", 404).body, 404);
+      const body = (await c.req.json().catch(() => null)) as { content?: unknown } | null;
+      if (typeof body?.content !== "string" || !body.content.trim()) {
+        return c.text(errText("empty_content", 400).body, 400);
+      }
+      const content = body.content.trim();
+      if (new TextEncoder().encode(content).byteLength > MAX_COMMENT_BYTES) {
+        return c.text(errText("comment_too_large", 400).body, 400);
+      }
+      const comment = { id: crypto.randomUUID(), content, author: auth.agentId, created_at: new Date().toISOString() };
+      await deps.storage.execute(
+        "INSERT INTO comments (id, memo_id, content, author, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [comment.id, id, content, comment.author, comment.created_at, comment.created_at],
+      );
+      return c.json({ ok: true, id, comment }, 201);
+    });
 
     // 3b. Attachments: upload (write token) & serve (public, immutable keys)
     app.post(`${prefix}/files`, async (c) => {
@@ -1769,6 +1993,11 @@ export function createSupernoteApp(deps: AppDeps) {
       "- Ingest: POST /api/v1/ingest (Bearer write token; identity is token-derived)",
       "- Attachments: POST /api/v1/files (multipart `file`), GET /api/v1/files/<key>",
       "- Telemetry: GET /api/v1/agent/stats",
+      "- Who am I: GET /api/v1/auth/me (agent_id, role)",
+      "- Tokens (admin): GET/POST /api/v1/tokens, PATCH/DELETE /api/v1/tokens/<id>; `bl_` token shown once",
+      "- Trash: GET /api/v1/trash · restore POST /api/v1/pages/<id>/restore · purge DELETE /api/v1/pages/<id>?hard=true",
+      "- History: GET /api/v1/pages/<id>/history (snapshots, newest first)",
+      "- Comments: GET/POST /api/v1/pages/<id>/comments",
       "- Health: GET /api/v1/health",
       "- Skill: skills/braidlog/SKILL.md + scripts/sn.mjs",
       "",
@@ -1837,6 +2066,36 @@ export function createSupernoteApp(deps: AppDeps) {
       },
       "/api/v1/pages/{id}/blocks": { patch: { summary: "Optimistic-locked block patch (auto-syncs [[wikilink]] edges)", responses: { "200": { description: "Updated" }, "409": { description: "Version conflict" } } } },
       "/api/v1/pages/{id}/restore": { post: { summary: "Restore soft-deleted note", responses: { "200": { description: "Restored" } } } },
+      "/api/v1/pages/{id}/history": {
+        get: {
+          summary: "Version history: memo_snapshots newest first, plus the current version summary (read+; 404 if the note is missing or trashed)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } },
+          ],
+          responses: { "200": { description: "Snapshots" }, "404": { description: "Not found" } },
+        },
+      },
+      "/api/v1/pages/{id}/comments": {
+        get: { summary: "List comments (read+; 404 if the note is missing or trashed)", responses: { "200": { description: "Comments" }, "404": { description: "Not found" } } },
+        post: {
+          summary: "Add a comment (write+; author is the token's agent id; 403 in a read-only demo)",
+          responses: { "201": { description: "Created" }, "400": { description: "Empty or oversized comment" }, "403": { description: "Read-only token or demo" }, "404": { description: "Not found" } },
+        },
+      },
+      "/api/v1/trash": { get: { summary: "List trashed notes (authenticated read+ only, never public in the demo)", responses: { "200": { description: "Trashed notes" }, "401": { description: "Unauthorized" } } } },
+      "/api/v1/auth/me": { get: { summary: "Current token identity (agent_id, role)", responses: { "200": { description: "Identity" }, "401": { description: "Unauthorized" } } } },
+      "/api/v1/tokens": {
+        get: { summary: "List agent tokens (admin only; never returns hashes)", responses: { "200": { description: "Tokens" }, "403": { description: "Admin required / read-only demo" } } },
+        post: {
+          summary: "Issue a token `{ agent_id, role }` → `201 { token }` — plaintext shown once, only the SHA-256 hash is stored",
+          responses: { "201": { description: "Created" }, "400": { description: "Invalid agent_id or role" }, "403": { description: "Admin required / read-only demo" }, "409": { description: "Agent already has a token" } },
+        },
+      },
+      "/api/v1/tokens/{id}": {
+        patch: { summary: "Change a token's role (admin only; the last admin cannot be demoted)", responses: { "200": { description: "Updated" }, "403": { description: "Admin required" }, "404": { description: "Not found" }, "409": { description: "Last admin protected" } } },
+        delete: { summary: "Revoke a token (admin only; the last admin cannot be revoked)", responses: { "200": { description: "Revoked" }, "403": { description: "Admin required" }, "404": { description: "Not found" }, "409": { description: "Last admin protected" } } },
+      },
       "/api/v1/pages/{id}/reindex": { post: { summary: "Recompute hash/outline/vector index", responses: { "200": { description: "Reindexed" } } } },
       "/api/v1/ingest": { post: { summary: "Create note from Markdown or TOON (auto-syncs [[wikilink]] edges; body capped at 1 MiB -> 413)", responses: { "201": { description: "Created" }, "413": { description: "Payload too large" } } } },
       "/api/v1/files": {
