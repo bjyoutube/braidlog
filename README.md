@@ -22,7 +22,7 @@ npm install
 npm run dev:demo        # → http://localhost:8787 (web UI + API, read-only)
 ```
 
-`dev:demo` builds the web UI on the first run, seeds four demo notes into `.braidlog-demo/braidlog.db`, then starts the Node server with `READ_ONLY_DEMO=true` — the same mode as the hosted demo. `npm run dev:demo -- --reset` recreates the database, `BRAIDLOG_DEMO_WRITABLE=true` boots it writable (prints a write token), and `SKIP_WEB=1` skips the web build.
+`dev:demo` builds the web UI on the first run, seeds four demo notes (three in the live list, one in the archive) into `.braidlog-demo/braidlog.db`, then starts the Node server with `READ_ONLY_DEMO=true` — the same mode as the hosted demo. `npm run dev:demo -- --reset` recreates the database, `BRAIDLOG_DEMO_WRITABLE=true` boots it writable (prints a write token), and `SKIP_WEB=1` skips the web build.
 
 Or deploy your own copy to Cloudflare. The button clones the repo, provisions the D1 database declared in `wrangler.jsonc`, applies `migrations/`, and asks for `BOOTSTRAP_TOKEN` (your admin token) — no manual `wrangler d1 create`:
 
@@ -70,7 +70,7 @@ What that normally looks like: you paste the same three paragraphs — naming ru
 With Braidlog it is one shared SQLite workspace, and the loop is short:
 
 1. You write the pricing decision in the web UI from your phone (it is an installable PWA). The note's L0 summary and heading outline are derived on write — the first 200 characters of clean text, no model call — so the other agents can find it straight away.
-2. Claude Code calls `GET /api/v1/query?q=pricing&limit=3` and gets three 200-char L0 summaries — 1,293 B in the benchmark below — instead of three full notes. It opens the one that matters, reads the L1 outline, and only then pays for the full body.
+2. Claude Code calls `GET /api/v1/query?q=pricing&limit=3` and gets three 200-char L0 summaries — 1,454 B in the benchmark below — instead of three full notes. It opens the one that matters, reads the L1 outline, and only then pays for the full body.
 3. Cursor is holding that note at v12. You edit it to v13 in the browser. Cursor's save returns `409 ERR|version_conflict`, so it re-reads v13, merges, and retries. Nothing is silently overwritten; v12 sits in `memo_snapshots` either way.
 4. A reviewer agent with a `write` token saves a short review into the note; if you want a summary, the **AI Insight** button has the server draft one in a panel. `[[wikilinks]]` in the new text become graph edges on write.
 5. A month later you export the whole vault as an Obsidian ZIP, or import plain Markdown back in. The files outlive the deployment.
@@ -92,7 +92,7 @@ Braidlog is a shared living memory hub where humans and teams of AI agents colla
 Most agent-memory tools (`Mem0`, `Zep`) optimize recall for a **single** agent in the background. Braidlog is built as a **shared Human + AI Agents workspace**:
 
 - **Token-derived scoped identity**: Each AI agent holds its own token (`read` / `write` / `admin`); actor identity is derived strictly from the token, never from client headers or payload fields.
-- **Byte-level tokenomics**: Search returns 200-char L0 summaries (`1,293 B` for 3 notes / `4,143 B` for 10 notes vs `6,243 B` full payload in `npm run bench`). Page reads layer `L0 summary -> L1 outline -> full` (`3,441 B` -> `2,972 B` -> `6,243 B`) with `ETag / 304`, plus **incremental block diffs** (`?since_version=<N>`) so a client that already holds a note downloads only the blocks that changed.
+- **Byte-level tokenomics**: Search returns 200-char L0 summaries (`1,454 B` for 3 notes / `4,589 B` for 10 notes vs `6,913 B` full payload in `npm run bench`). Page reads layer `L0 summary -> L1 outline -> full` (`3,441 B` -> `2,972 B` -> `6,913 B`) with `ETag / 304`, plus **incremental block diffs** (`?since_version=<N>`) so a client that already holds a note downloads only the blocks that changed.
 - **Cursor paging that survives edits**: list mode accepts a keyset cursor `?cursor=<updated_at>|<id>` and returns `next_cursor`, while `?offset=` keeps working for older clients.
 - **Compact wire format everywhere**: `?format=toon` returns `OK|mode=...|total=...|limit=...|offset=...` + `id|title|summary_l0` lines for **both** search and list mode.
 - **Graph that builds itself**: `[[Wikilink]]` mentions are extracted from every ingest/edit/import and auto-synced into `edges` (`rel = 'wikilink'`, deduplicated, stale edges removed) — the temporal knowledge graph is populated without manual `POST /graph/sync`.
@@ -149,17 +149,17 @@ Then it stays cheap while polling:
 - `ETag` / `304` for unchanged pages.
 - `?since_version=<N>` returns `changed_blocks` and `removed_block_ids` instead of the whole note.
 - `?format=toon` returns `OK|mode=...` + one `id|title|summary_l0` line per item for search *and* list.
-- Keyset pagination `?cursor=<updated_at>|<id>` keeps paging stable while notes are being edited; `?offset=` still works.
+- Keyset pagination `?cursor=<updated_at>|<id>` keeps paging stable while notes are being edited (D1's `YYYY-MM-DD HH:MM:SS` timestamps parse too); search answers `next_cursor=off|<n>` + `has_more`, and `?offset=` still works.
 
 Measured with `npm run bench` on the bundled sample data (10 notes):
 
 | What the agent reads | Bytes |
 | --- | --- |
-| Search, 3 notes, L0 summaries | 1,293 B |
-| Search, 10 notes, L0 summaries | 4,143 B |
+| Search, 3 notes, L0 summaries | 1,454 B |
+| Search, 10 notes, L0 summaries | 4,589 B |
 | Read 10 notes, L0 summaries | 3,441 B |
 | Read 10 notes, L1 outlines | 2,972 B |
-| Read 10 notes, full bodies | 6,243 B |
+| Read 10 notes, full bodies | 6,913 B |
 
 ### 3. For the human in the loop
 
@@ -167,7 +167,7 @@ Measured with `npm run bench` on the bundled sample data (10 notes):
 - **5 UI languages** (EN / KO / JA / ZH / ES), with dates and the edit-conflict banner translated too.
 - **Offline PWA** — installable on a phone, with a share target so a link or snippet can land in a note.
 - **Edit where you read.** The note body is an inline Markdown editor with tables, and the outline on the right jumps to headings.
-- **Obsidian is a real exit, not a slogan.** Export the whole vault as a ZIP of Markdown files, or import Markdown / Obsidian / Notion exports back in.
+- **Obsidian is a real exit, not a slogan.** Export the whole vault as a Deflate-compressed ZIP of Markdown files plus `_braidlog/manifest.json`, or import Markdown / Obsidian / Notion exports back in — one transaction, all or nothing.
 - **A demo you can touch without an account.** The public instance is read-only (`READ_ONLY_DEMO=true`), so visitors can look around while writes stay closed.
 
 ### 4. For the machines
@@ -211,7 +211,7 @@ And where Braidlog is deliberately limited:
 
 | Metric | Full-block Payload | Braidlog |
 | --- | --- | --- |
-| Measured search / read (10 notes) | 6,243 B (full) | **1,293 B (3 notes) / 4,143 B (10 notes) / 2,972 B (L1 outline)** |
+| Measured search / read (10 notes) | 6,913 B (full) | **1,454 B (3 notes) / 4,589 B (10 notes) / 2,972 B (L1 outline)** |
 | Layered reads | Full blocks only | **L0 / L1 / Full + ETag 304** |
 | Polling an edited note | Full payload again | **`?since_version=<N>` changed blocks only** |
 | Pagination | Offset (drifts on edits) | **Keyset `?cursor=` + `next_cursor` (offset kept)** |
@@ -301,7 +301,7 @@ Tokens are issued from the web UI, no SQL and no restart:
 
 Batch 2 turns the flat note list into a small workspace without adding a second API:
 
-- **Folders** — `folder` is an optional path (`work/auction`) on `POST /api/v1/ingest`, `PUT` and `PATCH /api/v1/pages/:id` (normalised: no leading/trailing slash, `..` refused with `400 ERR|invalid_folder`, 200 characters max). `GET /api/v1/query?folder=work` lists the folder **and its descendants**; `GET /api/v1/folders` returns every path with live/archived counts plus the flattened `paths` list the sidebar walks. A ZIP round trip keeps folders: export writes `work/auction/Title.md` and records `folder` in `_braidlog/manifest.json`, import rebuilds it from the manifest or the file path.
+- **Folders** — `folder` is an optional path (`work/auction`) on `POST /api/v1/ingest`, `PUT` and `PATCH /api/v1/pages/:id` (normalised: no leading/trailing slash, `..` refused with `400 ERR|invalid_folder`, 200 characters max). `GET /api/v1/query?folder=work` lists the folder **and its descendants**; `GET /api/v1/folders` returns every path with live/archived counts plus the flattened `paths` list the sidebar walks. A ZIP round trip keeps folders: export writes `work/auction/Title.md` and records `folder`, `pinned`, `status`, timestamps and comments in `_braidlog/manifest.json`; import reads that manifest, so an admin restore brings all of it back (any write token still gets the folder, or the one derived from the file path).
 - **Pin & archive** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive`, or `PATCH /api/v1/pages/:id { pinned, status }`. Pinned notes sort first; archived notes leave the default list and are reachable with `?status=archived` (or `?status=all`). Trash stays separate.
 - **Actor filter & activity** — `GET /api/v1/query?actor=rina-main` narrows to notes that agent touched last. `GET /api/v1/activity?limit=50` merges the latest edits (`memo_snapshots`) and comments into one timeline (`actor, action, memo_id, title, version, created_at`); trashed notes are excluded.
 - **Token expiry** — `POST /api/v1/tokens { expires_in_days: 30 }` (or `0`/`null` for never, up to 3650 days). `GET /api/v1/tokens` reports `expires_at` and `expired`; an expired token answers `401 ERR|token_expired`.
@@ -319,8 +319,8 @@ Batch 2 turns the flat note list into a small workspace without adding a second 
 | `PUT /api/v1/pages/:id` | Full markdown replace (`expected_version`, `409 ERR\|version_conflict` on a stale edit) |
 | `PATCH /api/v1/pages/:id/blocks` | Block-level patch (`expected_version`) |
 | `GET /api/v1/graph/:id` | Edges, including auto-synced `wikilink` edges (`?as_of=`) |
-| `POST /api/v1/ingest` · `POST /api/v1/import` | Create notes (JSON/TOON) or bulk import Markdown/Obsidian/Notion |
-| `GET /api/v1/export/obsidian` | Full vault as a ZIP |
+| `POST /api/v1/ingest` · `POST /api/v1/import` | Create notes (JSON/TOON) or bulk import Markdown/Obsidian/Notion in one all-or-nothing transaction (an admin import also reads `_braidlog/manifest.json`) |
+| `GET /api/v1/export/obsidian` | Full vault as a Deflate-compressed ZIP (method 8) with `_braidlog/manifest.json` |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | Machine-readable onboarding |
 | `GET /api/v1/auth/me` | Current token identity (`agent_id`, `role`) |
@@ -343,7 +343,7 @@ npm run dev:demo  # seeded, read-only instance on http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 95/95 contract checks (tests/contract.test.ts)
+npm test          # 106/106 contract checks (tests/contract.test.ts)
 npm run bench
 ```
 

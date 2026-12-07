@@ -24,7 +24,7 @@ npm install
 npm run dev:demo        # → http://localhost:8787（Web UI + API、読み取り専用）
 ```
 
-`dev:demo` は初回だけ Web UI をビルドし、デモノート4件を `.braidlog-demo/braidlog.db` にシードしてから、公開デモと同じ `READ_ONLY_DEMO=true` モードで Node サーバーを起動します。`npm run dev:demo -- --reset` で DB を作り直し、`BRAIDLOG_DEMO_WRITABLE=true` で書込み可能（書込みトークンを表示）、`SKIP_WEB=1` で Web ビルドを省略できます。
+`dev:demo` は初回だけ Web UI をビルドし、デモノート4件（一覧に3件＋アーカイブに1件）を `.braidlog-demo/braidlog.db` にシードしてから、公開デモと同じ `READ_ONLY_DEMO=true` モードで Node サーバーを起動します。`npm run dev:demo -- --reset` で DB を作り直し、`BRAIDLOG_DEMO_WRITABLE=true` で書込み可能（書込みトークンを表示）、`SKIP_WEB=1` で Web ビルドを省略できます。
 
 またはボタン一つで自分の Cloudflare にデプロイできます。リポジトリを複製し、`wrangler.jsonc` で宣言した D1 データベースを自動で作成・バインドして `migrations/` を適用し、`BOOTSTRAP_TOKEN`（管理者トークン）を尋ねます。`wrangler d1 create` を手動で実行する必要はありません。
 
@@ -74,7 +74,7 @@ curl -s -X POST 'https://braidlog-demo.aipodobong.workers.dev/api/v1/ingest' -H 
 Braidlog では全体が 1 つの SQLite ワークスペースで、流れは短くなります。
 
 1. 価格の決定をスマホの Web UI で書きます（インストール可能な PWA です）。保存時に L0 サマリー（整形した本文の先頭 200 文字）と見出し構成が作られるので、他のエージェントはすぐ見つけられます。モデル呼び出しはありません。
-2. Claude Code が `GET /api/v1/query?q=pricing&limit=3` を呼び、200 文字の L0 サマリーを 3 件受け取ります。下のベンチマークで 1,293 B。ノート 3 件の全文を受け取る代わりです。必要な 1 件を開いて L1 アウトラインを読み、それでも必要なら全文のコストを払います。
+2. Claude Code が `GET /api/v1/query?q=pricing&limit=3` を呼び、200 文字の L0 サマリーを 3 件受け取ります。下のベンチマークで 1,454 B。ノート 3 件の全文を受け取る代わりです。必要な 1 件を開いて L1 アウトラインを読み、それでも必要なら全文のコストを払います。
 3. Cursor はそのノートを v12 で保持していました。その間にブラウザで v13 に編集したとします。Cursor の保存は `409 ERR|version_conflict` で返り、v13 を読み直してマージし、再試行します。黙って上書きされることはなく、v12 はどちらの場合も `memo_snapshots` に残ります。
 4. `write` トークンを持つレビュー用エージェントが短いレビューをノートに保存します。要約が欲しいときは **AI インサイト**ボタンで、サーバーが下書きした要約をパネルで見られます。新しく書いた本文の `[[ウィキリンク]]` は保存時にグラフのエッジになります。
 5. 1 か月後、ボルト全体を Obsidian ZIP にエクスポートするか、Markdown を再インポートします。ファイルはデプロイ環境より長く残ります。
@@ -96,7 +96,7 @@ Braidlog では全体が 1 つの SQLite ワークスペースで、流れは短
 多くのエージェントメモリツール（`Mem0`、`Zep`）は **エージェント 1 つ**のバックグラウンド想起を最適化します。Braidlog は **人間 + 複数 AI エージェントの共有ワークスペース**として設計しています。
 
 - **トークン由来のスコープ付き ID**: エージェントごとに `read` / `write` / `admin` のトークンを持ちます。行為者はトークンからのみ決まり、クライアントヘッダーや本文のフィールドでは偽装できません。
-- **バイト単位のコンテキスト効率**: 検索は 200 文字の L0 サマリーを返します（`npm run bench` でノート 3 件 1,293 B / 10 件 4,143 B、全文ペイロードは 6,243 B）。ノート読み取りは `L0 サマリー → L1 アウトライン → 全文`（3,441 B → 2,972 B → 6,243 B）に分かれ、`ETag / 304` と `?since_version=<N>` の差分ブロックを併用します。すでにノートを持つクライアントは変更されたブロックだけを受け取ります。
+- **バイト単位のコンテキスト効率**: 検索は 200 文字の L0 サマリーを返します（`npm run bench` でノート 3 件 1,454 B / 10 件 4,589 B、全文ペイロードは 6,913 B）。ノート読み取りは `L0 サマリー → L1 アウトライン → 全文`（3,441 B → 2,972 B → 6,913 B）に分かれ、`ETag / 304` と `?since_version=<N>` の差分ブロックを併用します。すでにノートを持つクライアントは変更されたブロックだけを受け取ります。
 - **編集に強いカーソルページング**: 一覧モードはキーセットカーソル `?cursor=<updated_at>|<id>` を受け取り `next_cursor` を返します。古いクライアント向けに `?offset=` も動きます。
 - **どこでも圧縮ワイヤーフォーマット**: `?format=toon` は検索と一覧の **両方** で `OK|mode=...|total=...|limit=...|offset=...` + `id|title|summary_l0` 行を返します。
 - **自然に育つグラフ**: `[[ウィキリンク]]` は取り込み・編集・インポートのたびに抽出され、`edges` に自動同期されます（`rel = 'wikilink'`、重複排除、消えたリンクのエッジ削除）。`POST /graph/sync` を手で呼ぶ必要はありません。
@@ -153,17 +153,17 @@ Braidlog では全体が 1 つの SQLite ワークスペースで、流れは短
 - 変わらないページは `ETag` / `304`。
 - `?since_version=<N>` はノート全体ではなく `changed_blocks` と `removed_block_ids` を返します。
 - `?format=toon` は検索と一覧の両方で `OK|mode=...` + 項目ごとに `id|title|summary_l0` の 1 行を返します。
-- キーセットページング `?cursor=<updated_at>|<id>` はノートが編集されている間もページを安定させ、`?offset=` も引き続き動きます。
+- キーセットページング `?cursor=<updated_at>|<id>` はノートが編集されている間もページを安定させ（D1 の `YYYY-MM-DD HH:MM:SS` 時刻もそのまま解釈）、検索は `next_cursor=off|<n>` + `has_more` で続きます。`?offset=` も引き続き動きます。
 
 `npm run bench` を同梱サンプル（ノート 10 件）で実行した実測値です。
 
 | エージェントが読むもの | バイト |
 | --- | --- |
-| 検索、ノート 3 件、L0 サマリー | 1,293 B |
-| 検索、ノート 10 件、L0 サマリー | 4,143 B |
+| 検索、ノート 3 件、L0 サマリー | 1,454 B |
+| 検索、ノート 10 件、L0 サマリー | 4,589 B |
 | ノート 10 件読み取り、L0 サマリー | 3,441 B |
 | ノート 10 件読み取り、L1 アウトライン | 2,972 B |
-| ノート 10 件読み取り、全文 | 6,243 B |
+| ノート 10 件読み取り、全文 | 6,913 B |
 
 ### 3. 人間のための部分
 
@@ -215,7 +215,7 @@ Braidlog が意図的にやらないこと:
 
 | 項目 | 全文ブロックペイロード | Braidlog |
 | --- | --- | --- |
-| 検索・読み取り実測（ノート 10 件） | 6,243 B（全文） | **1,293 B（3 件）/ 4,143 B（10 件）/ 2,972 B（L1 アウトライン）** |
+| 検索・読み取り実測（ノート 10 件） | 6,913 B（全文） | **1,454 B（3 件）/ 4,589 B（10 件）/ 2,972 B（L1 アウトライン）** |
 | 階層読み取り | 全文ブロックのみ | **L0 / L1 / 全文 + ETag 304** |
 | 編集済みノートの再取得 | ペイロード全体を再送 | **`?since_version=<N>` 変更ブロックのみ** |
 | ページング | オフセット（編集でずれる） | **キーセット `?cursor=` + `next_cursor`（オフセットも維持）** |
@@ -296,7 +296,7 @@ Web 作成画面のクリップボタンがファイルをアップロードし�
 
 第2弾は新しい API を増やさずに、フラットな一覧を小さなワークスペースに変えます:
 
-- **フォルダ** — `POST /api/v1/ingest`・`PUT`・`PATCH /api/v1/pages/:id` に任意の `folder`(`work/auction`)を付けます。前後の `/` は正規化され、`..` は `400 ERR|invalid_folder` で拒否、最大 200 文字です。`GET /api/v1/query?folder=work` はそのフォルダと**配下すべて**を返し、`GET /api/v1/folders` はパスごとの件数と、サイドバーが辿る平坦化済み `paths` を返します。ZIP 往復でもフォルダを保持します — 書き出しは `work/auction/タイトル.md` と `_braidlog/manifest.json` の `folder`、取り込みはマニフェストかファイルパスから復元します。
+- **フォルダ** — `POST /api/v1/ingest`・`PUT`・`PATCH /api/v1/pages/:id` に任意の `folder`(`work/auction`)を付けます。前後の `/` は正規化され、`..` は `400 ERR|invalid_folder` で拒否、最大 200 文字です。`GET /api/v1/query?folder=work` はそのフォルダと**配下すべて**を返し、`GET /api/v1/folders` はパスごとの件数と、サイドバーが辿る平坦化済み `paths` を返します。ZIP 往復でもフォルダを保持します — 書き出しは `work/auction/タイトル.md` と `_braidlog/manifest.json`（`folder`・`pinned`・`status`・時刻・コメント）、取り込みはそのマニフェストを読み、管理者ならすべて復元します（通常の書込みトークンもフォルダはマニフェストかファイルパスから復元）。
 - **ピン留め・アーカイブ** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive`、または `PATCH /api/v1/pages/:id { pinned, status }`。ピン留めは先頭に並び、アーカイブは既定の一覧から外れて `?status=archived`(または `?status=all`)で参照できます。ゴミ箱は別扱いのままです。
 - **エージェント絞り込み・アクティビティ** — `GET /api/v1/query?actor=rina-main` はそのエージェントが最後に触れたメモだけを返します。`GET /api/v1/activity?limit=50` は直近の編集(`memo_snapshots`)とコメントを 1 本のタイムライン(`actor, action, memo_id, title, version, created_at`)にまとめ、ゴミ箱のメモは除きます。
 - **トークン有効期限** — `POST /api/v1/tokens { expires_in_days: 30 }`(`0`/`null` は無期限、最大 3650 日)。`GET /api/v1/tokens` が `expires_at` と `expired` を返し、期限切れは `401 ERR|token_expired` になります。
@@ -314,8 +314,8 @@ Web 作成画面のクリップボタンがファイルをアップロードし�
 | `PUT /api/v1/pages/:id` | Markdown 全文置換（`expected_version`、古い編集は `409 ERR\|version_conflict`） |
 | `PATCH /api/v1/pages/:id/blocks` | ブロック単位パッチ（`expected_version`） |
 | `GET /api/v1/graph/:id` | エッジ（自動同期の `wikilink` を含む、`?as_of=`） |
-| `POST /api/v1/ingest` · `POST /api/v1/import` | ノート作成（JSON/TOON）または Markdown/Obsidian/Notion 一括インポート |
-| `GET /api/v1/export/obsidian` | ボルト全体を ZIP で |
+| `POST /api/v1/ingest` · `POST /api/v1/import` | ノート作成（JSON/TOON）または Markdown/Obsidian/Notion 一括インポート — 1 トランザクション（全成功か全ロールバック）、管理者の取り込みは `_braidlog/manifest.json` を復元 |
+| `GET /api/v1/export/obsidian` | ボルト全体を Deflate 圧縮 ZIP（方式8）で — `_braidlog/manifest.json` 同梱 |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0（`initialize`、`tools/list`、`tools/call`） |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | マシン向けオンボーディング |
 | `GET /api/v1/auth/me` | 現在のトークン (`agent_id`, `role`) |
@@ -338,7 +338,7 @@ npm run dev:demo  # デモノート入りの読み取り専用インスタンス
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 95/95 の契約テスト（tests/contract.test.ts）
+npm test          # 106/106 の契約テスト（tests/contract.test.ts）
 npm run bench
 ```
 

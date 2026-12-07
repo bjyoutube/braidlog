@@ -452,6 +452,8 @@ export function App() {
     setLoadingMore(true);
     try {
       const params = new URLSearchParams({ limit: "40", cursor: nextCursor });
+      // Search results page with their own `off|<n>` cursor: keep `q` so page 2 is the same query.
+      if (search.trim()) params.set("q", search.trim());
       if (scope === "archived") params.set("status", "archived");
       if (folderFilter !== null) params.set("folder", folderFilter);
       if (actorFilter) params.set("actor", actorFilter);
@@ -464,12 +466,12 @@ export function App() {
       }
       const data = await res.json();
       const page = (data.items ?? []) as MemoSummary[];
-      setItems((prev) => {
-        const seen = new Set(prev.map((i) => i.id));
-        const merged = [...prev, ...page.filter((i) => !seen.has(i.id))];
-        setAllItems(merged);
-        return merged;
-      });
+      // Compute the merge outside the state updater: calling `setAllItems` inside it made React
+      // run a second state update during render (N5).
+      const seen = new Set(items.map((i) => i.id));
+      const merged = [...items, ...page.filter((i) => !seen.has(i.id))];
+      setItems(merged);
+      if (!search.trim()) setAllItems(merged);
       setTotalNotes(Number(data.total ?? totalNotes));
       setNextCursor((data.next_cursor as string | null | undefined) ?? null);
       setListError(null);
@@ -922,7 +924,12 @@ export function App() {
       if (res.ok) {
         setDraft("");
         await loadList(search);
+      } else {
+        // A silent failure left the draft looking saved-but-lost; say what happened (M9).
+        showToast(t("error.createFailed"));
       }
+    } catch {
+      showToast(t("error.createFailed"));
     } finally {
       setSubmitting(false);
     }
@@ -930,11 +937,17 @@ export function App() {
 
   const handleDelete = async () => {
     if (!detail) return;
-    const res = await fetch(`/api/v1/pages/${detail.id}`, { method: "DELETE", headers: authHeaders() });
-    if (res.ok) {
-      setDeleteOpen(false);
-      closeDetail();
-      await loadList(search);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}`, { method: "DELETE", headers: authHeaders() });
+      if (res.ok) {
+        setDeleteOpen(false);
+        closeDetail();
+        await loadList(search);
+      } else {
+        showToast(t("error.deleteFailed"));
+      }
+    } catch {
+      showToast(t("error.deleteFailed"));
     }
   };
 
@@ -950,7 +963,11 @@ export function App() {
       if (res.ok) {
         const j = await res.json();
         setInsightMd(j.summary || "");
+      } else {
+        showToast(t("error.insightFailed"));
       }
+    } catch {
+      showToast(t("error.insightFailed"));
     } finally {
       setInsightLoading(false);
     }
@@ -2574,7 +2591,7 @@ export function App() {
                     );
                   })}
                 </div>
-                {!search && !tagFilter && nextCursor && (
+                {!tagFilter && nextCursor && (
                   <button
                     type="button"
                     onClick={() => void loadMore()}

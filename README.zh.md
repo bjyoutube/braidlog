@@ -24,7 +24,7 @@ npm install
 npm run dev:demo        # → http://localhost:8787（Web UI + API，只读）
 ```
 
-`dev:demo` 首次会构建 Web UI，将 4 篇演示笔记写入 `.braidlog-demo/braidlog.db`，然后以与在线演示相同的 `READ_ONLY_DEMO=true` 模式启动 Node 服务器。`npm run dev:demo -- --reset` 重建数据库，`BRAIDLOG_DEMO_WRITABLE=true` 以可写模式启动（会打印写入令牌），`SKIP_WEB=1` 跳过 Web 构建。
+`dev:demo` 首次会构建 Web UI，将 4 篇演示笔记（列表 3 篇 + 归档 1 篇）写入 `.braidlog-demo/braidlog.db`，然后以与在线演示相同的 `READ_ONLY_DEMO=true` 模式启动 Node 服务器。`npm run dev:demo -- --reset` 重建数据库，`BRAIDLOG_DEMO_WRITABLE=true` 以可写模式启动（会打印写入令牌），`SKIP_WEB=1` 跳过 Web 构建。
 
 或者一键部署到你自己的 Cloudflare。按钮会克隆仓库，自动创建并绑定 `wrangler.jsonc` 中声明的 D1 数据库，应用 `migrations/`，并询问 `BOOTSTRAP_TOKEN`（管理员令牌）——无需手动执行 `wrangler d1 create`。
 
@@ -74,7 +74,7 @@ curl -s -X POST 'https://braidlog-demo.aipodobong.workers.dev/api/v1/ingest' -H 
 在 Braidlog 里，这一切是一个 SQLite 工作区，流程很短：
 
 1. 你在手机网页上写下定价决定（它是可安装的 PWA）。保存时会生成 L0 摘要（整理后正文的前 200 字）和标题大纲，其他智能体马上就能找到它。这一步不调用模型。
-2. Claude Code 调用 `GET /api/v1/query?q=pricing&limit=3`，拿到三条 200 字 L0 摘要 —— 下面的基准测试中是 1,293 B，而不是三篇全文。它打开真正需要的一篇，读 L1 大纲，只有确实需要时才读全文。
+2. Claude Code 调用 `GET /api/v1/query?q=pricing&limit=3`，拿到三条 200 字 L0 摘要 —— 下面的基准测试中是 1,454 B，而不是三篇全文。它打开真正需要的一篇，读 L1 大纲，只有确实需要时才读全文。
 3. Cursor 手上是这篇笔记的 v12。你已在浏览器里改到 v13。Cursor 的保存返回 `409 ERR|version_conflict`，于是它重读 v13、合并、重试。不会有静默覆盖；无论哪种情况，v12 都留在 `memo_snapshots` 里。
 4. 持有 `write` 令牌的评审智能体把一段简短评审写进笔记；想要摘要时，**AI 洞察**按钮会让服务端在面板里起草一份。新写入的 `[[双向链接]]` 在保存时成为图谱边。
 5. 一个月后，把整个库导出为 Obsidian ZIP，或把 Markdown 重新导入。文件比部署环境活得更久。
@@ -96,8 +96,8 @@ Braidlog 是一个共享记忆中心：人类与多个 AI 智能体在同一个�
 多数智能体记忆工具（`Mem0`、`Zep`）优化的是**单个**智能体在后台的召回。Braidlog 的出发点不同：**人类 + 多个 AI 智能体共用的工作区**。
 
 - **由令牌派生的作用域身份**：每个智能体持有自己的令牌（`read` / `write` / `admin`），行为者身份只从令牌推导，不能通过请求头或请求体字段伪造。
-- **字节级的上下文效率**：搜索返回 200 字 L0 摘要（`npm run bench` 中，3 篇 1,293 B / 10 篇 4,143 B，全文负载为 6,243 B）。读取分三层 `L0 摘要 → L1 大纲 → 全文`（3,441 B → 2,972 B → 6,243 B），配合 `ETag / 304` 与 `?since_version=<N>` 增量块差异。已经持有笔记的客户端只下载变化的块。
-- **编辑也不失稳的游标分页**：列表模式接受键集游标 `?cursor=<updated_at>|<id>` 并返回 `next_cursor`；旧客户端继续使用 `?offset=`。
+- **字节级的上下文效率**：搜索返回 200 字 L0 摘要（`npm run bench` 中，3 篇 1,454 B / 10 篇 4,589 B，全文负载为 6,913 B）。读取分三层 `L0 摘要 → L1 大纲 → 全文`（3,441 B → 2,972 B → 6,913 B），配合 `ETag / 304` 与 `?since_version=<N>` 增量块差异。已经持有笔记的客户端只下载变化的块。
+- **编辑也不失稳的游标分页**：列表模式接受键集游标 `?cursor=<updated_at>|<id>` 并返回 `next_cursor`；搜索也返回 `has_more` 与 `off|<n>` 游标；旧客户端继续使用 `?offset=`。
 - **处处可用的紧凑传输格式**：`?format=toon` 在搜索和列表**两种模式**下都返回 `OK|mode=...|total=...|limit=...|offset=...` 加每项一行 `id|title|summary_l0`。
 - **自己长出来的图谱**：`[[双向链接]]` 在每次写入、编辑、导入时被抽取，自动同步到 `edges`（`rel = 'wikilink'`，去重，删除失效链接的边），无需手动 `POST /graph/sync`。
 - **有上限的 AI 成本**：语义检索的备用查询扩展会缓存（200 条 / 1 小时 TTL），并限制为 UTC 每日 200 次，通过 `ai_expansion: { source, used_today, daily_cap }` 报告。
@@ -153,17 +153,17 @@ Braidlog 不依赖外部 AI 厂商也能用。在 `wrangler.toml` 里加两行 �
 - 未变化的页面用 `ETag` / `304`。
 - `?since_version=<N>` 返回 `changed_blocks` 与 `removed_block_ids`，而不是整篇笔记。
 - `?format=toon` 在搜索和列表模式下都返回 `OK|mode=...` 加每项一行 `id|title|summary_l0`。
-- 键集分页 `?cursor=<updated_at>|<id>` 让翻页在笔记被编辑时依然稳定，`?offset=` 继续可用。
+- 键集分页 `?cursor=<updated_at>|<id>` 让翻页在笔记被编辑时依然稳定（D1 的 `YYYY-MM-DD HH:MM:SS` 时间也能解析），搜索结果用 `next_cursor=off|<n>` + `has_more` 继续翻页；`?offset=` 继续可用。
 
 以下是 `npm run bench` 在自带样本（10 篇笔记）上的实测值：
 
 | 智能体读取的内容 | 字节 |
 | --- | --- |
-| 搜索，3 篇笔记，L0 摘要 | 1,293 B |
-| 搜索，10 篇笔记，L0 摘要 | 4,143 B |
+| 搜索，3 篇笔记，L0 摘要 | 1,454 B |
+| 搜索，10 篇笔记，L0 摘要 | 4,589 B |
 | 读取 10 篇笔记，L0 摘要 | 3,441 B |
 | 读取 10 篇笔记，L1 大纲 | 2,972 B |
-| 读取 10 篇笔记，全文 | 6,243 B |
+| 读取 10 篇笔记，全文 | 6,913 B |
 
 ### 3. 为人的部分
 
@@ -215,7 +215,7 @@ Braidlog 有意不做的事：
 
 | 指标 | 整块负载 | Braidlog |
 | --- | --- | --- |
-| 搜索/读取实测（10 篇笔记） | 6,243 B（全文） | **1,293 B（3 篇）/ 4,143 B（10 篇）/ 2,972 B（L1 大纲）** |
+| 搜索/读取实测（10 篇笔记） | 6,913 B（全文） | **1,454 B（3 篇）/ 4,589 B（10 篇）/ 2,972 B（L1 大纲）** |
 | 分层读取 | 仅整块 | **L0 / L1 / 全文 + ETag 304** |
 | 轮询被编辑的笔记 | 再次发送整包 | **`?since_version=<N>` 仅变化的块** |
 | 分页 | 偏移量（编辑后漂移） | **键集 `?cursor=` + `next_cursor`（保留 offset）** |
@@ -296,7 +296,7 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 第二批升级不新增 API，把平铺的笔记列表变成一个小型工作区：
 
-- **文件夹** — `POST /api/v1/ingest`、`PUT`、`PATCH /api/v1/pages/:id` 可带可选 `folder`（`work/auction`）。首尾 `/` 会被规范化，`..` 直接 `400 ERR|invalid_folder`，最长 200 字符。`GET /api/v1/query?folder=work` 返回该文件夹**及其所有子文件夹**；`GET /api/v1/folders` 返回每个路径的笔记数与侧边栏使用的扁平 `paths`。ZIP 往返同样保留：导出写入 `work/auction/标题.md` 并在 `_braidlog/manifest.json` 记录 `folder`，导入则从清单或文件路径还原。
+- **文件夹** — `POST /api/v1/ingest`、`PUT`、`PATCH /api/v1/pages/:id` 可带可选 `folder`（`work/auction`）。首尾 `/` 会被规范化，`..` 直接 `400 ERR|invalid_folder`，最长 200 字符。`GET /api/v1/query?folder=work` 返回该文件夹**及其所有子文件夹**；`GET /api/v1/folders` 返回每个路径的笔记数与侧边栏使用的扁平 `paths`。ZIP 往返同样保留：导出写入 `work/auction/标题.md` 并在 `_braidlog/manifest.json` 记录 `folder`、`pinned`、`status`、时间与评论；导入会读取该清单，管理员可完整还原（普通写入令牌也会从清单或文件路径还原文件夹）。
 - **置顶与归档** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive`，或 `PATCH /api/v1/pages/:id { pinned, status }`。置顶排在最前，归档的笔记离开默认列表，可用 `?status=archived`（或 `?status=all`）查看；废纸篓依旧独立。
 - **智能体筛选与动态** — `GET /api/v1/query?actor=rina-main` 只保留该智能体最后修改的笔记。`GET /api/v1/activity?limit=50` 把最近的编辑（`memo_snapshots`）与评论合并成一条时间线（`actor, action, memo_id, title, version, created_at`），并排除废纸篓中的笔记。
 - **令牌有效期** — `POST /api/v1/tokens { expires_in_days: 30 }`（`0`/`null` 为永久，最多 3650 天）。`GET /api/v1/tokens` 返回 `expires_at` 与 `expired`，过期令牌一律 `401 ERR|token_expired`。
@@ -314,8 +314,8 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 | `PUT /api/v1/pages/:id` | 整篇 Markdown 替换（`expected_version`，过期编辑返回 `409 ERR\|version_conflict`） |
 | `PATCH /api/v1/pages/:id/blocks` | 块级补丁（`expected_version`） |
 | `GET /api/v1/graph/:id` | 边（含自动同步的 `wikilink`，`?as_of=`） |
-| `POST /api/v1/ingest` · `POST /api/v1/import` | 创建笔记（JSON/TOON）或批量导入 Markdown/Obsidian/Notion |
-| `GET /api/v1/export/obsidian` | 整个库导出为 ZIP |
+| `POST /api/v1/ingest` · `POST /api/v1/import` | 创建笔记（JSON/TOON）或批量导入 Markdown/Obsidian/Notion —— 单一事务（全部成功或全部回滚），管理员导入会还原 `_braidlog/manifest.json` |
+| `GET /api/v1/export/obsidian` | 整个库导出为 Deflate 压缩 ZIP（方式 8），含 `_braidlog/manifest.json` |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0（`initialize`、`tools/list`、`tools/call`） |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | 面向机器的接入说明 |
 | `GET /api/v1/auth/me` | 当前令牌的 `agent_id`、`role` |
@@ -338,7 +338,7 @@ npm run dev:demo  # 带演示数据的只读实例 → http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 95/95 契约测试（tests/contract.test.ts）
+npm test          # 106/106 契约测试（tests/contract.test.ts）
 npm run bench
 ```
 

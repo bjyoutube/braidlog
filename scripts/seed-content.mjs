@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 /** Default demo notes: short generic fixtures, zero personal data. */
 export const DEMO_NOTES = [
   "# Team of Agents — Architecture Overview\n\nA team of AI agents braids its work into one SQLite knowledge hub with scoped tokens and byte-level telemetry. See [[Tokenomics Benchmark]].",
-  "# Tokenomics Benchmark\n\n- Braidlog search (`npm run bench`, 10-note fixture): **1,293 B (3 notes)** / **4,143 B (10 notes)**\n- Layered reads (10 notes): L0 summary **3,441 B** / L1 outline **2,972 B** / Full **6,243 B**\n- Incremental diff (`?since_version=<N>`): changed blocks only, instead of re-downloading the body.",
+  "# Tokenomics Benchmark\n\n- Braidlog search (`npm run bench`, 10-note fixture): **1,454 B (3 notes)** / **4,589 B (10 notes)**\n- Layered reads (10 notes): L0 summary **3,441 B** / L1 outline **2,972 B** / Full **6,913 B**\n- Incremental diff (`?since_version=<N>`): changed blocks only, instead of re-downloading the body.",
   "# Temporal Knowledge Graph\n\nSingle-cardinality facts (`price`, `status`) automatically supersede prior values via `superseded_by` while preserving `as_of` history. Wikilink mentions in any note auto-sync graph edges, so neighbors appear without a manual sync call.",
 ];
 

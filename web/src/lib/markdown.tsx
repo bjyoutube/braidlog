@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { parseInlineLink, splitTableRow } from "./markdown-inline";
 import { isSafeUrl as isSafeMarkdownUrl } from "./safe-url";
 
 type Block =
@@ -11,14 +12,6 @@ type Block =
   | { type: "image"; alt: string; src: string }
   | { type: "hr" }
   | { type: "spacer" };
-
-function splitRow(line: string): string[] {
-  return line
-    .replace(/^\s*\|/, "")
-    .replace(/\|\s*$/, "")
-    .split("|")
-    .map((cell) => cell.trim());
-}
 
 /** Group lines into block-level elements (fences, tables, lists, headings). */
 function parseBlocks(content: string): Block[] {
@@ -55,11 +48,11 @@ function parseBlocks(content: string): Block[] {
     }
 
     if (/^\|.*\|$/.test(line) && i + 1 < lines.length && /^\|?[\s:|-]+\|?$/.test(lines[i + 1].trim())) {
-      const header = splitRow(line);
+      const header = splitTableRow(line);
       const rows: string[][] = [];
       i += 2;
       while (i < lines.length && /^\|.*\|$/.test(lines[i].trim())) {
-        rows.push(splitRow(lines[i].trim()));
+        rows.push(splitTableRow(lines[i].trim()));
         i++;
       }
       blocks.push({ type: "table", header, rows });
@@ -101,7 +94,7 @@ function parseBlocks(content: string): Block[] {
       continue;
     }
 
-    const image = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(line);
+    const image = /^!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/.exec(line);
     if (image) {
       blocks.push({ type: "image", alt: image[1], src: image[2] });
       i++;
@@ -129,7 +122,9 @@ function renderInline(
   onImageClick?: (src: string, alt: string) => void,
 ): ReactNode[] {
   const parts: ReactNode[] = [];
-  const re = /(\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`)/g;
+  // Link/image targets may contain balanced parentheses (`.../Foo_(bar)`), so the URL part is
+  // matched as one level of nesting instead of `[^)]+`, which stopped at the first `)`.
+  const re = /(\[\[[^\]]+\]\]|!\[[^\]]*\]\(((?:[^()]|\([^()]*\))*)\)|\[[^\]]+\]\(((?:[^()]|\([^()]*\))*)\)|\*\*[^*]+\*\*|`[^`]+`)/g;
   let last = 0;
   let key = 0;
   for (const m of text.matchAll(re)) {
@@ -151,7 +146,8 @@ function renderInline(
         </button>,
       );
     } else if (tok.startsWith("![") && tok.endsWith(")")) {
-      const mm = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(tok);
+      const link = parseInlineLink(tok);
+      const mm = link ? [tok, link.label, link.url] : null;
       if (mm) {
         if (isSafeUrl(mm[2])) {
           parts.push(
@@ -175,7 +171,8 @@ function renderInline(
         }
       }
     } else if (tok.startsWith("[") && tok.endsWith(")")) {
-      const mm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
+      const link = parseInlineLink(tok);
+      const mm = link && !link.image ? [tok, link.label, link.url] : null;
       if (mm) {
         if (isSafeUrl(mm[2], { mailto: true })) {
           parts.push(

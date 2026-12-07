@@ -1,4 +1,4 @@
-import { createSupernoteApp } from "./app.js";
+import { createSupernoteApp, withSecurityHeaders } from "./app.js";
 import type { AiAdapter } from "./storage/adapter.js";
 import { R2BlobAdapter } from "./storage/blob-adapter.js";
 import { CloudflareVectorAdapter, D1StorageAdapter } from "./storage/d1-adapter.js";
@@ -75,7 +75,8 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/") && url.pathname !== "/llms.txt" && env.ASSETS) {
       const assetResp = await env.ASSETS.fetch(request);
-      if (assetResp.status !== 404) return assetResp;
+      // Assets bypass Hono, so the CSP / no-referrer headers are added here too.
+      if (assetResp.status !== 404) return withSecurityHeaders(assetResp);
     }
 
     const storage = new D1StorageAdapter(env.DB);

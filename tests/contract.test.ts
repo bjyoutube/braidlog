@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync } from "node:fs";
+import { inflateRawSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -6,7 +7,17 @@ import { createSupernoteApp } from "../src/app.js";
 import { LocalFsBlobAdapter } from "../src/storage/local-blob-adapter.js";
 import { NodeSqliteAdapter } from "../src/storage/sqlite-adapter.js";
 import type { VectorAdapter } from "../src/storage/adapter.js";
-import { blocksToMarkdown, diffBlocks, lineDiff, markdownToBlocks, normalizeFolder } from "../src/lib/note-utils.js";
+import {
+  blocksToMarkdown,
+  buildZip,
+  diffBlocks,
+  lineDiff,
+  markdownToBlocks,
+  normalizeFolder,
+  sanitizeZipEntryName,
+  stripFrontmatter,
+} from "../src/lib/note-utils.js";
+import { parseInlineLink, splitTableRow } from "../web/src/lib/markdown-inline.js";
 import { createTranslator } from "../web/src/i18n.js";
 import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection } from "../web/src/lib/editor.js";
 import { fitDimensions, shouldCompressImage, formatBytes, compressedName } from "../web/src/lib/image-compress-core.js";
@@ -353,7 +364,8 @@ describe("Braidlog Contract Suite (48 checks)", () => {
         params: { name: "ingest_note", arguments: { content: "# Spoof" } },
       }),
     });
-    expect(mcpWrite.status).toBe(403);
+    // JSON-RPC over HTTP: a protocol error is delivered with HTTP 200 (M4).
+    expect(mcpWrite.status).toBe(200);
     // M2: MCP errors are JSON-RPC 2.0 objects, not plain `ERR|...` text.
     const mcpErr = (await mcpWrite.json()) as { jsonrpc: string; error: { code: number; data: string } };
     expect(mcpErr.jsonrpc).toBe("2.0");
@@ -611,14 +623,14 @@ describe("Braidlog Contract Suite (48 checks)", () => {
     expect(after?.cnt).toBe(before?.cnt);
   });
 
-  it("26. MCP read_note returns 404 JSON-RPC -32004 when missing", async () => {
+  it("26. MCP read_note answers HTTP 200 with JSON-RPC -32004 when the note is missing", async () => {
     const { app } = setupTestApp();
     const res = await app.request("/api/v1/mcp", {
       method: "POST",
       headers: { ...H_READ, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "read_note", arguments: { id: "non-existent-id" } } }),
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(200);
     const body = (await res.json()) as { error: { code: number; message: string } };
     expect(body.error.code).toBe(-32004);
   });
@@ -1481,19 +1493,22 @@ describe("Block round-trip regressions (2 checks)", () => {
   });
 });
 
-/** Minimal reader for buildStoreZip output (stored entries, UTF-8 names). */
-function readZipEntries(bytes: Uint8Array): Array<{ name: string; text: string }> {
+/** Minimal reader for buildZip output: stored (0) and Deflate (8) entries, UTF-8 names. */
+function readZipEntries(bytes: Uint8Array): Array<{ name: string; text: string; method: number }> {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out: Array<{ name: string; text: string }> = [];
+  const out: Array<{ name: string; text: string; method: number }> = [];
   let i = 0;
   while (i + 30 <= bytes.length && dv.getUint32(i, true) === 0x04034b50) {
-    const size = dv.getUint32(i + 18, true);
+    const method = dv.getUint16(i + 8, true);
+    const compressed = dv.getUint32(i + 18, true);
     const nameLen = dv.getUint16(i + 26, true);
     const extraLen = dv.getUint16(i + 28, true);
     const name = new TextDecoder().decode(bytes.subarray(i + 30, i + 30 + nameLen));
     const start = i + 30 + nameLen + extraLen;
-    out.push({ name, text: new TextDecoder().decode(bytes.subarray(start, start + size)) });
-    i = start + size;
+    const payload = bytes.subarray(start, start + compressed);
+    const data = method === 8 ? new Uint8Array(inflateRawSync(payload)) : payload;
+    out.push({ name, text: new TextDecoder().decode(data), method });
+    i = start + compressed;
   }
   return out;
 }
@@ -1571,26 +1586,26 @@ describe("Security & stability regressions (M1-M5, K1-K6, steering #131898/#1319
       app.request("/api/v1/mcp", { method: "POST", headers, body });
 
     const parseErr = await rpc("{not json");
-    expect(parseErr.status).toBe(400);
+    expect(parseErr.status).toBe(200);
     expect(((await parseErr.json()) as any).error.code).toBe(-32700);
 
     const noMethod = await rpc(JSON.stringify({ jsonrpc: "2.0", id: 1 }));
-    expect(noMethod.status).toBe(400);
+    expect(noMethod.status).toBe(200);
     expect(((await noMethod.json()) as any).error.code).toBe(-32600);
 
     const numericMethod = await rpc(JSON.stringify({ jsonrpc: "2.0", id: 1, method: 123 }));
-    expect(numericMethod.status).toBe(400);
+    expect(numericMethod.status).toBe(200);
     expect(((await numericMethod.json()) as any).error.code).toBe(-32600);
 
     const badId = await rpc(JSON.stringify({ jsonrpc: "2.0", id: { nested: true }, method: "initialize" }));
-    expect(badId.status).toBe(400);
+    expect(badId.status).toBe(200);
     expect(((await badId.json()) as any).error.code).toBe(-32600);
 
     const noId = await rpc(JSON.stringify({ jsonrpc: "2.0", method: "initialize" }));
     expect(noId.status).toBe(202);
 
     const empty = await rpc(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ingest_note", arguments: { content: "  " } } }));
-    expect(empty.status).toBe(400);
+    expect(empty.status).toBe(200);
     const emptyJson = (await empty.json()) as any;
     expect(emptyJson.jsonrpc).toBe("2.0");
     expect(emptyJson.id).toBe(7);
@@ -1601,7 +1616,7 @@ describe("Security & stability regressions (M1-M5, K1-K6, steering #131898/#1319
       JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "ingest_note", arguments: { content: "# x" } } }),
       { ...H_READ, "Content-Type": "application/json" },
     );
-    expect(ro.status).toBe(403);
+    expect(ro.status).toBe(200);
     expect(((await ro.json()) as any).error.code).toBe(-32003);
   });
 
@@ -2437,7 +2452,7 @@ describe("Batch 2 organisation, activity and audit fixes", () => {
 
     for (const q of [undefined, "", "   "]) {
       const res = await call(q === undefined ? {} : { q });
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(200);
       const body = (await res.json()) as { error: { code: number; data: string } };
       expect(body.error.code).toBe(-32602);
       expect(body.error.data).toBe("ERR|invalid_query");
@@ -3313,5 +3328,313 @@ describe("Editor toolbar helpers (1 check)", () => {
 
     expect(insertText("abc", 1, 1, "[X]").text).toBe("a[X]bc");
     expect(localStamp(new Date(2026, 11, 7, 9, 5))).toBe("2026-12-07 09:05");
+  });
+});
+
+describe("Final integration patch (D1 cursor, deflate ZIP, manifest restore, atomic import)", () => {
+  const H_ADM = { Authorization: "Bearer tok-admin", "Content-Type": "application/json" };
+
+  it("96. D1 space-separated updated_at keeps keyset paging moving (no page-1 loop)", async () => {
+    const { app, storage } = setupTestApp();
+    for (const title of ["Cursor One", "Cursor Two", "Cursor Three"]) {
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ content: `# ${title}\n\nbody ${title}` }),
+      });
+    }
+    // Cloudflare D1 returns `YYYY-MM-DD HH:MM:SS`; reproduce that shape in the local store.
+    await storage.execute("UPDATE memos SET updated_at = substr(replace(updated_at, 'T', ' '), 1, 19)");
+
+    type ListPage = { items: Array<{ id: string }>; next_cursor: string | null; has_more: boolean; total: number };
+    const first = (await asJson(await app.request("/api/v1/query?limit=2", { headers: H_READ }))) as ListPage;
+    expect(first.items.length).toBe(2);
+    expect(first.has_more).toBe(true);
+    expect(first.next_cursor).toMatch(/^0\|\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\|/);
+
+    const second = (await asJson(
+      await app.request(`/api/v1/query?limit=2&cursor=${encodeURIComponent(String(first.next_cursor))}`, { headers: H_READ }),
+    )) as ListPage;
+    expect(second.items.length).toBe(1);
+    expect(second.next_cursor).toBeNull();
+    const firstIds = first.items.map((i) => i.id);
+    expect(firstIds).not.toContain(second.items[0].id);
+    expect(new Set([...firstIds, second.items[0].id]).size).toBe(3);
+  });
+
+  it("97. Obsidian export is a Deflate ZIP (method 8) with sanitised entry names and limits", async () => {
+    const { app } = setupTestApp();
+    await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: `# Zip Note\n\n${"compressible text ".repeat(60)}` }),
+    });
+    const res = await app.request("/api/v1/export/obsidian", { headers: H_READ });
+    expect(res.status).toBe(200);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(dv.getUint32(0, true)).toBe(0x04034b50);
+    expect(dv.getUint16(8, true)).toBe(8);
+    expect(dv.getUint32(18, true)).toBeLessThan(dv.getUint32(22, true));
+    expect(res.headers.get("x-zip-method")).toBe("8");
+
+    const entries = readZipEntries(bytes);
+    expect(entries.length).toBeGreaterThan(1);
+    expect(entries.every((e) => e.method === 8)).toBe(true);
+    const note = entries.find((e) => e.name === "Zip Note.md")!;
+    expect(note.text).toContain("compressible text");
+
+    // Control characters never reach an entry name; `..` cannot walk out of the archive.
+    expect(sanitizeZipEntryName("bad\u0000name\n.md")).toBe("badname.md");
+    expect(sanitizeZipEntryName("../../etc/passwd")).toBe("etc/passwd");
+    expect(sanitizeZipEntryName("\u007f")).toBe("note.md");
+    await expect(
+      buildZip(new Array(5001).fill({ name: "x.md", data: new Uint8Array(1) })),
+    ).rejects.toMatchObject({ code: "zip_too_many_entries" });
+  });
+
+  it("98. /import restores the _braidlog manifest (folder, pin, status, timestamps, comments)", async () => {
+    const { app, storage } = setupTestApp();
+    const admin = createSupernoteApp({
+      storage,
+      bootstrapTokens: { "tok-admin": { agentId: "owner", role: "admin" } },
+    });
+    const created = (await asJson(
+      await admin.request("/api/v1/ingest", {
+        method: "POST",
+        headers: H_ADM,
+        body: JSON.stringify({ content: "# Manifest Restore\n\nbackup body", folder: "work/deep", pinned: true, status: "archived", tags: ["alpha"] }),
+      }),
+    )) as { id: string };
+    await admin.request(`/api/v1/pages/${created.id}/comments`, {
+      method: "POST",
+      headers: H_ADM,
+      body: JSON.stringify({ content: "restored comment" }),
+    });
+    const before = await storage.first<{ created_at: string; updated_at: string }>(
+      "SELECT created_at, updated_at FROM memos WHERE id = ?",
+      [created.id],
+    );
+
+    const zip = await admin.request("/api/v1/export/obsidian", { headers: H_ADM });
+    const entries = readZipEntries(new Uint8Array(await zip.arrayBuffer()));
+    expect(entries.some((e) => e.name === "_braidlog/manifest.json")).toBe(true);
+
+    const fresh = new NodeSqliteAdapter(":memory:", initSql);
+    const restoreApp = createSupernoteApp({
+      storage: fresh,
+      bootstrapTokens: { "tok-admin": { agentId: "owner", role: "admin" } },
+    });
+    const back = (await asJson(
+      await restoreApp.request("/api/v1/import", {
+        method: "POST",
+        headers: H_ADM,
+        body: JSON.stringify({ files: entries.map((e) => ({ path: e.name, content: e.text })) }),
+      }),
+    )) as { imported: number; manifest_restored: number; skipped_detail: Array<{ path: string; reason: string }> };
+    expect(back.imported).toBe(1);
+    expect(back.manifest_restored).toBe(1);
+    expect(back.skipped_detail).toEqual(
+      expect.arrayContaining([{ path: "_braidlog/manifest.json", reason: "export_metadata" }]),
+    );
+
+    const row = await fresh.first<{ folder: string; pinned: number; status: string; created_at: string; updated_at: string; tags_json: string }>(
+      "SELECT folder, pinned, status, created_at, updated_at, tags_json FROM memos",
+    );
+    expect(row?.folder).toBe("work/deep");
+    expect(row?.pinned).toBe(1);
+    expect(row?.status).toBe("archived");
+    expect(row?.created_at).toBe(before?.created_at);
+    expect(row?.updated_at).toBe(before?.updated_at);
+    expect(JSON.parse(row!.tags_json)).toContain("alpha");
+    const comment = await fresh.first<{ content: string; author: string }>("SELECT content, author FROM comments");
+    expect(comment?.content).toBe("restored comment");
+    expect(comment?.author).toBe("owner");
+
+    // Without the manifest the path still rebuilds the folder (documented fallback).
+    const fresh2 = new NodeSqliteAdapter(":memory:", initSql);
+    const app3 = createSupernoteApp({ storage: fresh2, bootstrapTokens: { "tok-write": { agentId: "rina-main", role: "write" } } });
+    await app3.request("/api/v1/import", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ files: [{ path: "inbox/plain.md", content: "# Plain\n\nbody" }] }),
+    });
+    const plain = await fresh2.first<{ folder: string }>("SELECT folder FROM memos");
+    expect(plain?.folder).toBe("inbox");
+  });
+
+  it("99. A note takes at most 40 tags on both /ingest and /import", async () => {
+    const { app } = setupTestApp();
+    const tags = (n: number) => Array.from({ length: n }, (_, i) => `tag${i}`);
+    const ingestWith = (n: number, body: string) =>
+      app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ content: body, tags: tags(n) }),
+      });
+
+    expect((await ingestWith(40, "# Forty Tags\n\nbody forty")).status).toBe(201);
+    const fortyOne = await ingestWith(41, "# Forty One Tags\n\nbody forty one");
+    expect(fortyOne.status).toBe(400);
+    expect(await fortyOne.text()).toBe("ERR|too_many_tags");
+
+    const importWith = (n: number, path: string) =>
+      app.request("/api/v1/import", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ files: [{ path, content: `# ${path}\n\nbody ${path}`, tags: tags(n) }] }),
+      });
+    expect((await importWith(40, "forty.md")).status).toBe(200);
+    const importFortyOne = await importWith(41, "forty-one.md");
+    expect(importFortyOne.status).toBe(400);
+    expect(await importFortyOne.text()).toBe("ERR|too_many_tags");
+  });
+
+  it("100. /import is atomic: a mid-batch failure leaves zero memos, comments and edges", async () => {
+    const { storage } = setupTestApp();
+    const admin = createSupernoteApp({
+      storage,
+      bootstrapTokens: { "tok-admin": { agentId: "owner", role: "admin" } },
+    });
+    storage.execRaw(
+      "CREATE TRIGGER fail_one_note BEFORE INSERT ON memos WHEN NEW.title = 'Fail Note' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    );
+    const res = await admin.request("/api/v1/import", {
+      method: "POST",
+      headers: H_ADM,
+      body: JSON.stringify({
+        files: [
+          { path: "ok.md", content: "# Good Note\n\nkept?", comments: [{ content: "still here?" }] },
+          { path: "bad.md", content: "# Fail Note\n\nboom" },
+        ],
+        edges: [{ src: "a", rel: "links", dst: "b" }],
+      }),
+    });
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe("ERR|import_failed");
+    expect((await storage.first<{ c: number }>("SELECT COUNT(*) AS c FROM memos"))?.c).toBe(0);
+    expect((await storage.first<{ c: number }>("SELECT COUNT(*) AS c FROM comments"))?.c).toBe(0);
+    expect((await storage.first<{ c: number }>("SELECT COUNT(*) AS c FROM edges"))?.c).toBe(0);
+  });
+
+  it("101. MCP protocol errors answer HTTP 200 (notifications stay 202)", async () => {
+    const { app } = setupTestApp();
+    const call = (body: unknown) =>
+      app.request("/api/v1/mcp", { method: "POST", headers: H_WRITE, body: JSON.stringify(body) });
+    const unknownMethod = await call({ jsonrpc: "2.0", id: 1, method: "nope/nope" });
+    expect(unknownMethod.status).toBe(200);
+    expect(((await unknownMethod.json()) as any).error.code).toBe(-32601);
+    const unknownTool = await call({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "nope" } });
+    expect(unknownTool.status).toBe(200);
+    expect(((await unknownTool.json()) as any).error.code).toBe(-32602);
+    const notification = await call({ jsonrpc: "2.0", method: "notifications/initialized" });
+    expect(notification.status).toBe(202);
+  });
+
+  it("102. A chunked upload with no Content-Length aborts at the 10 MB cap with 413", async () => {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      blob: new LocalFsBlobAdapter(mkdtempSync(join(tmpdir(), "sn2-blob-cap-"))),
+      bootstrapTokens: { "tok-write": { agentId: "rina-main", role: "write" } },
+    });
+    const boundary = "----braidlogcap";
+    const head = new TextEncoder().encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="big.bin"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+    );
+    const payload = new Uint8Array(11 * 1024 * 1024);
+    const tail = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
+    const body = new Uint8Array(head.length + payload.length + tail.length);
+    body.set(head, 0);
+    body.set(payload, head.length);
+    body.set(tail, head.length + payload.length);
+
+    const streamed = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(body);
+        controller.close();
+      },
+    });
+    const res = await app.request(
+      new Request("http://localhost/api/v1/files", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-write", "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body: streamed,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(res.status).toBe(413);
+    expect(await res.text()).toBe("ERR|payload_too_large");
+  });
+
+  it("103. Search results page with next_cursor / has_more and the last page closes the cursor", async () => {
+    const { app } = setupTestApp();
+    for (let i = 0; i < 45; i++) {
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ content: `# Pageable ${i}\n\n${"pagination ".repeat(i + 1)}body ${i}` }),
+      });
+    }
+    type SearchPage = { items: Array<{ id: string }>; total: number; has_more: boolean; next_cursor: string | null };
+    const page1 = (await asJson(await app.request("/api/v1/query?q=pagination&limit=20", { headers: H_READ }))) as SearchPage;
+    expect(page1.total).toBe(45);
+    expect(page1.items.length).toBe(20);
+    expect(page1.has_more).toBe(true);
+    expect(page1.next_cursor).toBe("off|20");
+
+    const page2 = (await asJson(
+      await app.request("/api/v1/query?q=pagination&limit=20&cursor=off%7C20", { headers: H_READ }),
+    )) as SearchPage;
+    expect(page2.items.length).toBe(20);
+    expect(page2.next_cursor).toBe("off|40");
+
+    const page3 = (await asJson(
+      await app.request("/api/v1/query?q=pagination&limit=20&cursor=off%7C40", { headers: H_READ }),
+    )) as SearchPage;
+    expect(page3.items.length).toBe(5);
+    expect(page3.has_more).toBe(false);
+    expect(page3.next_cursor).toBeNull();
+
+    const seen = new Set([...page1.items, ...page2.items, ...page3.items].map((i) => i.id));
+    expect(seen.size).toBe(45);
+  });
+
+  it("104. stripFrontmatter keeps line breaks and never eats a horizontal-rule sandwich", () => {
+    expect(stripFrontmatter("# A\n\nB")).toBe("# A\n\nB");
+    expect(stripFrontmatter("---\ntags: [a]\n---\n\n# A\n\nB")).toBe("# A\n\nB");
+    expect(stripFrontmatter("---\nsecret: 1\n---\n# A")).toBe("# A");
+    expect(stripFrontmatter("---\n---")).toBe("");
+    // A document that opens with a rule and closes it later is content, not metadata.
+    expect(stripFrontmatter("---\nfirst\n---\n\nsecond")).toBe("---\nfirst\n---\n\nsecond");
+    // Leading blank lines of a plain note survive; trailing whitespace is trimmed.
+    expect(stripFrontmatter("\n\n# A\n\nB\n\n")).toBe("\n\n# A\n\nB");
+  });
+
+  it("105. Markdown inline helpers handle balanced URLs and escaped table pipes", () => {
+    expect(parseInlineLink("[wiki](https://en.wikipedia.org/wiki/Foo_(bar))")).toEqual({
+      image: false,
+      label: "wiki",
+      url: "https://en.wikipedia.org/wiki/Foo_(bar)",
+    });
+    expect(parseInlineLink("![alt](/api/v1/files/x_(1).png)")).toEqual({
+      image: true,
+      label: "alt",
+      url: "/api/v1/files/x_(1).png",
+    });
+    expect(parseInlineLink("not a link")).toBeNull();
+    expect(splitTableRow("| a \\| b | c |")).toEqual(["a | b", "c"]);
+    expect(splitTableRow("| `x\\|y` | z |")).toEqual(["`x|y`", "z"]);
+    expect(splitTableRow("| plain | cells |")).toEqual(["plain", "cells"]);
+  });
+
+  it("106. Responses carry a Content-Security-Policy and Referrer-Policy: no-referrer", async () => {
+    const { app } = setupTestApp();
+    for (const path of ["/api/v1/health", "/api/v1/query?limit=1"]) {
+      const res = await app.request(path, { headers: H_READ });
+      expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+      expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    }
   });
 });

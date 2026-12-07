@@ -12,8 +12,35 @@ export interface BlockItem {
   sep?: string;
 }
 
+/**
+ * A leading YAML block: `---`, metadata lines, `---`. The body group is optional so the
+ * empty block (`---\n---`) still counts.
+ */
+const FRONTMATTER_RE = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
+
+/**
+ * Strip only a real YAML frontmatter block at the very start of the document.
+ *
+ * Two rules keep ordinary Markdown intact (audit L3):
+ * - the block must look like metadata (at least one `key:` line), so a document that opens
+ *   with a `---` horizontal rule and closes it later is not silently gutted;
+ * - line breaks are preserved: only the single newline that followed the closing marker is
+ *   dropped, trailing whitespace is trimmed, and leading blank lines of a plain note stay.
+ */
 export function stripFrontmatter(md: string): string {
-  return md.replace(/^---\r?\n(?:[\s\S]*?\r?\n)?---(?:\r?\n|$)/, "").trim();
+  const text = md.replace(/^\uFEFF/, "");
+  const match = FRONTMATTER_RE.exec(text);
+  let body = text;
+  if (match) {
+    const block = match[1] ?? "";
+    const looksLikeYaml = block.trim() === "" || /^[ \t]*[A-Za-z0-9_.-][A-Za-z0-9_ .-]*:[ \t]*\S?/m.test(block);
+    if (looksLikeYaml) {
+      body = text.slice(match[0].length);
+      // Drop only the one newline that followed the closing `---`; every other break stays.
+      body = body.replace(/^[ \t]*\r?\n/, "");
+    }
+  }
+  return body.replace(/\s+$/, "");
 }
 
 export function extractTitle(md: string): string {
@@ -414,43 +441,114 @@ export async function sha256Hex(input: string): Promise<string> {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Minimal store-mode (uncompressed) ZIP builder for Obsidian vault export. */
-export function buildStoreZip(files: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+/** Compress one entry with `deflate-raw` (ZIP method 8). Works in Workers and Node 18+. */
+async function deflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof CompressionStream === "undefined") return null;
+  try {
+    const stream = new Blob([data as unknown as Uint8Array<ArrayBuffer>])
+      .stream()
+      .pipeThrough(new CompressionStream("deflate-raw") as unknown as TransformStream<Uint8Array, Uint8Array>);
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+/** ZIP hardening limits (audit L4): a hostile export can never build a multi-GB archive. */
+export const ZIP_LIMITS = {
+  maxEntries: 5_000,
+  maxEntryBytes: 64 * 1024 * 1024,
+  maxTotalBytes: 256 * 1024 * 1024,
+} as const;
+
+export class ZipLimitError extends Error {
+  constructor(readonly code: "zip_too_many_entries" | "zip_entry_too_large" | "zip_too_large") {
+    super(code);
+    this.name = "ZipLimitError";
+  }
+}
+
+/**
+ * ZIP entry names come from note titles, so they must never carry control characters or walk
+ * out of the archive (`..`). Empty segments and a leading slash are dropped as well.
+ */
+export function sanitizeZipEntryName(raw: string): string {
+  const segments = raw
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((segment) => segment.replace(/[\u0000-\u001f\u007f]/g, "").trim())
+    .filter((segment) => segment !== "" && segment !== "." && segment !== "..");
+  return segments.join("/") || "note.md";
+}
+
+const ZIP_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (const b of bytes) c = ZIP_CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+export interface ZipBuildResult {
+  data: Uint8Array;
+  /** Compression method written into every local + central header (8 = deflate, 0 = store). */
+  method: number;
+  entries: number;
+  raw_bytes: number;
+  compressed_bytes: number;
+}
+
+/**
+ * Build a ZIP archive with Deflate compression (method 8) for every entry, falling back to
+ * stored entries only when the runtime has no `CompressionStream`. Entry names are sanitised,
+ * and entry count / size limits throw `ZipLimitError` before anything large is built.
+ */
+export async function buildZip(files: Array<{ name: string; data: Uint8Array }>): Promise<ZipBuildResult> {
+  if (files.length > ZIP_LIMITS.maxEntries) throw new ZipLimitError("zip_too_many_entries");
   const enc = new TextEncoder();
   const localChunks: Uint8Array[] = [];
   const centralChunks: Uint8Array[] = [];
   let offset = 0;
-
-  const crcTable = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    crcTable[i] = c >>> 0;
-  }
-  const crc32 = (bytes: Uint8Array) => {
-    let c = 0xffffffff;
-    for (const b of bytes) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
-  };
+  let rawBytes = 0;
+  let compressedBytes = 0;
+  let method = 8;
 
   for (const file of files) {
-    const nameBytes = enc.encode(file.name);
+    if (file.data.length > ZIP_LIMITS.maxEntryBytes) throw new ZipLimitError("zip_entry_too_large");
+    rawBytes += file.data.length;
+    if (rawBytes > ZIP_LIMITS.maxTotalBytes) throw new ZipLimitError("zip_too_large");
+
+    const nameBytes = enc.encode(sanitizeZipEntryName(file.name));
     const crc = crc32(file.data);
     const size = file.data.length;
+    const deflated = await deflateRaw(file.data);
+    // Every entry uses the same method: deflate when the runtime supports it, store otherwise.
+    const payload = deflated ?? file.data;
+    const entryMethod = deflated ? 8 : 0;
+    if (!deflated) method = 0;
+    compressedBytes += payload.length;
 
     const local = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(local.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true);
-    lv.setUint16(8, 0, true);
+    lv.setUint16(8, entryMethod, true);
     lv.setUint32(14, crc, true);
-    lv.setUint32(18, size, true);
+    lv.setUint32(18, payload.length, true);
     lv.setUint32(22, size, true);
     lv.setUint16(26, nameBytes.length, true);
     local.set(nameBytes, 30);
 
-    localChunks.push(local, file.data);
+    localChunks.push(local, payload);
 
     const central = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(central.buffer);
@@ -458,16 +556,16 @@ export function buildStoreZip(files: Array<{ name: string; data: Uint8Array }>):
     cv.setUint16(4, 20, true);
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
-    cv.setUint16(10, 0, true);
+    cv.setUint16(10, entryMethod, true);
     cv.setUint32(16, crc, true);
-    cv.setUint32(20, size, true);
+    cv.setUint32(20, payload.length, true);
     cv.setUint32(24, size, true);
     cv.setUint16(28, nameBytes.length, true);
     cv.setUint32(42, offset, true);
     central.set(nameBytes, 46);
 
     centralChunks.push(central);
-    offset += local.length + size;
+    offset += local.length + payload.length;
   }
 
   const centralSize = centralChunks.reduce((acc, c) => acc + c.length, 0);
@@ -486,5 +584,5 @@ export function buildStoreZip(files: Array<{ name: string; data: Uint8Array }>):
     out.set(chunk, pos);
     pos += chunk.length;
   }
-  return out;
+  return { data: out, method, entries: files.length, raw_bytes: rawBytes, compressed_bytes: compressedBytes };
 }

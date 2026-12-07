@@ -24,7 +24,7 @@ npm install
 npm run dev:demo        # → http://localhost:8787 (웹 UI + API, 읽기 전용)
 ```
 
-`dev:demo`는 첫 실행 때 웹 UI를 빌드하고, 데모 노트 4편을 `.braidlog-demo/braidlog.db`에 시드한 뒤, 호스팅 데모와 같은 `READ_ONLY_DEMO=true` 모드로 Node 서버를 띄웁니다. `npm run dev:demo -- --reset`은 DB를 새로 만들고, `BRAIDLOG_DEMO_WRITABLE=true`는 쓰기 가능 모드(쓰기 토큰 출력)로 띄우며, `SKIP_WEB=1`은 웹 빌드를 건너뜁니다.
+`dev:demo`는 첫 실행 때 웹 UI를 빌드하고, 데모 노트 4편(목록 3편 + 보관함 1편)을 `.braidlog-demo/braidlog.db`에 시드한 뒤, 호스팅 데모와 같은 `READ_ONLY_DEMO=true` 모드로 Node 서버를 띄웁니다. `npm run dev:demo -- --reset`은 DB를 새로 만들고, `BRAIDLOG_DEMO_WRITABLE=true`는 쓰기 가능 모드(쓰기 토큰 출력)로 띄우며, `SKIP_WEB=1`은 웹 빌드를 건너뜁니다.
 
 또는 내 Cloudflare 계정으로 바로 배포할 수 있습니다. 버튼이 저장소를 복제하고 `wrangler.jsonc`에 선언된 D1 데이터베이스를 자동 생성·바인딩한 뒤 `migrations/`를 적용하고 `BOOTSTRAP_TOKEN`(관리자 토큰)을 묻습니다. `wrangler d1 create`를 직접 할 필요가 없습니다.
 
@@ -74,7 +74,7 @@ curl -s -X POST 'https://braidlog-demo.aipodobong.workers.dev/api/v1/ingest' -H 
 Braidlog에서는 이 전체가 SQLite 워크스페이스 하나이고, 흐름이 짧습니다.
 
 1. 가격 결정을 폰의 웹 UI에서 적습니다(설치형 PWA입니다). 저장할 때 L0 요약(정리한 본문 앞 200자)과 목차가 함께 만들어지므로 다른 에이전트가 바로 찾을 수 있습니다. 모델 호출은 없습니다.
-2. Claude Code가 `GET /api/v1/query?q=pricing&limit=3`을 호출해 200자 L0 요약 세 개를 받습니다 — 아래 벤치마크에서 1,293 B입니다. 전체 노트 세 개를 받는 대신입니다. 필요한 한 건을 열어 L1 목차를 읽고, 그래도 필요할 때만 전체 본문 값을 치릅니다.
+2. Claude Code가 `GET /api/v1/query?q=pricing&limit=3`을 호출해 200자 L0 요약 세 개를 받습니다 — 아래 벤치마크에서 1,454 B입니다. 전체 노트 세 개를 받는 대신입니다. 필요한 한 건을 열어 L1 목차를 읽고, 그래도 필요할 때만 전체 본문 값을 치릅니다.
 3. Cursor는 그 노트를 v12로 들고 있었습니다. 그사이 브라우저에서 v13으로 고쳤다면, Cursor의 저장은 `409 ERR|version_conflict`로 돌아옵니다. v13을 다시 읽고 병합해 재시도하면 끝입니다. 조용히 덮어써지는 일은 없고, v12는 어느 경우든 `memo_snapshots`에 남습니다.
 4. `write` 토큰을 가진 리뷰 에이전트가 짧은 리뷰를 노트에 저장합니다. 요약이 필요하면 **AI 인사이트** 버튼으로 서버가 만든 초안을 패널에서 볼 수 있습니다. 새로 쓴 본문의 `[[위키링크]]`는 저장 시점에 그래프 엣지가 됩니다.
 5. 한 달 뒤 볼트 전체를 옵시디언 ZIP으로 내보내거나, 마크다운을 다시 가져오면 됩니다. 파일은 배포 환경보다 오래갑니다.
@@ -96,8 +96,8 @@ Braidlog에서는 이 전체가 SQLite 워크스페이스 하나이고, 흐름�
 대부분의 에이전트 메모리 도구(`Mem0`, `Zep`)는 **에이전트 하나**의 백그라운드 회수율을 최적화합니다. Braidlog는 **사람 + 여러 AI 에이전트가 함께 쓰는 워크스페이스**로 출발점이 다릅니다.
 
 - **토큰에서 파생되는 범위 신원**: 에이전트마다 자기 토큰(`read` / `write` / `admin`)을 갖습니다. 행위자 신원은 토큰에서만 나오고, 클라이언트 헤더나 본문 필드로는 바꿀 수 없습니다.
-- **바이트 단위 컨텍스트 절약**: 검색은 200자 L0 요약을 돌려줍니다(`npm run bench` 기준 노트 3개 1,293 B / 노트 10개 4,143 B, 전체 페이로드는 6,243 B). 노트 읽기는 `L0 요약 → L1 목차 → 전체`로 층을 나누고(3,441 B → 2,972 B → 6,243 B), `ETag / 304`와 `?since_version=<N>` 증분 블록 diff를 함께 씁니다. 이미 노트를 들고 있는 클라이언트는 바뀐 블록만 받습니다.
-- **수정에도 흔들리지 않는 커서 페이징**: 목록 모드는 키셋 커서 `?cursor=<updated_at>|<id>`를 받고 `next_cursor`를 돌려줍니다. 구형 클라이언트를 위해 `?offset=`도 그대로 동작합니다.
+- **바이트 단위 컨텍스트 절약**: 검색은 200자 L0 요약을 돌려줍니다(`npm run bench` 기준 노트 3개 1,454 B / 노트 10개 4,589 B, 전체 페이로드는 6,913 B). 노트 읽기는 `L0 요약 → L1 목차 → 전체`로 층을 나누고(3,441 B → 2,972 B → 6,913 B), `ETag / 304`와 `?since_version=<N>` 증분 블록 diff를 함께 씁니다. 이미 노트를 들고 있는 클라이언트는 바뀐 블록만 받습니다.
+- **수정에도 흔들리지 않는 커서 페이징**: 목록 모드는 키셋 커서 `?cursor=<updated_at>|<id>`를 받고 `next_cursor`를 돌려줍니다. 검색도 `has_more`와 `off|<n>` 커서로 다음 페이지를 줍니다. 구형 클라이언트를 위해 `?offset=`도 그대로 동작합니다.
 - **어디서나 압축 와이어 포맷**: `?format=toon`은 검색과 목록 **모두**에서 `OK|mode=...|total=...|limit=...|offset=...` + `id|title|summary_l0` 줄을 돌려줍니다.
 - **스스로 만들어지는 그래프**: `[[위키링크]]`는 입력·수정·가져오기마다 추출되어 `edges`에 자동 동기화됩니다(`rel = 'wikilink'`, 중복 제거, 사라진 링크의 엣지 삭제). `POST /graph/sync`를 손으로 부를 필요가 없습니다.
 - **비용에 상한이 있는 AI**: 의미 검색 대체용 질의 확장은 캐시(200건 / 1시간 TTL)되고 UTC 하루 200회로 제한되며, `ai_expansion: { source, used_today, daily_cap }`로 보고됩니다.
@@ -153,17 +153,17 @@ Braidlog에서는 이 전체가 SQLite 워크스페이스 하나이고, 흐름�
 - 바뀌지 않은 페이지는 `ETag` / `304`.
 - `?since_version=<N>`은 노트 전체 대신 `changed_blocks`와 `removed_block_ids`를 돌려줍니다.
 - `?format=toon`은 검색과 목록 모두에서 `OK|mode=...` + 항목마다 `id|title|summary_l0` 한 줄을 돌려줍니다.
-- 키셋 페이징 `?cursor=<updated_at>|<id>`는 노트가 수정되는 중에도 페이지가 흔들리지 않게 하고, `?offset=`도 계속 동작합니다.
+- 키셋 페이징 `?cursor=<updated_at>|<id>`는 노트가 수정되는 중에도 페이지가 흔들리지 않게 하고(D1의 `YYYY-MM-DD HH:MM:SS` 시각도 그대로 파싱), 검색은 `next_cursor=off|<n>` + `has_more`로 이어집니다. `?offset=`도 계속 동작합니다.
 
 `npm run bench`로 번들 샘플 데이터(노트 10개)에서 잰 값입니다.
 
 | 에이전트가 읽는 것 | 바이트 |
 | --- | --- |
-| 검색, 노트 3개, L0 요약 | 1,293 B |
-| 검색, 노트 10개, L0 요약 | 4,143 B |
+| 검색, 노트 3개, L0 요약 | 1,454 B |
+| 검색, 노트 10개, L0 요약 | 4,589 B |
 | 노트 10개 읽기, L0 요약 | 3,441 B |
 | 노트 10개 읽기, L1 목차 | 2,972 B |
-| 노트 10개 읽기, 전체 본문 | 6,243 B |
+| 노트 10개 읽기, 전체 본문 | 6,913 B |
 
 ### 3. 사람을 위한 부분
 
@@ -215,7 +215,7 @@ Braidlog가 일부러 하지 않는 것:
 
 | 항목 | 전체 블록 페이로드 | Braidlog |
 | --- | --- | --- |
-| 검색·읽기 실측(노트 10개) | 6,243 B(전체) | **1,293 B(3개) / 4,143 B(10개) / 2,972 B(L1 목차)** |
+| 검색·읽기 실측(노트 10개) | 6,913 B(전체) | **1,454 B(3개) / 4,589 B(10개) / 2,972 B(L1 목차)** |
 | 계층 읽기 | 전체 블록만 | **L0 / L1 / 전체 + ETag 304** |
 | 수정된 노트 재조회 | 페이로드 전체 재전송 | **`?since_version=<N>` 바뀐 블록만** |
 | 페이징 | 오프셋(수정 시 흔들림) | **키셋 `?cursor=` + `next_cursor`(오프셋 유지)** |
@@ -305,7 +305,7 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 2차 업그레이드는 API를 하나 더 늘리지 않고 평평한 메모 목록을 작은 워크스페이스로 바꿉니다:
 
-- **폴더** — `POST /api/v1/ingest`·`PUT`·`PATCH /api/v1/pages/:id`에 선택 필드 `folder`(`work/auction`)를 보냅니다. 앞뒤 `/`는 정리되고 `..`는 `400 ERR|invalid_folder`로 거부되며 최대 200자입니다. `GET /api/v1/query?folder=work`는 그 폴더와 **하위 폴더 전체**를, `GET /api/v1/folders`는 경로별 노트 수와 사이드바가 쓰는 평탄화된 `paths`를 돌려줍니다. ZIP 왕복도 폴더를 유지합니다 — 내보내기는 `work/auction/제목.md` 경로와 `_braidlog/manifest.json`의 `folder`를 쓰고, 가져오기는 매니페스트나 파일 경로에서 폴더를 복원합니다.
+- **폴더** — `POST /api/v1/ingest`·`PUT`·`PATCH /api/v1/pages/:id`에 선택 필드 `folder`(`work/auction`)를 보냅니다. 앞뒤 `/`는 정리되고 `..`는 `400 ERR|invalid_folder`로 거부되며 최대 200자입니다. `GET /api/v1/query?folder=work`는 그 폴더와 **하위 폴더 전체**를, `GET /api/v1/folders`는 경로별 노트 수와 사이드바가 쓰는 평탄화된 `paths`를 돌려줍니다. ZIP 왕복도 폴더를 유지합니다 — 내보내기는 `work/auction/제목.md` 경로와 `_braidlog/manifest.json`에 `folder`·`pinned`·`status`·시각·댓글을 기록하고, 가져오기는 그 매니페스트를 읽어 관리자면 전부 복원합니다(일반 쓰기 토큰도 폴더는 매니페스트나 파일 경로에서 복원).
 - **고정 · 보관** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive` 또는 `PATCH /api/v1/pages/:id { pinned, status }`. 고정한 메모는 목록 맨 앞에 오고, 보관한 메모는 기본 목록에서 빠지며 `?status=archived`(또는 `?status=all`)로 볼 수 있습니다. 휴지통은 그대로 별도입니다.
 - **에이전트 필터 · 활동** — `GET /api/v1/query?actor=rina-main`은 그 에이전트가 마지막으로 수정한 메모만 남깁니다. `GET /api/v1/activity?limit=50`은 최근 수정(`memo_snapshots`)과 댓글을 한 타임라인(`actor, action, memo_id, title, version, created_at`)으로 합치며 휴지통 메모는 뺍니다.
 - **토큰 만료** — `POST /api/v1/tokens { expires_in_days: 30 }`(0/null은 무기한, 최대 3650일). `GET /api/v1/tokens`가 `expires_at`과 `expired`를 알려주고, 만료된 토큰은 `401 ERR|token_expired`로 거절됩니다.
@@ -323,8 +323,8 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 | `PUT /api/v1/pages/:id` | 마크다운 전체 교체(`expected_version`, 오래된 편집은 `409 ERR\|version_conflict`) |
 | `PATCH /api/v1/pages/:id/blocks` | 블록 단위 패치(`expected_version`) |
 | `GET /api/v1/graph/:id` | 엣지(자동 동기화된 `wikilink` 포함, `?as_of=`) |
-| `POST /api/v1/ingest` · `POST /api/v1/import` | 노트 생성(JSON/TOON) 또는 마크다운/옵시디언/노션 일괄 가져오기 |
-| `GET /api/v1/export/obsidian` | 볼트 전체를 ZIP으로 |
+| `POST /api/v1/ingest` · `POST /api/v1/import` | 노트 생성(JSON/TOON) 또는 마크다운/옵시디언/노션 일괄 가져오기 — 한 트랜잭션(전부 성공 또는 전부 롤백), 관리자 가져오기는 `_braidlog/manifest.json` 복원 |
+| `GET /api/v1/export/obsidian` | 볼트 전체를 Deflate ZIP(방식 8)으로 — `_braidlog/manifest.json` 포함 |
 | `POST /api/v1/mcp` | MCP JSON-RPC 2.0(`initialize`, `tools/list`, `tools/call`) |
 | `GET /llms.txt` · `GET /api/v1/agent/guide` | 기계가 읽는 온보딩 |
 | `GET /api/v1/auth/me` | 현재 토큰의 `agent_id`·`role` |
@@ -347,7 +347,7 @@ npm run dev:demo  # 데모 노트가 시드된 읽기 전용 인스턴스 → ht
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 95/95 계약 테스트 (tests/contract.test.ts)
+npm test          # 106/106 계약 테스트 (tests/contract.test.ts)
 npm run bench
 ```
 
