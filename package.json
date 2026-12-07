@@ -15,7 +15,8 @@
     "typecheck": "tsc --noEmit",
     "bench": "npm run build:server && node scripts/bench-payload.mjs",
     "seed:demo": "node scripts/seed-demo.mjs",
-    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy"
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "deploy:demo": "npm run build && wrangler d1 migrations apply DB -c wrangler.demo.jsonc --remote && wrangler deploy -c wrangler.demo.jsonc"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
