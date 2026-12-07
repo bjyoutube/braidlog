@@ -4224,7 +4224,11 @@ describe("Final hardening patch (R1-R5, N1/N2, #1-#17, D-1/D-2/D-3/D-6, L4/L6)",
     const d1ish = {
       query: (sql: string, params?: never[]) => storage.query(sql, params),
       first: (sql: string, params?: never[]) => storage.first(sql, params),
-      execute: (sql: string, params?: never[]) => storage.execute(sql, params),
+      // Same story for a single statement: D1 can report 0 changed rows for an applied UPDATE.
+      execute: async (sql: string, params?: never[]) => {
+        await storage.execute(sql, params);
+        return { changes: 0 };
+      },
       batch: async (statements: Array<{ sql: string; params?: never[] }>) => {
         const results = await storage.batch(statements);
         return results.map((entry, index) =>
@@ -4258,6 +4262,21 @@ describe("Final hardening patch (R1-R5, N1/N2, #1-#17, D-1/D-2/D-3/D-6, L4/L6)",
     expect(((await app.request(`/api/v1/pages/${note.id}`, { headers: W })).status) as number).toBe(200);
     const snaps = await storage.query<{ c: number }>("SELECT COUNT(*) AS c FROM memo_snapshots WHERE memo_id = ?", [note.id]);
     expect(snaps[0].c).toBe(1);
+
+    // Pin/archive shortcuts and the metadata PATCH confirm from the row, not from `changes`.
+    const pin = await app.request(`/api/v1/pages/${note.id}/pin`, { method: "POST", headers: W });
+    expect(pin.status).toBe(200);
+    expect(((await pin.json()) as any).pinned).toBe(true);
+
+    const meta = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PATCH",
+      headers: W,
+      body: JSON.stringify({ folder: "d1/moved", expected_version: 2 }),
+    });
+    expect(meta.status).toBe(200);
+    const metaJson = (await meta.json()) as any;
+    expect(metaJson.version).toBe(3);
+    expect(metaJson.folder).toBe("d1/moved");
   });
 
   it("123. D-1 round trip: an exported ZIP imports into a fresh workspace with ids, edges, folder, pin and comments", async () => {

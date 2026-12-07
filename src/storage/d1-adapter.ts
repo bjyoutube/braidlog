@@ -15,10 +15,23 @@ export class D1StorageAdapter implements StorageAdapter {
     return row ?? null;
   }
 
+  /**
+   * How many rows a write actually wrote.
+   *
+   * D1's `meta.changes` is not dependable for an UPDATE (the live demo answered a successful PUT
+   * with `changes: 0`), while `meta.rows_written` is the field D1 documents for exactly this. Prefer
+   * it and fall back to `changes` for runtimes that only report the old field.
+   */
+  private static wrote(meta: { changes?: number; rows_written?: number } | undefined): number {
+    if (!meta) return 0;
+    if (typeof meta.rows_written === "number") return meta.rows_written;
+    return meta.changes ?? 0;
+  }
+
   async execute(sql: string, params: SqlParam[] = []): Promise<{ changes: number }> {
     const stmt = this.db.prepare(sql).bind(...params);
     const res = await stmt.run();
-    return { changes: res.meta?.changes ?? 0 };
+    return { changes: D1StorageAdapter.wrote(res.meta) };
   }
 
   async batch(statements: StatementSpec[]): Promise<unknown[]> {
@@ -27,7 +40,9 @@ export class D1StorageAdapter implements StorageAdapter {
     // Mirror NodeSqliteAdapter: a SELECT yields its rows, a write yields `{ changes }`.
     // (Callers relied on rows before; without the count a batched optimistic lock could not
     // tell "update applied" from "row vanished" and would silently answer 200.)
-    return results.map((r, i) => (/^\s*(select|with)\b/i.test(statements[i].sql) ? (r.results ?? []) : { changes: r.meta?.changes ?? 0 }));
+    return results.map((r, i) =>
+      /^\s*(select|with)\b/i.test(statements[i].sql) ? (r.results ?? []) : { changes: D1StorageAdapter.wrote(r.meta) },
+    );
   }
 }
 

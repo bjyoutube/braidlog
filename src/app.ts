@@ -2077,7 +2077,14 @@ export function createSupernoteApp(deps: AppDeps) {
         "UPDATE memos SET pinned = ?, status = ?, last_actor = ?, updated_at = ? WHERE id = ? AND version = ?",
         [pinned, status, auth.agentId, now, id, current.version],
       );
-      if (res.changes === 0) return { ok: false };
+      if (res.changes === 0) {
+        // D1 has answered a write that applied with `changes: 0`; confirm by reading the flags back.
+        const after = await deps.storage.first<{ pinned: number; status: string }>(
+          "SELECT pinned, status FROM memos WHERE id = ?",
+          [id],
+        );
+        if (!after || Number(after.pinned) !== pinned || after.status !== status) return { ok: false };
+      }
       return { ok: true, id, pinned: Boolean(pinned), status, version: current.version, updated_at: now };
     };
 
@@ -2125,7 +2132,22 @@ export function createSupernoteApp(deps: AppDeps) {
         "UPDATE memos SET folder = ?, pinned = ?, status = ?, tags_json = ?, last_actor = ?, updated_at = ?, version = ? WHERE id = ? AND version = ?",
         [folder, pinned, status, JSON.stringify(tags), c.get("auth").agentId, now, nextVersion, id, row.version],
       );
-      if (res.changes !== 1) return c.text(errText("version_conflict", 409).body, 409);
+      if (res.changes !== 1) {
+        // Same D1 caveat: verify the row really is at `nextVersion` with these flags.
+        const after = await deps.storage.first<{ version: number; folder: string; pinned: number; status: string }>(
+          "SELECT version, folder, pinned, status FROM memos WHERE id = ?",
+          [id],
+        );
+        if (
+          !after ||
+          Number(after.version) !== nextVersion ||
+          (after.folder ?? "") !== (folder ?? "") ||
+          Number(after.pinned) !== pinned ||
+          after.status !== status
+        ) {
+          return c.text(errText("version_conflict", 409).body, 409);
+        }
+      }
       return c.json({
         ok: true,
         id,
