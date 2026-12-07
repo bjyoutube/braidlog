@@ -301,6 +301,16 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 `HUMAN ⌄` 맨 아래의 **버그 제보 · 문의**는 GitHub 이슈와 메일로 바로 이어집니다.
 
+## 폴더 · 고정 · 보관함 · 활동
+
+2차 업그레이드는 API를 하나 더 늘리지 않고 평평한 메모 목록을 작은 워크스페이스로 바꿉니다:
+
+- **폴더** — `POST /api/v1/ingest`·`PUT`·`PATCH /api/v1/pages/:id`에 선택 필드 `folder`(`work/auction`)를 보냅니다. 앞뒤 `/`는 정리되고 `..`는 `400 ERR|invalid_folder`로 거부되며 최대 200자입니다. `GET /api/v1/query?folder=work`는 그 폴더와 **하위 폴더 전체**를, `GET /api/v1/folders`는 경로별 노트 수와 사이드바가 쓰는 평탄화된 `paths`를 돌려줍니다. ZIP 왕복도 폴더를 유지합니다 — 내보내기는 `work/auction/제목.md` 경로와 `_braidlog/manifest.json`의 `folder`를 쓰고, 가져오기는 매니페스트나 파일 경로에서 폴더를 복원합니다.
+- **고정 · 보관** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive` 또는 `PATCH /api/v1/pages/:id { pinned, status }`. 고정한 메모는 목록 맨 앞에 오고, 보관한 메모는 기본 목록에서 빠지며 `?status=archived`(또는 `?status=all`)로 볼 수 있습니다. 휴지통은 그대로 별도입니다.
+- **에이전트 필터 · 활동** — `GET /api/v1/query?actor=rina-main`은 그 에이전트가 마지막으로 수정한 메모만 남깁니다. `GET /api/v1/activity?limit=50`은 최근 수정(`memo_snapshots`)과 댓글을 한 타임라인(`actor, action, memo_id, title, version, created_at`)으로 합치며 휴지통 메모는 뺍니다.
+- **토큰 만료** — `POST /api/v1/tokens { expires_in_days: 30 }`(0/null은 무기한, 최대 3650일). `GET /api/v1/tokens`가 `expires_at`과 `expired`를 알려주고, 만료된 토큰은 `401 ERR|token_expired`로 거절됩니다.
+- **웹 UI** — 접이식 폴더 트리, 전체 / 고정됨 / 보관함 / 활동 보기, 에이전트 칩, 메모 상단의 핀·보관 버튼, 두 편집기의 `작성 | 미리보기` 탭. 이미지는 붙여넣거나 끌어다 놓으면 브라우저에서 긴 변 1280px·품질 0.82 WebP로 압축되어 업로드되고 **원본 유지** 스위치로 끌 수 있습니다. 본문의 체크박스는 클릭으로 토글되고 이미지는 라이트박스로 열리며, 버전 이력에는 초록/빨강 **줄 비교**가 있습니다. 읽기 전용 데모의 익명 방문자에게는 이전 버전 본문이 가려진 목록(`redacted: true`)이 갑니다.
+
 ## API 요약 (v2)
 
 | 호출 | 얻는 것 |
@@ -322,6 +332,10 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 | `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | 휴지통 목록·복원·관리자 완전 삭제 |
 | `GET /api/v1/pages/:id/history` | 버전 스냅샷(최신순) |
 | `GET\|POST /api/v1/pages/:id/comments` | 댓글 읽기·작성(`write` 필요) |
+| `GET /api/v1/query?folder=work&status=normal\|archived\|all&actor=<id>` | 폴더(하위 포함)·상태·에이전트 범위 목록, 고정 우선 |
+| `GET /api/v1/folders` · `GET /api/v1/activity?limit=50` | 폴더별 개수 + 상위 경로, 수정·댓글 타임라인 |
+| `PATCH /api/v1/pages/:id` · `POST …/pin\|/unpin\|/archive\|/unarchive` | 메모 정리(폴더·고정·보관) |
+| `POST /api/v1/tokens { …, expires_in_days }` | 만료 토큰, 만료 시 `401 ERR\|token_expired` |
 
 ## 로컬 실행 및 계약 테스트
 
@@ -333,7 +347,7 @@ npm run dev:demo  # 데모 노트가 시드된 읽기 전용 인스턴스 → ht
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 78/78 계약 테스트 (tests/contract.test.ts)
+npm test          # 94/94 계약 테스트 (tests/contract.test.ts)
 npm run bench
 ```
 

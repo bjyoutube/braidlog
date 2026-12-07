@@ -1,4 +1,7 @@
 import {
+  Activity,
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   BarChart3,
   Bold,
@@ -8,6 +11,9 @@ import {
   ChevronRight,
   Download,
   Copy,
+  Eye,
+  Folder,
+  FolderOpen,
   Globe,
   Hash,
   History,
@@ -23,6 +29,8 @@ import {
   Minimize2,
   Palette,
   Pencil,
+  Pin,
+  PinOff,
   RotateCcw,
   Search,
   Send,
@@ -34,8 +42,11 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent, ReactNode } from "react";
 import { createTranslator, LOCALE_OPTIONS, type Locale } from "./i18n";
 import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection, type EditorKind } from "./lib/editor";
+import { compressImage, formatBytes } from "./lib/image-compress";
+import { lineDiff } from "./lib/diff";
 import { MarkdownView } from "./lib/markdown";
 
 const THEMES = [
@@ -56,6 +67,9 @@ interface MemoSummary {
   version: number;
   last_actor: string;
   updated_at: string;
+  folder: string;
+  pinned: number;
+  status: string;
 }
 
 interface MemoDetail {
@@ -65,7 +79,29 @@ interface MemoDetail {
   version: number;
   last_actor: string;
   updated_at: string;
+  folder: string;
+  pinned: boolean;
+  status: string;
 }
+
+interface FolderRow {
+  folder: string;
+  count: number;
+  archived: number;
+}
+
+interface ActivityRow {
+  id: string;
+  actor: string;
+  action: string;
+  memo_id: string;
+  title: string;
+  version: number | null;
+  created_at: string;
+  snippet?: string;
+}
+
+type ViewScope = "all" | "pinned" | "archived" | "activity";
 
 type Role = "read" | "write" | "admin";
 
@@ -74,6 +110,8 @@ interface TokenRow {
   agent_id: string;
   role: Role;
   created_at: string;
+  expires_at: string | null;
+  expired?: boolean;
 }
 
 interface TrashRow {
@@ -88,10 +126,11 @@ interface TrashRow {
 interface HistoryRow {
   id: string;
   version: number;
-  content: string;
+  content: string | null;
   reason: string;
   actor: string;
   created_at: string;
+  redacted?: boolean;
 }
 
 interface CommentRow {
@@ -198,6 +237,24 @@ export function App() {
   const [searchText, setSearchText] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  // Organisation: folder tree, pinned/archived/activity views, actor filter.
+  const [scope, setScope] = useState<ViewScope>("all");
+  const [folders, setFolders] = useState<FolderRow[]>([]);
+  const [folderPaths, setFolderPaths] = useState<string[]>([]);
+  const [folderFilter, setFolderFilter] = useState<string | null>(null);
+  const [collapsedFolders, setCollapsedFolders] = useState<string[]>([]);
+  const [actorFilter, setActorFilter] = useState<string | null>(null);
+  const [activityRows, setActivityRows] = useState<ActivityRow[]>([]);
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const [historyDiff, setHistoryDiff] = useState(false);
+  const [inviteExpiry, setInviteExpiry] = useState<number>(0);
+  const [keepOriginal, setKeepOriginal] = useState(false);
+  const [composerFolder, setComposerFolder] = useState("");
+  const [composerTab, setComposerTab] = useState<"write" | "preview">("write");
+  const [editFolder, setEditFolder] = useState("");
+  const [editorTab, setEditorTab] = useState<"write" | "preview">("write");
+  const [uploading, setUploading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<MemoDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -297,6 +354,7 @@ export function App() {
       setHistoryOpen(false);
       setComposerFull(false);
       setEditorFull(false);
+      setLightbox(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -307,10 +365,25 @@ export function App() {
     "Content-Type": "application/json",
   });
 
-  const loadList = async (q = search) => {
+  const loadList = async (
+    q = search,
+    opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null },
+  ) => {
+    const wantedScope = opts?.scope ?? scope;
+    const wantedFolder = opts?.folder !== undefined ? opts.folder : folderFilter;
+    const wantedActor = opts?.actor !== undefined ? opts.actor : actorFilter;
+    if (wantedScope === "activity") {
+      await loadActivity();
+      return;
+    }
     setListLoading(true);
     try {
-      const res = await fetch(`/api/v1/query?q=${encodeURIComponent(q)}&limit=40`, { headers: authHeaders() });
+      const params = new URLSearchParams({ limit: "40" });
+      if (q.trim()) params.set("q", q.trim());
+      if (wantedScope === "archived") params.set("status", "archived");
+      if (wantedFolder !== null) params.set("folder", wantedFolder);
+      if (wantedActor) params.set("actor", wantedActor);
+      const res = await fetch(`/api/v1/query?${params.toString()}`, { headers: authHeaders() });
       if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
         // A stale token in storage must not hide the public demo notes.
         setToken("demo-public-readonly");
@@ -340,6 +413,8 @@ export function App() {
         setAllItems(list);
         setWorkspaceTotal(tot);
       }
+      // Fresh folder counts keep the tree in step with edits made elsewhere.
+      void loadFolders();
     } catch {
       setListError("error");
     } finally {
@@ -347,11 +422,42 @@ export function App() {
     }
   };
 
+  const loadActivity = async () => {
+    setActivityLoading(true);
+    try {
+      const res = await fetch("/api/v1/activity?limit=80", { headers: authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        setActivityRows((data.items ?? []) as ActivityRow[]);
+      }
+    } catch {
+      // the timeline is optional chrome; a failure leaves it as it was
+    } finally {
+      setActivityLoading(false);
+    }
+  };
+
+  const loadFolders = async () => {
+    try {
+      const res = await fetch("/api/v1/folders", { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      setFolders((data.items ?? []) as FolderRow[]);
+      setFolderPaths((data.paths ?? []) as string[]);
+    } catch {
+      // navigation chrome only
+    }
+  };
+
   const loadMore = async () => {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
     try {
-      const res = await fetch(`/api/v1/query?limit=40&cursor=${encodeURIComponent(nextCursor)}`, {
+      const params = new URLSearchParams({ limit: "40", cursor: nextCursor });
+      if (scope === "archived") params.set("status", "archived");
+      if (folderFilter !== null) params.set("folder", folderFilter);
+      if (actorFilter) params.set("actor", actorFilter);
+      const res = await fetch(`/api/v1/query?${params.toString()}`, {
         headers: authHeaders(),
       });
       if (!res.ok) {
@@ -460,6 +566,7 @@ export function App() {
       return;
     }
     void loadList("");
+    void loadFolders();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
@@ -597,7 +704,7 @@ export function App() {
       const res = await fetch(`/api/v1/pages/${detail.id}`, {
         method: "PUT",
         headers: authHeaders(),
-        body: JSON.stringify({ expected_version: detail.version, content_md: editDraft }),
+        body: JSON.stringify({ expected_version: detail.version, content_md: editDraft, folder: editFolder }),
       });
       if (res.ok) {
         setEditing(false);
@@ -661,6 +768,150 @@ export function App() {
     setTagFilter((prev) => (prev === tag ? null : tag));
   };
 
+  // --- Organisation views: every switch reloads the list with its own scope -------------
+  const applyScope = (next: ViewScope) => {
+    setScope(next);
+    setTagFilter(null);
+    if (next === "activity") {
+      void loadActivity();
+      return;
+    }
+    void loadList(search, { scope: next });
+  };
+
+  const selectFolder = (folder: string | null) => {
+    setFolderFilter(folder);
+    setScope("all");
+    setTagFilter(null);
+    void loadList(search, { scope: "all", folder });
+  };
+
+  const selectActor = (actor: string | null) => {
+    setActorFilter(actor);
+    void loadList(search, { actor });
+  };
+
+  const toggleFolderCollapse = (path: string) => {
+    setCollapsedFolders((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]));
+  };
+
+  const setMemoFlag = async (field: "pinned" | "status") => {
+    if (!detail || demoMode) return;
+    const action =
+      field === "pinned"
+        ? detail.pinned
+          ? "unpin"
+          : "pin"
+        : detail.status === "archived"
+          ? "unarchive"
+          : "archive";
+    const res = await fetch(`/api/v1/pages/${detail.id}/${action}`, { method: "POST", headers: authHeaders() });
+    if (!res.ok) {
+      showToast(t("error.actionFailed"));
+      return;
+    }
+    await openDetail(detail.id);
+    await loadList(search);
+  };
+
+  // --- Checklist toggle from the rendered note (indexes task items in reading order) ---
+  const toggleTaskAt = async (taskIndex: number) => {
+    if (!detail || demoMode) return;
+    const lines = detail.content_md.split("\n");
+    let seen = -1;
+    let target = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(lines[i])) {
+        seen++;
+        if (seen === taskIndex) {
+          target = i;
+          break;
+        }
+      }
+    }
+    if (target < 0) return;
+    lines[target] = lines[target].replace(/^(\s*[-*+]\s+\[)([ xX])(\])/, (_m, a: string, b: string, c: string) =>
+      `${a}${b.trim() ? " " : "x"}${c}`,
+    );
+    const res = await fetch(`/api/v1/pages/${detail.id}`, {
+      method: "PUT",
+      headers: authHeaders(),
+      body: JSON.stringify({ expected_version: detail.version, content_md: lines.join("\n") }),
+    });
+    if (res.ok) {
+      await openDetail(detail.id);
+      await loadList(search);
+    } else if (res.status === 409) {
+      showToast(t("note.editConflict"));
+    } else {
+      showToast(t("error.actionFailed"));
+    }
+  };
+
+  // --- Image paste / drop with client-side WebP compression -----------------------------
+  const uploadImageFile = async (kind: EditorKind, file: File): Promise<boolean> => {
+    if (demoMode) {
+      showToast(t("attach.disabledDemo"));
+      return false;
+    }
+    if (!blobEnabled) {
+      showToast(t("attach.disabledNoBlob"));
+      return false;
+    }
+    setUploading(true);
+    try {
+      const result = await compressImage(file, { keepOriginal });
+      const upload = new File([result.blob], result.name || file.name, { type: result.type || file.type });
+      const form = new FormData();
+      form.set("file", upload);
+      const res = await fetch("/api/v1/files", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const uploaded = (await res.json()) as { url: string; content_type: string };
+      const safeName = (result.name || file.name).replace(/[[\]]/g, "");
+      const markdown = /^image\//.test(uploaded.content_type)
+        ? `![${safeName}](${uploaded.url})`
+        : `[${safeName}](${uploaded.url})`;
+      const value = editorValue(kind);
+      const el = editorEl(kind);
+      const start = el?.selectionStart ?? value.length;
+      const end = el?.selectionEnd ?? value.length;
+      applyEditorResult(kind, insertText(value, start, end, markdown));
+      if (result.compressed) {
+        showToast(
+          `${t("img.compressed")} · ${formatBytes(result.originalBytes)} → ${formatBytes(result.bytes)} WebP`,
+        );
+      } else {
+        showToast(t("attach.done"));
+      }
+      return true;
+    } catch {
+      showToast(t("attach.failed"));
+      return false;
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleEditorPaste = async (kind: EditorKind, event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? []).filter((file) => file.type.startsWith("image/"));
+    if (files.length === 0) return;
+    event.preventDefault();
+    for (const file of files) await uploadImageFile(kind, file);
+  };
+
+  const handleEditorDrop = async (kind: EditorKind, event: ReactDragEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    for (const file of files) {
+      if (file.type.startsWith("image/")) await uploadImageFile(kind, file);
+    }
+  };
+
   const handleCreate = async () => {
     if (submitting || !draft.trim()) return;
     setSubmitting(true);
@@ -668,7 +919,7 @@ export function App() {
       const res = await fetch("/api/v1/ingest", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ content: draft }),
+        body: JSON.stringify({ content: draft, ...(composerFolder.trim() ? { folder: composerFolder.trim() } : {}) }),
       });
       if (res.ok) {
         setDraft("");
@@ -818,7 +1069,7 @@ export function App() {
       const res = await fetch("/api/v1/tokens", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ agent_id: name, role: inviteRole }),
+        body: JSON.stringify({ agent_id: name, role: inviteRole, expires_in_days: inviteExpiry }),
       });
       if (!res.ok) {
         const code = (await res.text()).trim();
@@ -975,7 +1226,7 @@ export function App() {
   const restoreVersion = async () => {
     if (!detail || !historyPick || demoMode) return;
     const snap = historyRows.find((row) => row.id === historyPick);
-    if (!snap) return;
+    if (!snap || snap.content == null) return;
     if (!window.confirm(t("history.restoreConfirm"))) return;
     setHistoryBusy(true);
     try {
@@ -1211,7 +1462,80 @@ export function App() {
 
   const agentCount = useMemo(() => new Set(statsSource.map((i) => i.last_actor)).size, [statsSource]);
 
-  const visibleItems = tagFilter ? items.filter((i) => tagsOf(i).includes(tagFilter)) : items;
+  const scopedItems = scope === "pinned" ? items.filter((item) => Boolean(item.pinned)) : items;
+  const visibleItems = tagFilter ? scopedItems.filter((i) => tagsOf(i).includes(tagFilter)) : scopedItems;
+
+  // Distinct actors across the loaded notes, for the sidebar filter.
+  const actorOptions = useMemo(() => {
+    const seen = new Set<string>();
+    for (const item of statsSource) if (item.last_actor) seen.add(item.last_actor);
+    return [...seen].sort((a, b) => a.localeCompare(b));
+  }, [statsSource]);
+
+  // Folder tree: `paths` already carries every ancestor, so a folder with no direct note
+  // still renders as a clickable node.
+  const folderChildren = useMemo(() => {
+    const counts = new Map<string, FolderRow>();
+    for (const row of folders) counts.set(row.folder, row);
+    const children = new Map<string, string[]>();
+    for (const path of folderPaths) {
+      if (!path) continue;
+      const cut = path.lastIndexOf("/");
+      const parent = cut === -1 ? "" : path.slice(0, cut);
+      const list = children.get(parent);
+      if (list) list.push(path);
+      else children.set(parent, [path]);
+    }
+    for (const list of children.values()) list.sort((a, b) => a.localeCompare(b));
+    return { children, counts };
+  }, [folders, folderPaths]);
+
+  const renderFolderNodes = (parent: string, depth: number, onClose?: () => void): ReactNode =>
+    (folderChildren.children.get(parent) ?? []).map((path) => {
+      const label = path.slice(path.lastIndexOf("/") + 1);
+      const row = folderChildren.counts.get(path);
+      const hasChildren = (folderChildren.children.get(path) ?? []).length > 0;
+      const collapsed = collapsedFolders.includes(path);
+      const active = folderFilter === path;
+      return (
+        <div key={path} className="flex flex-col">
+          <div
+            className={`flex min-h-[32px] items-center gap-1 rounded-lg pr-1 ${active ? "stitch-accent-soft" : "hover:bg-white/5"}`}
+            style={{ paddingLeft: 6 + depth * 12 }}
+          >
+            <button
+              type="button"
+              aria-label={collapsed ? t("folder.expand") : t("folder.collapse")}
+              onClick={() => (hasChildren ? toggleFolderCollapse(path) : undefined)}
+              className={`flex size-5 shrink-0 items-center justify-center ${hasChildren ? "" : "opacity-0"}`}
+            >
+              <ChevronRight className={`size-3.5 transition-transform ${collapsed ? "" : "rotate-90"}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                selectFolder(path);
+                onClose?.();
+              }}
+              className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left text-[12.5px]"
+            >
+              {hasChildren && !collapsed ? (
+                <FolderOpen className="size-3.5 shrink-0 opacity-70" />
+              ) : (
+                <Folder className="size-3.5 shrink-0 opacity-70" />
+              )}
+              <span className="truncate">{label}</span>
+              {row && row.count > 0 && (
+                <span className="stitch-tabular ml-auto shrink-0 text-[10.5px]" style={{ color: "var(--muted)" }}>
+                  {row.count}
+                </span>
+              )}
+            </button>
+          </div>
+          {hasChildren && !collapsed && renderFolderNodes(path, depth + 1, onClose)}
+        </div>
+      );
+    });
 
   const sidebar = (onClose?: () => void) => (
     <>
@@ -1496,19 +1820,41 @@ export function App() {
       </div>
 
       <nav className="flex flex-col gap-0.5 text-[13.5px]">
-        <button
-          type="button"
-          onClick={() => {
-            clearSearch();
-            if (selectedId) closeDetail();
-            onClose?.();
-          }}
-          className={`flex h-10 items-center gap-3 rounded-lg px-3 text-left font-medium ${
-            !selectedId ? "stitch-accent-soft" : "hover:opacity-80"
-          }`}
-        >
-          <LayoutGrid className="size-[17px]" /> {t("nav.notes")}
-        </button>
+        {(
+          [
+            { id: "all" as const, label: t("nav.notes"), icon: <LayoutGrid className="size-[17px]" /> },
+            { id: "pinned" as const, label: t("nav.pinned"), icon: <Pin className="size-[17px]" /> },
+            { id: "archived" as const, label: t("nav.archived"), icon: <Archive className="size-[17px]" /> },
+            { id: "activity" as const, label: t("nav.activity"), icon: <Activity className="size-[17px]" /> },
+          ]
+        ).map((entry) => (
+          <button
+            key={entry.id}
+            type="button"
+            aria-pressed={!selectedId && scope === entry.id}
+            onClick={() => {
+              if (selectedId) closeDetail();
+              if (entry.id === "all") {
+                // "All notes" is the workspace view: clear every narrowing filter.
+                setSearch("");
+                setSearchText("");
+                setTagFilter(null);
+                setFolderFilter(null);
+                setActorFilter(null);
+                setScope("all");
+                void loadList("", { scope: "all", folder: null, actor: null });
+              } else {
+                applyScope(entry.id);
+              }
+              onClose?.();
+            }}
+            className={`flex h-10 items-center gap-3 rounded-lg px-3 text-left font-medium ${
+              !selectedId && scope === entry.id ? "stitch-accent-soft" : "hover:opacity-80"
+            }`}
+          >
+            {entry.icon} {entry.label}
+          </button>
+        ))}
         <button
           type="button"
           onClick={() => {
@@ -1520,6 +1866,76 @@ export function App() {
           <BarChart3 className="size-[17px]" /> {t("nav.stats")}
         </button>
       </nav>
+
+      {/* Folder tree — click to filter, chevron to fold. */}
+      <div className="mt-4 flex min-h-0 flex-col">
+        <div className="mb-1 flex items-center justify-between px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+          <span>{t("sidebar.folders")}</span>
+          <span className="stitch-tabular text-[10px]">{folders.length}</span>
+        </div>
+        <div className="flex max-h-56 flex-col gap-0.5 overflow-y-auto pr-0.5">
+          <button
+            type="button"
+            aria-pressed={folderFilter === null}
+            onClick={() => {
+              selectFolder(null);
+              onClose?.();
+            }}
+            className={`flex min-h-[32px] items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] ${
+              folderFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
+            }`}
+          >
+            <FolderOpen className="size-3.5 opacity-70" />
+            {t("folder.root")}
+          </button>
+          {renderFolderNodes("", 0, onClose)}
+          {folderPaths.filter(Boolean).length === 0 && (
+            <span className="px-2 py-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
+              {t("folder.empty")}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Actor filter */}
+      {actorOptions.length > 0 && (
+        <div className="mt-4 flex min-h-0 flex-col">
+          <div className="mb-1 px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+            {t("sidebar.actors")}
+          </div>
+          <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto px-0.5">
+            <button
+              type="button"
+              aria-pressed={actorFilter === null}
+              onClick={() => {
+                selectActor(null);
+                onClose?.();
+              }}
+              className={`h-7 rounded-full border px-2.5 text-[11px] ${actorFilter === null ? "stitch-accent-soft" : ""}`}
+              style={{ borderColor: "var(--border)" }}
+            >
+              {t("actor.all")}
+            </button>
+            {actorOptions.map((actor) => (
+              <button
+                key={actor}
+                type="button"
+                aria-pressed={actorFilter === actor}
+                onClick={() => {
+                  selectActor(actorFilter === actor ? null : actor);
+                  onClose?.();
+                }}
+                className={`h-7 max-w-full truncate rounded-full border px-2.5 text-[11px] ${
+                  actorFilter === actor ? "stitch-accent-soft" : ""
+                }`}
+                style={{ borderColor: "var(--border)" }}
+              >
+                🤖 {actor}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Tag filter section */}
       <div className="mt-4 flex min-h-0 flex-col">
@@ -1731,7 +2147,66 @@ export function App() {
         </header>
 
         <main ref={mainRef} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
-          {!selectedId ? (
+          {!selectedId && scope === "activity" ? (
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[13px] font-semibold">
+                  <Activity className="size-4" /> {t("activity.title")}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadActivity()}
+                  disabled={activityLoading}
+                  className="stitch-btn h-8 px-3 text-[11px]"
+                  style={{ backgroundColor: "var(--surface-2)" }}
+                >
+                  {activityLoading ? t("common.loadingMore") : t("activity.refresh")}
+                </button>
+              </div>
+              {activityRows.length === 0 ? (
+                <div className="stitch-card px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
+                  {activityLoading ? t("common.loadingMore") : t("activity.empty")}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {activityRows.map((row) => (
+                    <button
+                      key={`${row.action}-${row.id}`}
+                      type="button"
+                      onClick={() => void openDetail(row.memo_id)}
+                      className="stitch-card flex items-center gap-2.5 p-2.5 text-left hover:opacity-90"
+                    >
+                      <span
+                        className="flex size-7 shrink-0 items-center justify-center rounded-full text-[11px]"
+                        style={{ backgroundColor: "var(--surface-2)" }}
+                      >
+                        {row.action === "comment" ? "💬" : row.action === "delete" ? "🗑" : "✏️"}
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                        <span className="truncate text-[13px] font-medium">{row.title}</span>
+                        <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
+                          {row.action === "comment"
+                            ? `${t("activity.comment")}${row.snippet ? ` · ${row.snippet}` : ""}`
+                            : `${t("activity.edit")}${row.version ? ` · v${row.version}` : ""}`}
+                        </span>
+                      </span>
+                      <span
+                        className="shrink-0 whitespace-nowrap text-right text-[10.5px]"
+                        style={{ color: "var(--muted)" }}
+                      >
+                        <span className="block max-w-[84px] truncate sm:max-w-[160px]" title={row.actor}>
+                          🤖 {row.actor}
+                        </span>
+                        <time className="stitch-tabular" dateTime={row.created_at}>
+                          {formatStamp(row.created_at, locale)}
+                        </time>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : !selectedId ? (
             <div className="mx-auto flex w-full max-w-4xl flex-col gap-3">
               {/* Search bar */}
               {searchOpen && (
@@ -1778,23 +2253,51 @@ export function App() {
                 </div>
               )}
 
-              {/* Applied filter chip */}
-              {(search || tagFilter) && (
-                <div className="flex items-center gap-2 text-[12px]" style={{ color: "var(--muted)" }}>
-                  <span
-                    className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1"
-                    style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}
-                  >
-                    {tagFilter ? `#${tagFilter}` : `“${search}”`} · {visibleItems.length}
-                    {t("search.results")}
-                    <button
-                      type="button"
-                      aria-label={t("search.clear")}
-                      onClick={clearSearch}
-                      className="hover:opacity-80"
-                    >
-                      <X className="size-3.5" />
-                    </button>
+              {/* Applied filter chips: keyword, tag, folder, actor, scope */}
+              {(search || tagFilter || folderFilter !== null || actorFilter || scope !== "all") && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[12px]" style={{ color: "var(--muted)" }}>
+                  {search && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      “{search}”
+                      <button type="button" aria-label={t("search.clear")} onClick={clearSearch} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {tagFilter && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      #{tagFilter}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => setTagFilter(null)} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {folderFilter !== null && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      <Folder className="size-3" /> {folderFilter || t("folder.root")}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => selectFolder(null)} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {actorFilter && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      🤖 {actorFilter}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => selectActor(null)} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {scope !== "all" && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      {scope === "pinned" ? t("nav.pinned") : t("nav.archived")}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => applyScope("all")} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  <span>
+                    {visibleItems.length} {t("search.results")}
                   </span>
                 </div>
               )}
@@ -1807,20 +2310,94 @@ export function App() {
                     : "stitch-card p-3.5"
                 }
               >
-                <textarea
-                  ref={draftRef}
-                  rows={composerFull ? 20 : 3}
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  placeholder={t("composer.placeholder")}
-                  className={`w-full resize-none bg-transparent text-[14px] leading-relaxed outline-none ${
-                    composerFull ? "min-h-0 flex-1" : ""
-                  }`}
-                />
-                <div className="mt-2">{renderEditorToolbar("draft", composerFull, () => setComposerFull((v) => !v))}</div>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label={t("editor.mode")}
+                    className="flex h-8 items-center gap-0.5 rounded-lg border p-0.5"
+                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                  >
+                    {(["write", "preview"] as const).map((tab) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        aria-pressed={composerTab === tab}
+                        onClick={() => setComposerTab(tab)}
+                        className={`stitch-btn h-7 px-2.5 text-[11px] ${composerTab === tab ? "stitch-accent-soft" : ""}`}
+                      >
+                        {tab === "write" ? t("editor.write") : t("editor.preview")}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    value={composerFolder}
+                    onChange={(e) => setComposerFolder(e.target.value)}
+                    placeholder={t("note.folderPlaceholder")}
+                    aria-label={t("note.folderPlaceholder")}
+                    className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                  />
+                </div>
+                {composerTab === "write" ? (
+                  <textarea
+                    ref={draftRef}
+                    rows={composerFull ? 20 : 3}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onPaste={(e) => void handleEditorPaste("draft", e)}
+                    onDrop={(e) => void handleEditorDrop("draft", e)}
+                    placeholder={t("composer.placeholder")}
+                    className={`w-full resize-none bg-transparent text-[14px] leading-relaxed outline-none ${
+                      composerFull ? "min-h-0 flex-1" : ""
+                    }`}
+                  />
+                ) : (
+                  <div
+                    className={`min-h-[72px] overflow-y-auto rounded-lg border p-2.5 ${
+                      composerFull ? "min-h-0 flex-1" : ""
+                    }`}
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                  >
+                    {draft.trim() ? (
+                      <MarkdownView
+                        content={draft}
+                        onWikiClick={handleWikiClick}
+                        onImageClick={(src, alt) => setLightbox({ src, alt })}
+                      />
+                    ) : (
+                      <span className="text-xs" style={{ color: "var(--muted)" }}>
+                        {t("editor.previewEmpty")}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <div className="mt-2 flex items-center gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    {renderEditorToolbar("draft", composerFull, () => setComposerFull((v) => !v))}
+                  </div>
+                  <label
+                    className="flex shrink-0 items-center gap-1 text-[10.5px]"
+                    style={{ color: "var(--muted)" }}
+                    title={t("img.keepOriginalHint")}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={keepOriginal}
+                      onChange={(e) => setKeepOriginal(e.target.checked)}
+                      className="size-3.5"
+                    />
+                    {t("img.keepOriginal")}
+                  </label>
+                </div>
                 <div className="mt-1.5 flex items-center justify-between gap-2">
                   <span className="hidden min-w-0 truncate text-xs sm:inline" style={{ color: "var(--muted)" }}>
-                    {demoMode ? t("attach.disabledDemo") : !blobEnabled ? t("attach.disabledNoBlob") : ""}
+                    {uploading
+                      ? t("attach.uploading")
+                      : demoMode
+                        ? t("attach.disabledDemo")
+                        : !blobEnabled
+                          ? t("attach.disabledNoBlob")
+                          : t("editor.pasteHint")}
                   </span>
                   <button
                     type="button"
@@ -1944,11 +2521,16 @@ export function App() {
                           className="mb-2 flex items-center justify-between gap-2 text-xs"
                           style={{ color: "var(--muted)" }}
                         >
-                          <time className="stitch-tabular shrink-0" dateTime={item.updated_at}>
-                            {formatStamp(item.updated_at, locale)}
-                          </time>
+                          <span className="flex min-w-0 items-center gap-1">
+                            {Boolean(item.pinned) && (
+                              <Pin className="size-3 shrink-0" style={{ color: "var(--accent)" }} aria-label={t("note.pinned")} />
+                            )}
+                            <time className="stitch-tabular shrink-0" dateTime={item.updated_at}>
+                              {formatStamp(item.updated_at, locale)}
+                            </time>
+                          </span>
                           <span className="truncate">
-                            🤖 {item.last_actor} · v{item.version}
+                            {item.folder ? `${item.folder} · ` : ""}🤖 {item.last_actor} · v{item.version}
                           </span>
                         </div>
                         <h3
@@ -2014,10 +2596,59 @@ export function App() {
                   className="mb-4 flex items-center justify-between gap-2 border-b pb-3"
                   style={{ borderColor: "var(--border)" }}
                 >
-                  <span className="truncate text-xs" style={{ color: "var(--muted)" }}>
-                    🤖 {detail.last_actor} · v{detail.version}
+                  <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs" style={{ color: "var(--muted)" }}>
+                    <span className="truncate">🤖 {detail.last_actor} · v{detail.version}</span>
+                    {detail.folder ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFolderFilter(detail.folder);
+                          setScope("all");
+                          closeDetail();
+                          void loadList(search, { scope: "all", folder: detail.folder });
+                        }}
+                        className="inline-flex max-w-full items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10.5px] hover:opacity-80"
+                        style={{ borderColor: "var(--border)" }}
+                        title={t("note.folder")}
+                      >
+                        <Folder className="size-3" /> {detail.folder}
+                      </button>
+                    ) : null}
+                    {detail.pinned && (
+                      <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}>
+                        <Pin className="size-3" /> {t("note.pinned")}
+                      </span>
+                    )}
+                    {detail.status === "archived" && (
+                      <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--surface-2)" }}>
+                        <Archive className="size-3" /> {t("note.archived")}
+                      </span>
+                    )}
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void setMemoFlag("pinned")}
+                      disabled={demoMode}
+                      aria-pressed={detail.pinned}
+                      aria-label={detail.pinned ? t("note.unpin") : t("note.pin")}
+                      title={detail.pinned ? t("note.unpin") : t("note.pin")}
+                      className="stitch-btn h-9 w-9 justify-center p-0 disabled:cursor-not-allowed disabled:opacity-45"
+                      style={{ backgroundColor: "var(--surface-2)", color: detail.pinned ? "var(--accent)" : undefined }}
+                    >
+                      {detail.pinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void setMemoFlag("status")}
+                      disabled={demoMode}
+                      aria-label={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
+                      title={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
+                      className="stitch-btn h-9 w-9 justify-center p-0 disabled:cursor-not-allowed disabled:opacity-45"
+                      style={{ backgroundColor: "var(--surface-2)" }}
+                    >
+                      {detail.status === "archived" ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
+                    </button>
                     <button
                       type="button"
                       onClick={() => void openHistory()}
@@ -2046,6 +2677,8 @@ export function App() {
                       type="button"
                       onClick={() => {
                         setEditDraft(detail.content_md);
+                        setEditFolder(detail.folder ?? "");
+                        setEditorTab("write");
                         setEditError(null);
                         setEditing((v) => !v);
                       }}
@@ -2125,17 +2758,83 @@ export function App() {
                         </button>
                       </div>
                     )}
-                    <textarea
-                      ref={editRef}
-                      rows={editorFull ? 24 : 16}
-                      value={editDraft}
-                      onChange={(e) => setEditDraft(e.target.value)}
-                      className={`w-full rounded-xl border p-3 font-mono text-[13px] leading-relaxed outline-none ${
-                        editorFull ? "min-h-0 flex-1" : ""
-                      }`}
-                      style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
-                    />
-                    {renderEditorToolbar("edit", editorFull, () => setEditorFull((v) => !v))}
+                    <div className="flex items-center gap-1.5">
+                      <div
+                        role="group"
+                        aria-label={t("editor.mode")}
+                        className="flex h-8 items-center gap-0.5 rounded-lg border p-0.5"
+                        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                      >
+                        {(["write", "preview"] as const).map((tab) => (
+                          <button
+                            key={tab}
+                            type="button"
+                            aria-pressed={editorTab === tab}
+                            onClick={() => setEditorTab(tab)}
+                            className={`stitch-btn h-7 px-2.5 text-[11px] ${editorTab === tab ? "stitch-accent-soft" : ""}`}
+                          >
+                            {tab === "write" ? t("editor.write") : t("editor.preview")}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        value={editFolder}
+                        onChange={(e) => setEditFolder(e.target.value)}
+                        placeholder={t("note.folderPlaceholder")}
+                        aria-label={t("note.folderPlaceholder")}
+                        className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                      />
+                    </div>
+                    {editorTab === "write" ? (
+                      <textarea
+                        ref={editRef}
+                        rows={editorFull ? 24 : 16}
+                        value={editDraft}
+                        onChange={(e) => setEditDraft(e.target.value)}
+                        onPaste={(e) => void handleEditorPaste("edit", e)}
+                        onDrop={(e) => void handleEditorDrop("edit", e)}
+                        className={`w-full rounded-xl border p-3 font-mono text-[13px] leading-relaxed outline-none ${
+                          editorFull ? "min-h-0 flex-1" : ""
+                        }`}
+                        style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+                      />
+                    ) : (
+                      <div
+                        className={`overflow-y-auto rounded-xl border p-3 ${editorFull ? "min-h-0 flex-1" : "min-h-[160px]"}`}
+                        style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+                      >
+                        {editDraft.trim() ? (
+                          <MarkdownView
+                            content={editDraft}
+                            onWikiClick={handleWikiClick}
+                            onImageClick={(src, alt) => setLightbox({ src, alt })}
+                          />
+                        ) : (
+                          <span className="text-xs" style={{ color: "var(--muted)" }}>
+                            {t("editor.previewEmpty")}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-1.5">
+                      <div className="min-w-0 flex-1">
+                        {renderEditorToolbar("edit", editorFull, () => setEditorFull((v) => !v))}
+                      </div>
+                      <label
+                        className="flex shrink-0 items-center gap-1 text-[10.5px]"
+                        style={{ color: "var(--muted)" }}
+                        title={t("img.keepOriginalHint")}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={keepOriginal}
+                          onChange={(e) => setKeepOriginal(e.target.checked)}
+                          className="size-3.5"
+                        />
+                        {t("img.keepOriginal")}
+                      </label>
+                    </div>
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
@@ -2160,7 +2859,13 @@ export function App() {
                     </div>
                   </div>
                 ) : (
-                  <MarkdownView content={detail.content_md} onWikiClick={handleWikiClick} />
+                  <MarkdownView
+                    content={detail.content_md}
+                    onWikiClick={handleWikiClick}
+                    onToggleTask={demoMode ? undefined : toggleTaskAt}
+                    onImageClick={(src, alt) => setLightbox({ src, alt })}
+                    taskLabel={t("checklist.toggle")}
+                  />
                 )}
 
                 {/* Comments — the note stays one voice; discussion sits underneath it. */}
@@ -2318,6 +3023,37 @@ export function App() {
           ) : null}
         </main>
       </div>
+
+      {/* Image Lightbox */}
+      {lightbox && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.alt || t("lightbox.title")}
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/85 p-4"
+          onClick={() => setLightbox(null)}
+        >
+          <button
+            type="button"
+            aria-label={t("lightbox.close")}
+            onClick={() => setLightbox(null)}
+            className="absolute right-3 top-3 flex size-10 items-center justify-center rounded-full text-white/90 hover:bg-white/10"
+          >
+            <X className="size-5" />
+          </button>
+          <img
+            src={lightbox.src}
+            alt={lightbox.alt}
+            className="max-h-[92vh] max-w-[94vw] rounded-lg object-contain shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          />
+          {lightbox.alt && (
+            <span className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs text-white/90">
+              {lightbox.alt}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Delete Confirm Dialog */}
       {deleteOpen && (
@@ -2478,6 +3214,24 @@ export function App() {
                   <option value="write">{roleLabel("write")}</option>
                   <option value="admin">{roleLabel("admin")}</option>
                 </select>
+                <label className="mb-1 mt-3 block text-xs font-semibold" style={{ color: "var(--muted)" }}>
+                  {t("invite.expiryLabel")}
+                </label>
+                <select
+                  value={inviteExpiry}
+                  onChange={(e) => setInviteExpiry(Number(e.target.value))}
+                  aria-label={t("invite.expiryLabel")}
+                  className="h-9 w-full rounded-lg border px-2 text-xs outline-none"
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                >
+                  <option value={0}>{t("invite.expiryNever")}</option>
+                  <option value={30}>{t("invite.expiry30")}</option>
+                  <option value={90}>{t("invite.expiry90")}</option>
+                  <option value={365}>{t("invite.expiry365")}</option>
+                </select>
+                <p className="mt-1 text-[10.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                  {t("invite.expiryHint")}
+                </p>
                 <button
                   type="button"
                   disabled={inviteBusy}
@@ -2559,7 +3313,17 @@ export function App() {
                       className="flex items-center gap-1.5 rounded-lg border p-1.5"
                       style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                     >
-                      <span className="min-w-0 flex-1 truncate text-xs">🤖 {tk.agent_id}</span>
+                      <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                        <span className="truncate text-xs">🤖 {tk.agent_id}</span>
+                        <span className="truncate text-[10px]" style={{ color: tk.expired ? "#f87171" : "var(--muted)" }}>
+                          {tk.expires_at
+                            ? `${tk.expired ? t("invite.expired") : t("invite.expiresAt")} ${new Date(tk.expires_at).toLocaleDateString(
+                                locale === "ko" ? "ko-KR" : locale === "ja" ? "ja-JP" : locale === "zh" ? "zh-CN" : locale === "es" ? "es-ES" : "en-US",
+                                { year: "numeric", month: "short", day: "numeric" },
+                              )}`
+                            : t("invite.expiryNever")}
+                        </span>
+                      </span>
                       <select
                         value={tk.role}
                         onChange={(e) => void changeTokenRole(tk.id, e.target.value as Role)}
@@ -2735,14 +3499,58 @@ export function App() {
             </div>
             {historyPreview && (
               <div className="mt-3">
-                <div className="mb-1 text-[11px]" style={{ color: "var(--muted)" }}>
-                  {t("history.preview")} · v{historyPreview.version}
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                    {t("history.preview")} · v{historyPreview.version} → v{historyCurrent ?? "?"}
+                  </span>
+                  {historyPreview.content != null && (
+                    <button
+                      type="button"
+                      aria-pressed={historyDiff}
+                      onClick={() => setHistoryDiff((v) => !v)}
+                      className={`stitch-btn h-7 px-2 text-[11px] ${historyDiff ? "stitch-accent-soft" : ""}`}
+                      style={{ backgroundColor: historyDiff ? undefined : "var(--surface-2)" }}
+                    >
+                      {t("history.diff")}
+                    </button>
+                  )}
                 </div>
                 <div
                   className="max-h-64 overflow-y-auto rounded-xl border p-3"
                   style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
                 >
-                  <MarkdownView content={historyPreview.content} onWikiClick={handleWikiClick} />
+                  {historyPreview.content == null ? (
+                    <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+                      {t("history.redacted")}
+                    </p>
+                  ) : historyDiff ? (
+                    <div className="font-mono text-[11px] leading-relaxed">
+                      {lineDiff(historyPreview.content, detail?.content_md ?? "").map((row, idx) => (
+                        <div
+                          key={idx}
+                          className="whitespace-pre-wrap px-1"
+                          style={{
+                            backgroundColor:
+                              row.type === "add"
+                                ? "rgba(52, 211, 153, 0.14)"
+                                : row.type === "del"
+                                  ? "rgba(248, 113, 113, 0.14)"
+                                  : undefined,
+                            color:
+                              row.type === "add" ? "#34d399" : row.type === "del" ? "#f87171" : "var(--muted)",
+                          }}
+                        >
+                          {`${row.type === "add" ? "+ " : row.type === "del" ? "- " : "  "}${row.text}`}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <MarkdownView
+                      content={historyPreview.content}
+                      onWikiClick={handleWikiClick}
+                      onImageClick={(src, alt) => setLightbox({ src, alt })}
+                    />
+                  )}
                 </div>
                 <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
                   {demoMode && (
@@ -2752,7 +3560,7 @@ export function App() {
                   )}
                   <button
                     type="button"
-                    disabled={historyBusy || demoMode || historyPreview.version === historyCurrent}
+                    disabled={historyBusy || demoMode || historyPreview.content == null || historyPreview.version === historyCurrent}
                     onClick={() => void restoreVersion()}
                     className="stitch-btn h-9 gap-1.5 px-3 text-xs font-semibold text-white disabled:opacity-45"
                     style={{ backgroundColor: "var(--accent)" }}

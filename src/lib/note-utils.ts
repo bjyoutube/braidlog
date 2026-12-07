@@ -226,24 +226,165 @@ export interface BlockDiff {
 }
 
 /**
- * Block-granular diff between two markdown revisions.
- * Block ids are positional (`b0`, `b1`, ...), so an id present in both revisions
- * with the same text is unchanged; a missing id means the line was removed.
+ * Content key for diff matching. Block ids are positional (`b0`, `b1`, ...), so an
+ * insertion at the top used to shift every id and mark the whole note as changed.
+ * Matching on the block's own content instead keeps an inserted line local to itself.
+ */
+function blockKey(block: BlockItem): string {
+  return `${block.type}\u0000${block.text}`;
+}
+
+/**
+ * Longest-common-subsequence match over two key arrays.
+ * Returns, for every index of `a`, the index in `b` it was matched with (or -1).
+ * `n*m` is bounded: a pathological pair of huge documents degrades to the old
+ * positional behaviour instead of allocating a giant table.
+ */
+function lcsMatch(a: string[], b: string[]): number[] {
+  const n = a.length;
+  const m = b.length;
+  const pair = new Array<number>(n).fill(-1);
+  if (n === 0 || m === 0) return pair;
+  if (n * m > 4_000_000) {
+    for (let i = 0; i < Math.min(n, m); i++) if (a[i] === b[i]) pair[i] = i;
+    return pair;
+  }
+  const width = m + 1;
+  const table = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      table[i * width + j] =
+        a[i] === b[j]
+          ? table[(i + 1) * width + (j + 1)] + 1
+          : Math.max(table[(i + 1) * width + j], table[i * width + (j + 1)]);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      pair[i] = j;
+      i++;
+      j++;
+    } else if (table[(i + 1) * width + j] >= table[i * width + (j + 1)]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return pair;
+}
+
+/**
+ * Block-granular diff between two markdown revisions, matched by content.
+ * A block present in both revisions (same type and text) is unchanged wherever it moved;
+ * an unmatched next block is changed and an unmatched previous block is removed.
+ * Inserting one line at the top therefore reports one changed block, not all of them.
  */
 export function diffBlocks(prevMd: string, nextMd: string): BlockDiff {
   const prev = markdownToBlocks(prevMd);
   const next = markdownToBlocks(nextMd);
-  const prevById = new Map(prev.map((b) => [b.id, b.text]));
-  const nextIds = new Set(next.map((b) => b.id));
+  const prevMatch = lcsMatch(prev.map(blockKey), next.map(blockKey));
+  const matchedNext = new Set<number>();
+  const removed: string[] = [];
+  prev.forEach((block, index) => {
+    const target = prevMatch[index];
+    if (target >= 0) matchedNext.add(target);
+    else removed.push(block.id);
+  });
   const changed: BlockItem[] = [];
   let unchanged = 0;
-  for (const block of next) {
-    const prevText = prevById.get(block.id);
-    if (prevText === undefined || prevText !== block.text) changed.push(block);
-    else unchanged++;
-  }
-  const removed = prev.filter((b) => !nextIds.has(b.id)).map((b) => b.id);
+  next.forEach((block, index) => {
+    if (matchedNext.has(index)) unchanged++;
+    else changed.push(block);
+  });
   return { changed_blocks: changed, removed_block_ids: removed, unchanged_count: unchanged };
+}
+
+export interface LineDiffRow {
+  type: "same" | "add" | "del";
+  text: string;
+}
+
+/**
+ * Line diff for the version-history viewer (green additions, red removals).
+ * Same content-based matching as `diffBlocks`, one level finer.
+ */
+export function lineDiff(prevMd: string, nextMd: string, maxRows = 400): LineDiffRow[] {
+  const prev = prevMd.replace(/\r\n/g, "\n").split("\n");
+  const next = nextMd.replace(/\r\n/g, "\n").split("\n");
+  const prevMatch = lcsMatch(prev, next);
+  const matchedNext = new Set<number>();
+  for (const target of prevMatch) if (target >= 0) matchedNext.add(target);
+  const rows: LineDiffRow[] = [];
+  let p = 0;
+  let n = 0;
+  while (p < prev.length && n < next.length) {
+    if (prevMatch[p] === n) {
+      rows.push({ type: "same", text: prev[p] });
+      p++;
+      n++;
+      continue;
+    }
+    if (prevMatch[p] < 0) {
+      rows.push({ type: "del", text: prev[p] });
+      p++;
+      continue;
+    }
+    if (!matchedNext.has(n)) {
+      rows.push({ type: "add", text: next[n] });
+      n++;
+      continue;
+    }
+    // Both lines matched somewhere, just not to each other: a moved line (red + green).
+    rows.push({ type: "del", text: prev[p] });
+    p++;
+  }
+  while (p < prev.length) {
+    rows.push({ type: "del", text: prev[p] });
+    p++;
+  }
+  while (n < next.length) {
+    rows.push({ type: "add", text: next[n] });
+    n++;
+  }
+  return rows.length > maxRows ? rows.slice(0, maxRows) : rows;
+}
+
+/**
+ * Rebuild a fenced code block around new inner text. A PATCH that replaces a `code` block
+ * sends the code body (with or without its own fences); the original fence marker and
+ * language stay, so ` ```ts ` never degrades into a paragraph of backticks.
+ */
+export function replaceCodeBlockText(originalRaw: string | undefined, nextText: string): string {
+  const firstLine = (originalRaw ?? "```").split("\n")[0] ?? "```";
+  const marker = firstLine.trim().startsWith("~~~") ? "~~~" : "```";
+  const lang = firstLine.replace(/^\s*(?:```|~~~)/, "").trim();
+  let body = nextText.replace(/\r\n/g, "\n");
+  const fenced = /^\s*(```|~~~)[^\n]*\n([\s\S]*?)\n?\s*(```|~~~)\s*$/.exec(body);
+  if (fenced) body = fenced[2];
+  return `${marker}${lang}\n${body.replace(/\s+$/, "")}\n${marker}`;
+}
+
+/**
+ * Normalise a folder path: `/` separated, no leading/trailing slash, no `.` or `..`
+ * segments, at most 200 characters. Returns `""` for the workspace root and `null`
+ * for a path that must be refused (`..` traversal, control characters, too long).
+ */
+export function normalizeFolder(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "/") return "";
+  if (trimmed.length > 400) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  const segments = trimmed
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((segment) => segment.trim())
+    .filter((segment) => segment !== "" && segment !== ".");
+  if (segments.length === 0) return "";
+  if (segments.some((segment) => segment === ".." || segment.length > 80)) return null;
+  const folder = segments.join("/");
+  return folder.length > 200 ? null : folder;
 }
 
 /** Collect `[[Wikilink]]` targets (supports `[[Title|alias]]` and `[[Title#heading]]`). */

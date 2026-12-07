@@ -297,6 +297,16 @@ Tokens are issued from the web UI, no SQL and no restart:
 4. The plaintext token is returned once (`201 { token: "bl_…" }`); the server stores `sha256(token)` only. `GET /api/v1/tokens` never returns hashes or plaintext. A read-only demo (`READ_ONLY_DEMO=true`) answers `403 ERR|demo_read_only` and ignores invite links.
 5. Everything is also scriptable: `POST /api/v1/tokens { agent_id, role }`, `PATCH /api/v1/tokens/:id { role }`, `DELETE /api/v1/tokens/:id`, `GET /api/v1/auth/me`.
 
+## Folders, pin, archive & activity
+
+Batch 2 turns the flat note list into a small workspace without adding a second API:
+
+- **Folders** — `folder` is an optional path (`work/auction`) on `POST /api/v1/ingest`, `PUT` and `PATCH /api/v1/pages/:id` (normalised: no leading/trailing slash, `..` refused with `400 ERR|invalid_folder`, 200 characters max). `GET /api/v1/query?folder=work` lists the folder **and its descendants**; `GET /api/v1/folders` returns every path with live/archived counts plus the flattened `paths` list the sidebar walks. A ZIP round trip keeps folders: export writes `work/auction/Title.md` and records `folder` in `_braidlog/manifest.json`, import rebuilds it from the manifest or the file path.
+- **Pin & archive** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive`, or `PATCH /api/v1/pages/:id { pinned, status }`. Pinned notes sort first; archived notes leave the default list and are reachable with `?status=archived` (or `?status=all`). Trash stays separate.
+- **Actor filter & activity** — `GET /api/v1/query?actor=rina-main` narrows to notes that agent touched last. `GET /api/v1/activity?limit=50` merges the latest edits (`memo_snapshots`) and comments into one timeline (`actor, action, memo_id, title, version, created_at`); trashed notes are excluded.
+- **Token expiry** — `POST /api/v1/tokens { expires_in_days: 30 }` (or `0`/`null` for never, up to 3650 days). `GET /api/v1/tokens` reports `expires_at` and `expired`; an expired token answers `401 ERR|token_expired`.
+- **In the web UI** — a collapsible folder tree, All / Pinned / Archive / Activity views, an actor chip row, pin and archive buttons in the note toolbar, and a `Write | Preview` tab in both editors. Images can be pasted or dropped into an editor; they are resized to 1280 px and re-encoded as WebP (quality 0.82) in the browser, with a **Keep original** switch. The rendered note has clickable checkboxes, an image lightbox, and the history modal has a green/red **Line diff**. Anonymous visitors of the read-only demo get the snapshot list without its bodies (`redacted: true`).
+
 ## API Cheatsheet (v2)
 
 | Call | What you get |
@@ -318,6 +328,10 @@ Tokens are issued from the web UI, no SQL and no restart:
 | `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | Trash list, restore, admin purge |
 | `GET /api/v1/pages/:id/history` | Version snapshots, newest first |
 | `GET\|POST /api/v1/pages/:id/comments` | Comments (`write` to post) |
+| `GET /api/v1/query?folder=work&status=normal\|archived\|all&actor=<id>` | Scoped list (folder + descendants), pinned first |
+| `GET /api/v1/folders` · `GET /api/v1/activity?limit=50` | Folder counts + ancestor paths; edit/comment timeline |
+| `PATCH /api/v1/pages/:id` · `POST …/pin\|/unpin\|/archive\|/unarchive` | Organise a note (folder, pinned, status) |
+| `POST /api/v1/tokens { …, expires_in_days }` | Expiring token; expired → `401 ERR\|token_expired` |
 
 ## Local Run & Contract Tests
 
@@ -329,7 +343,7 @@ npm run dev:demo  # seeded, read-only instance on http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 78/78 contract checks (tests/contract.test.ts)
+npm test          # 94/94 contract checks (tests/contract.test.ts)
 npm run bench
 ```
 

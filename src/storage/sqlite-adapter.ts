@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type { SqlParam, StatementSpec, StorageAdapter } from "./adapter.js";
+import { ensureCollabSchema } from "./schema.js";
 
 /**
  * Node 22 built-in SQLite adapter (zero native compilation).
@@ -14,6 +15,9 @@ export class NodeSqliteAdapter implements StorageAdapter {
     if (initSql) {
       this.db.exec(initSql);
     }
+    // D1 gets `migrations/0003_collab_org.sql`; a Node SQLite file has no migration
+    // bookkeeping, so the same additive columns are ensured idempotently here.
+    ensureCollabSchema(this.db);
   }
 
   execRaw(sql: string) {

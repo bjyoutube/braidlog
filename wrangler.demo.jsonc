@@ -20,7 +20,8 @@
     {
       "binding": "DB",
       "database_name": "supernote-v2-demo",
-      "database_id": "4f09227f-18dc-46fc-96ec-2994ab858d88"
+      "database_id": "4f09227f-18dc-46fc-96ec-2994ab858d88",
+      "migrations_dir": "migrations"
     }
   ],
   "ai": { "binding": "AI" }

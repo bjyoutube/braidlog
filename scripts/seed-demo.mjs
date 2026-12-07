@@ -13,7 +13,7 @@
  * and a throwaway BOOTSTRAP_TOKEN, then redeploy locked and drop the token):
  *   V2_URL=http://127.0.0.1:8787 V2_TOKEN=dev-token-change-me node scripts/seed-demo.mjs
  */
-import { LEGACY_TITLES, loadSeedNotes } from "./seed-content.mjs";
+import { DEMO_LAYOUT, LEGACY_TITLES, loadSeedNotes } from "./seed-content.mjs";
 
 const url = process.env.V2_URL ?? "http://127.0.0.1:8787";
 const token = process.env.V2_TOKEN ?? "dev-token-change-me";
@@ -42,7 +42,19 @@ async function api(path, opts = {}) {
   return text;
 }
 
-const listText = await api("/api/v1/query?limit=50");
+/** Put a demo note in its folder, pin or archive it (idempotent). */
+async function applyLayout(id, title, layout) {
+  const folder = layout.folder ?? "";
+  const pinned = Boolean(layout.pinned);
+  const archived = layout.status === "archived";
+  const patched = await api(`/api/v1/pages/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ folder, pinned, status: archived ? "archived" : "normal" }),
+  });
+  console.log("layout:", title, folder || "(root)", pinned ? "pinned" : "-", archived ? "archived" : "normal", patched ? "ok" : "");
+}
+
+const listText = await api("/api/v1/query?limit=50&status=all");
 const listed = listText ? JSON.parse(listText) : { items: [] };
 const existing = new Map((listed.items ?? []).map((item) => [item.title, item]));
 
@@ -51,8 +63,14 @@ for (const content of notes) {
   const legacyTitles = LEGACY_TITLES.get(title) ?? [];
   const found = existing.get(title) ?? legacyTitles.map((legacy) => existing.get(legacy)).find(Boolean);
   if (!found) {
-    const created = await api("/api/v1/ingest", { method: "POST", body: JSON.stringify({ content }) });
+    const layout = DEMO_LAYOUT.get(title);
+    const created = await api("/api/v1/ingest", {
+      method: "POST",
+      body: JSON.stringify({ content, ...(layout?.folder ? { folder: layout.folder } : {}) }),
+    });
     console.log("ingest:", title, created);
+    const createdId = created ? (JSON.parse(created).id as string | undefined) : undefined;
+    if (createdId && layout) await applyLayout(createdId, title, layout);
     continue;
   }
   const pageText = await api(`/api/v1/pages/${encodeURIComponent(found.id)}?include=content_md`);
@@ -67,6 +85,8 @@ for (const content of notes) {
     body: JSON.stringify({ expected_version: page.version, content_md: content }),
   });
   console.log("update:", title, updated);
+  const layout = DEMO_LAYOUT.get(title);
+  if (layout) await applyLayout(found.id, title, layout);
 }
 
 // If a renamed memo now exists under both titles, remove the stale legacy one so only one showcase remains.

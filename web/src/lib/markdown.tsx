@@ -4,7 +4,7 @@ import { isSafeUrl as isSafeMarkdownUrl } from "./safe-url";
 type Block =
   | { type: "heading"; level: number; text: string }
   | { type: "paragraph"; text: string }
-  | { type: "list"; ordered: boolean; items: string[] }
+  | { type: "list"; ordered: boolean; items: string[]; tasks: Array<number | null> }
   | { type: "quote"; text: string }
   | { type: "code"; lang: string; code: string }
   | { type: "table"; header: string[]; rows: string[][] }
@@ -24,6 +24,7 @@ function splitRow(line: string): string[] {
 function parseBlocks(content: string): Block[] {
   const lines = content.split(/\r?\n/);
   const blocks: Block[] = [];
+  let taskCount = 0;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i].trim();
@@ -83,7 +84,14 @@ function parseBlocks(content: string): Block[] {
         items.push(lines[i].trim().replace(re, ""));
         i++;
       }
-      blocks.push({ type: "list", ordered, items });
+      // Task items (`- [ ] done?`) are numbered across the whole document so a click can be
+      // mapped back to the right source line in the original markdown.
+      const tasks = items.map((item) => {
+        if (!/^\[[ xX]\]\s+/.test(item)) return null;
+        const index = taskCount++;
+        return index;
+      });
+      blocks.push({ type: "list", ordered, items, tasks });
       continue;
     }
 
@@ -118,6 +126,7 @@ function renderInline(
   text: string,
   onWikiClick?: (title: string) => void,
   keyPrefix = "i",
+  onImageClick?: (src: string, alt: string) => void,
 ): ReactNode[] {
   const parts: ReactNode[] = [];
   const re = /(\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`)/g;
@@ -151,7 +160,8 @@ function renderInline(
               src={mm[2]}
               alt={mm[1]}
               loading="lazy"
-              className="my-1 inline-block max-h-64 max-w-full rounded-lg border"
+              onClick={() => onImageClick?.(mm[2], mm[1])}
+              className={`my-1 inline-block max-h-64 max-w-full rounded-lg border ${onImageClick ? "cursor-zoom-in" : ""}`}
               style={{ borderColor: "var(--border)" }}
             />,
           );
@@ -210,9 +220,18 @@ function renderInline(
 export function MarkdownView({
   content,
   onWikiClick,
+  onToggleTask,
+  onImageClick,
+  taskLabel,
 }: {
   content: string;
   onWikiClick?: (title: string) => void;
+  /** Clicking a `- [ ]` / `- [x]` checkbox reports its ordinal among task items. */
+  onToggleTask?: (taskIndex: number) => void;
+  /** Clicking an image opens the lightbox. */
+  onImageClick?: (src: string, alt: string) => void;
+  /** Localised accessible name for a checklist toggle. */
+  taskLabel?: string;
 }) {
   const blocks = parseBlocks(content);
   return (
@@ -254,17 +273,49 @@ export function MarkdownView({
             return block.ordered ? (
               <ol key={i} className="ml-5 flex list-decimal flex-col gap-1">
                 {block.items.map((item, j) => (
-                  <li key={j}>{renderInline(item, onWikiClick, `o${i}-${j}`)}</li>
+                  <li key={j}>{renderInline(item, onWikiClick, `o${i}-${j}`, onImageClick)}</li>
                 ))}
               </ol>
             ) : (
               <ul key={i} className="ml-1 flex flex-col gap-1">
-                {block.items.map((item, j) => (
-                  <li key={j} className="flex gap-2">
-                    <span style={{ color: "var(--accent)" }}>•</span>
-                    <span className="min-w-0">{renderInline(item, onWikiClick, `u${i}-${j}`)}</span>
-                  </li>
-                ))}
+                {block.items.map((item, j) => {
+                  const task = block.tasks[j];
+                  const taskMatch = /^\[([ xX])\]\s+([\s\S]*)$/.exec(item);
+                  if (taskMatch && task !== null) {
+                    const done = taskMatch[1].trim().length > 0;
+                    return (
+                      <li key={j} className="flex items-start gap-2">
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={done}
+                          aria-label={taskLabel ?? "Toggle checklist item"}
+                          disabled={!onToggleTask}
+                          onClick={() => onToggleTask?.(task)}
+                          className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border ${onToggleTask ? "cursor-pointer" : "cursor-default"}`}
+                          style={{
+                            borderColor: done ? "var(--accent)" : "var(--border)",
+                            backgroundColor: done ? "var(--accent)" : "transparent",
+                            color: "var(--bg)",
+                          }}
+                        >
+                          {done && <span className="text-[10px] font-bold leading-none">✓</span>}
+                        </button>
+                        <span
+                          className={`min-w-0 ${done ? "line-through opacity-60" : ""}`}
+                        >
+                          {renderInline(taskMatch[2], onWikiClick, `u${i}-${j}`, onImageClick)}
+                        </span>
+                      </li>
+                    );
+                  }
+                  return (
+                    <li key={j} className="flex gap-2">
+                      <span style={{ color: "var(--accent)" }}>•</span>
+                      <span className="min-w-0">{renderInline(item, onWikiClick, `u${i}-${j}`, onImageClick)}</span>
+                    </li>
+                  );
+                })}
               </ul>
             );
           case "quote":
@@ -321,7 +372,8 @@ export function MarkdownView({
                 src={block.src}
                 alt={block.alt}
                 loading="lazy"
-                className="max-h-[420px] max-w-full self-start rounded-lg border"
+                onClick={() => onImageClick?.(block.src, block.alt)}
+                className={`max-h-[420px] max-w-full self-start rounded-lg border ${onImageClick ? "cursor-zoom-in" : ""}`}
                 style={{ borderColor: "var(--border)" }}
               />
             ) : (

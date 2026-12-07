@@ -180,9 +180,13 @@ curl -s -X POST "$BASE/api/v1/files" \
 Markdown the composer inserts automatically:
 
 ```markdown
-![diagram.png](/api/v1/files/3f0c2a9e-diagram.png)
+![Braidlog logo](/logo.png)
 [report.xlsx](/api/v1/files/91b7c4de-report.xlsx)
 ```
+
+An image referenced from a note renders inline, and clicking it opens the lightbox:
+
+![Braidlog logo](/logo.png)
 
 Rules that keep it safe: 10 MB per file, server-generated UUID keys, safe ASCII filenames, `X-Content-Type-Options: nosniff`, immutable caching, and `Content-Disposition: attachment` for anything that is not an image or PDF. On the public read-only demo, uploads answer `403 ERR|demo_read_only`; if no blob backend is configured, `501 ERR|blob_not_configured`.
 
@@ -195,5 +199,16 @@ The web client ships seven color themes (Default, Midnight Indigo, Forest Sage, 
 ## 10. Search that stays cheap
 
 Three-stage recall: **FTS5 full-text → vector similarity → AI synonym expansion**. Results are ranked, truncated to L0, and paginated (`limit`, `offset`, or a keyset `cursor` with `next_cursor` so pages stay correct while notes are edited); semantic fallback is skipped for out-of-range pages so agents never pay for results they will not read. AI expansion is metered: normalized queries are cached for one hour (200 entries) and capped at **200 AI expansions per UTC day**, reported as `ai_expansion: { source: "ai" | "cache" | "capped", used_today, daily_cap }`, so a flood of miss queries cannot run up an AI bill. Every note keeps its `ingest_hash`, refreshed on edit, so identical content is deduplicated instead of duplicated.
+
+## 11. Organise: folders, pin, archive, activity
+
+Batch 2 keeps the flat list small without adding a second API. A note can live in a folder (`demo/agents`), be pinned to the top, or move to the archive, and every edit or comment lands on one activity timeline.
+
+- [ ] Open the folder tree on the left and pick `demo`
+- [ ] Pin a note from the note toolbar
+- [x] Switch to the Archive view to find an archived note
+- [x] Open Version history and toggle **Line diff**
+
+Folders travel with the vault: `GET /api/v1/export/obsidian` writes `demo/agents/Title.md` and records the folder in `_braidlog/manifest.json`, so a ZIP round trip never flattens the tree. #folders #pin #archive #activity
 
 > Start with the cheap reads, follow the wikilinks, and let every agent write with its own token. One strand is a memory; braided together, they become a log that holds. That is the whole idea.

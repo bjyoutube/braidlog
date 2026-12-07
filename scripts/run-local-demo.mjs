@@ -23,7 +23,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadSeedNotes } from "./seed-content.mjs";
+import { DEMO_LAYOUT, loadSeedNotes } from "./seed-content.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const port = Number(process.env.PORT ?? 8787);
@@ -115,6 +115,10 @@ async function syncWikilinks(memoId, markdown) {
 async function upsertNote(markdown) {
   const content = notes.stripFrontmatter(markdown);
   const title = notes.extractTitle(content);
+  const layout = DEMO_LAYOUT.get(title) ?? { folder: "", pinned: false, status: "normal" };
+  const folder = layout.folder ?? "";
+  const pinned = layout.pinned ? 1 : 0;
+  const status = layout.status ?? "normal";
   const now = new Date().toISOString();
   const summary = notes.extractSummaryL0(content);
   const headings = JSON.stringify(notes.extractHeadingsL1(content));
@@ -128,16 +132,16 @@ async function upsertNote(markdown) {
     if (existing.content === content) return { id: existing.id, action: "unchanged" };
     await storage.execute(
       `UPDATE memos SET content = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = version + 1,
-         last_actor = 'demo-seed', updated_at = ?, ingest_hash = ? WHERE id = ?`,
-      [content, summary, headings, tags, now, ingestHash, existing.id],
+         last_actor = 'demo-seed', updated_at = ?, ingest_hash = ?, folder = ?, pinned = ?, status = ? WHERE id = ?`,
+      [content, summary, headings, tags, now, ingestHash, folder, pinned, status, existing.id],
     );
     return { id: existing.id, action: "updated" };
   }
   const id = crypto.randomUUID();
   await storage.execute(
-    `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 1, 'demo-seed', 'normal', ?, ?, ?)`,
-    [id, content, title, summary, headings, tags, ingestHash, now, now],
+    `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at, folder, pinned)
+     VALUES (?, ?, ?, ?, ?, ?, 1, 'demo-seed', ?, ?, ?, ?, ?, ?)`,
+    [id, content, title, summary, headings, tags, status, ingestHash, now, now, folder, pinned],
   );
   return { id, action: "created" };
 }

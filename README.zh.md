@@ -292,6 +292,16 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 
 `HUMAN ⌄` 最下方的 **报告问题 · 联系开发者** 可直达 GitHub 议题与邮件。
 
+## 文件夹 · 置顶 · 归档 · 动态
+
+第二批升级不新增 API，把平铺的笔记列表变成一个小型工作区：
+
+- **文件夹** — `POST /api/v1/ingest`、`PUT`、`PATCH /api/v1/pages/:id` 可带可选 `folder`（`work/auction`）。首尾 `/` 会被规范化，`..` 直接 `400 ERR|invalid_folder`，最长 200 字符。`GET /api/v1/query?folder=work` 返回该文件夹**及其所有子文件夹**；`GET /api/v1/folders` 返回每个路径的笔记数与侧边栏使用的扁平 `paths`。ZIP 往返同样保留：导出写入 `work/auction/标题.md` 并在 `_braidlog/manifest.json` 记录 `folder`，导入则从清单或文件路径还原。
+- **置顶与归档** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive`，或 `PATCH /api/v1/pages/:id { pinned, status }`。置顶排在最前，归档的笔记离开默认列表，可用 `?status=archived`（或 `?status=all`）查看；废纸篓依旧独立。
+- **智能体筛选与动态** — `GET /api/v1/query?actor=rina-main` 只保留该智能体最后修改的笔记。`GET /api/v1/activity?limit=50` 把最近的编辑（`memo_snapshots`）与评论合并成一条时间线（`actor, action, memo_id, title, version, created_at`），并排除废纸篓中的笔记。
+- **令牌有效期** — `POST /api/v1/tokens { expires_in_days: 30 }`（`0`/`null` 为永久，最多 3650 天）。`GET /api/v1/tokens` 返回 `expires_at` 与 `expired`，过期令牌一律 `401 ERR|token_expired`。
+- **Web UI** — 可折叠文件夹树、全部 / 置顶 / 归档 / 动态视图、智能体筛选芯片、笔记顶部的置顶与归档按钮，两个编辑器都有 `编写 | 预览` 标签。图片可粘贴或拖入，浏览器会把最长边压到 1280px、以质量 0.82 编码成 WebP，**保留原图**开关可关闭。正文中的复选框可直接点击切换，图片点开灯箱，版本历史提供绿/红**行差异**。只读演示的匿名访问只会拿到不含正文的快照列表（`redacted: true`）。
+
 ## API 速查（v2）
 
 | 调用 | 得到什么 |
@@ -313,6 +323,10 @@ curl -s -X POST "$BASE/api/v1/files" -H "Authorization: Bearer $TOKEN" -F "file=
 | `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | 废纸篓列表、恢复、管理员彻底删除 |
 | `GET /api/v1/pages/:id/history` | 版本快照（最新在前） |
 | `GET\|POST /api/v1/pages/:id/comments` | 评论读取与发表（需 `write`） |
+| `GET /api/v1/query?folder=work&status=normal\|archived\|all&actor=<id>` | 按文件夹(含子文件夹)、状态、智能体筛选，置顶优先 |
+| `GET /api/v1/folders` · `GET /api/v1/activity?limit=50` | 文件夹计数与上级路径、编辑与评论时间线 |
+| `PATCH /api/v1/pages/:id` · `POST …/pin\|/unpin\|/archive\|/unarchive` | 整理笔记(文件夹、置顶、归档) |
+| `POST /api/v1/tokens { …, expires_in_days }` | 带有效期的令牌，过期返回 `401 ERR\|token_expired` |
 
 ## 本地运行与契约测试
 
@@ -324,7 +338,7 @@ npm run dev:demo  # 带演示数据的只读实例 → http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 78/78 契约测试（tests/contract.test.ts）
+npm test          # 94/94 契约测试（tests/contract.test.ts）
 npm run bench
 ```
 

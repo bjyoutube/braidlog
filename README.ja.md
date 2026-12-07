@@ -292,6 +292,16 @@ Web 作成画面のクリップボタンがファイルをアップロードし�
 
 `HUMAN ⌄` の一番下にある **バグ報告 · お問い合わせ** から GitHub イシューとメールへ直接移動できます。
 
+## フォルダ・ピン留め・アーカイブ・アクティビティ
+
+第2弾は新しい API を増やさずに、フラットな一覧を小さなワークスペースに変えます:
+
+- **フォルダ** — `POST /api/v1/ingest`・`PUT`・`PATCH /api/v1/pages/:id` に任意の `folder`(`work/auction`)を付けます。前後の `/` は正規化され、`..` は `400 ERR|invalid_folder` で拒否、最大 200 文字です。`GET /api/v1/query?folder=work` はそのフォルダと**配下すべて**を返し、`GET /api/v1/folders` はパスごとの件数と、サイドバーが辿る平坦化済み `paths` を返します。ZIP 往復でもフォルダを保持します — 書き出しは `work/auction/タイトル.md` と `_braidlog/manifest.json` の `folder`、取り込みはマニフェストかファイルパスから復元します。
+- **ピン留め・アーカイブ** — `POST /api/v1/pages/:id/pin|/unpin|/archive|/unarchive`、または `PATCH /api/v1/pages/:id { pinned, status }`。ピン留めは先頭に並び、アーカイブは既定の一覧から外れて `?status=archived`(または `?status=all`)で参照できます。ゴミ箱は別扱いのままです。
+- **エージェント絞り込み・アクティビティ** — `GET /api/v1/query?actor=rina-main` はそのエージェントが最後に触れたメモだけを返します。`GET /api/v1/activity?limit=50` は直近の編集(`memo_snapshots`)とコメントを 1 本のタイムライン(`actor, action, memo_id, title, version, created_at`)にまとめ、ゴミ箱のメモは除きます。
+- **トークン有効期限** — `POST /api/v1/tokens { expires_in_days: 30 }`(`0`/`null` は無期限、最大 3650 日)。`GET /api/v1/tokens` が `expires_at` と `expired` を返し、期限切れは `401 ERR|token_expired` になります。
+- **Web UI** — 折りたたみフォルダツリー、すべて / ピン留め / アーカイブ / アクティビティの切り替え、エージェントチップ、メモ上部のピン・アーカイブボタン、両エディタの `編集 | プレビュー` タブ。画像は貼り付け・ドロップで長辺 1280px・品質 0.82 の WebP にブラウザ側で圧縮され、**元のまま**スイッチで無効化できます。本文のチェックボックスはクリックで切り替わり、画像はライトボックスで開き、履歴には緑/赤の**行差分**があります。読み取り専用デモの匿名訪問者には、本文を伏せたスナップショット一覧(`redacted: true`)が返ります。
+
 ## API チートシート（v2）
 
 | 呼び出し | 得られるもの |
@@ -313,6 +323,10 @@ Web 作成画面のクリップボタンがファイルをアップロードし�
 | `GET /api/v1/trash` · `POST /api/v1/pages/:id/restore` · `DELETE /api/v1/pages/:id?hard=true` | ゴミ箱一覧・復元・管理者の完全削除 |
 | `GET /api/v1/pages/:id/history` | バージョン履歴（新しい順） |
 | `GET\|POST /api/v1/pages/:id/comments` | コメント閲覧・投稿（`write` が必要） |
+| `GET /api/v1/query?folder=work&status=normal\|archived\|all&actor=<id>` | フォルダ(配下含む)・状態・エージェントで絞った一覧、ピン優先 |
+| `GET /api/v1/folders` · `GET /api/v1/activity?limit=50` | フォルダ件数と上位パス、編集・コメントのタイムライン |
+| `PATCH /api/v1/pages/:id` · `POST …/pin\|/unpin\|/archive\|/unarchive` | メモ整理(フォルダ・ピン・アーカイブ) |
+| `POST /api/v1/tokens { …, expires_in_days }` | 期限付きトークン(期限切れは `401 ERR\|token_expired`) |
 
 ## ローカル実行・テスト
 
@@ -324,7 +338,7 @@ npm run dev:demo  # デモノート入りの読み取り専用インスタンス
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 78/78 の契約テスト（tests/contract.test.ts）
+npm test          # 94/94 の契約テスト（tests/contract.test.ts）
 npm run bench
 ```
 

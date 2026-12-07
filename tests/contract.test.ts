@@ -6,9 +6,10 @@ import { createSupernoteApp } from "../src/app.js";
 import { LocalFsBlobAdapter } from "../src/storage/local-blob-adapter.js";
 import { NodeSqliteAdapter } from "../src/storage/sqlite-adapter.js";
 import type { VectorAdapter } from "../src/storage/adapter.js";
-import { blocksToMarkdown, markdownToBlocks } from "../src/lib/note-utils.js";
+import { blocksToMarkdown, diffBlocks, lineDiff, markdownToBlocks, normalizeFolder } from "../src/lib/note-utils.js";
 import { createTranslator } from "../web/src/i18n.js";
 import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection } from "../web/src/lib/editor.js";
+import { fitDimensions, shouldCompressImage, formatBytes, compressedName } from "../web/src/lib/image-compress-core.js";
 
 const initSql = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
 const ftsSql = readFileSync(new URL("../migrations/0002_fts5.sql", import.meta.url), "utf8");
@@ -53,7 +54,7 @@ describe("Braidlog Contract Suite (48 checks)", () => {
     expect(guide.status).toBe(200);
     const guideText = await guide.text();
     expect(guideText).toContain("Braidlog");
-    expect(guideText.split("\n").length).toBe(25);
+    expect(guideText.split("\n").length).toBe(32);
     expect(guideText).toContain("/api/v1/tokens");
     expect(guideText).toContain("GET /api/v1/trash");
 
@@ -875,7 +876,9 @@ describe("Braidlog Contract Suite (48 checks)", () => {
     expect(diff.version).toBe(2);
     expect(diff.changed_blocks.map((b) => b.id)).toEqual(["b1", "b2"]);
     expect(diff.changed_blocks[0].text).toBe("Line A changed");
-    expect(diff.removed_block_ids).toEqual([]);
+    // Content matching (not positional ids): `Line A` really did vanish, so its old id is
+    // reported as removed while the edited line arrives as a changed block.
+    expect(diff.removed_block_ids).toEqual(["b1"]);
     expect(diff.unchanged_count).toBe(1);
 
     const upToDate = (await asJson(await app.request(`/api/v1/pages/${created.id}?since_version=2`, { headers: H_READ }))) as {
@@ -1111,7 +1114,7 @@ describe("Braidlog Contract Suite (48 checks)", () => {
     const first = (await asJson(await app.request("/api/v1/query?limit=2", { headers: H_READ }))) as ListPage;
     expect(first.items.length).toBe(2);
     expect(first.total).toBe(3);
-    expect(first.next_cursor).toBe(`${first.items[1].updated_at}|${first.items[1].id}`);
+    expect(first.next_cursor).toBe(`0|${first.items[1].updated_at}|${first.items[1].id}`);
 
     const second = (await asJson(
       await app.request(`/api/v1/query?limit=2&cursor=${encodeURIComponent(String(first.next_cursor))}`, { headers: H_READ }),
@@ -1649,7 +1652,11 @@ describe("Security & stability regressions (M1-M5, K1-K6, steering #131898/#1319
     });
     expect(writeDelete.status).toBe(403);
     expect(await writeDelete.text()).toBe("ERR|admin_required");
-    const adminDelete = await app.request(`/api/v1/files/${shared.key}`, { method: "DELETE", headers: H_ADM });
+    // A live note still embeds this file: refuse unless the admin insists.
+    const guarded = await app.request(`/api/v1/files/${shared.key}`, { method: "DELETE", headers: H_ADM });
+    expect(guarded.status).toBe(409);
+    expect(await guarded.text()).toBe("ERR|file_in_use");
+    const adminDelete = await app.request(`/api/v1/files/${shared.key}?force=true`, { method: "DELETE", headers: H_ADM });
     expect(adminDelete.status).toBe(200);
     expect(await blob.get(shared.key)).toBeNull();
   });
@@ -2069,6 +2076,806 @@ describe("Security & stability regressions (M1-M5, K1-K6, steering #131898/#1319
   });
 });
 
+describe("Batch 2 organisation, activity and audit fixes", () => {
+  const W = { Authorization: "Bearer tok-write", "Content-Type": "application/json" };
+  const R = { Authorization: "Bearer tok-read" };
+  const A = { Authorization: "Bearer tok-admin", "Content-Type": "application/json" };
+
+  function setup(readOnlyDemo = false) {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      readOnlyDemo,
+      blob: new LocalFsBlobAdapter(mkdtempSync(join(tmpdir(), "sn2-batch2-"))),
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner-admin", role: "admin" },
+        "tok-write": { agentId: "rina-main", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    return { app, storage };
+  }
+
+  const create = async (
+    app: ReturnType<typeof setup>["app"],
+    content: string,
+    extra: Record<string, unknown> = {},
+    headers: Record<string, string> = W,
+  ) =>
+    (await asJson(
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content, ...extra }),
+      }),
+    )) as { id: string; version: number; dedup: number; folder?: string; pinned?: boolean };
+
+  it("79. Folders: normalised paths on ingest, /folders counts + ancestors, subtree filtering", async () => {
+    const { app } = setup();
+    const deep = await create(app, "# Deep Note\n\nbody", { folder: "/work/auction/" });
+    expect(deep.folder).toBeUndefined(); // ingest answers ids only
+    const page = (await asJson(await app.request(`/api/v1/pages/${deep.id}`, { headers: R }))) as {
+      folder: string;
+      pinned: boolean;
+      status: string;
+    };
+    expect(page.folder).toBe("work/auction");
+    expect(page.pinned).toBe(false);
+    expect(page.status).toBe("normal");
+
+    const mid = await create(app, "# Mid Note\n\nbody", { folder: "work" });
+    const root = await create(app, "# Root Note\n\nbody");
+
+    for (const bad of ["../etc", "work/../secret", "a//../../b", "x".repeat(90) + "/y"]) {
+      const res = await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: W,
+        body: JSON.stringify({ content: `# Bad ${bad}\n\nbody`, folder: bad }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe("ERR|invalid_folder");
+    }
+    const wrongType = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: W,
+      body: JSON.stringify({ content: "# Bad type\n\nbody", folder: 42 }),
+    });
+    expect(wrongType.status).toBe(400);
+
+    const folders = (await asJson(await app.request("/api/v1/folders", { headers: R }))) as {
+      total: number;
+      paths: string[];
+      items: Array<{ folder: string; count: number; archived: number }>;
+    };
+    expect(folders.items.find((f) => f.folder === "work/auction")?.count).toBe(1);
+    expect(folders.items.find((f) => f.folder === "work")?.count).toBe(1);
+    expect(folders.items.find((f) => f.folder === "")?.count).toBe(1);
+    expect(folders.paths).toEqual(["", "work", "work/auction"]);
+
+    // Prefix match: `work` also lists its descendants; the exact folder lists only itself.
+    const work = (await asJson(await app.request("/api/v1/query?folder=work", { headers: R }))) as {
+      total: number;
+      items: Array<{ id: string }>;
+    };
+    expect(work.total).toBe(2);
+    expect(work.items.map((i) => i.id).sort()).toEqual([deep.id, mid.id].sort());
+    const exact = (await asJson(await app.request("/api/v1/query?folder=work/auction", { headers: R }))) as { total: number };
+    expect(exact.total).toBe(1);
+    const rootOnly = (await asJson(await app.request("/api/v1/query?folder=", { headers: R }))) as { total: number };
+    expect(rootOnly.total).toBe(1);
+    expect(rootOnly.total).toBe(1);
+    const badFolder = await app.request("/api/v1/query?folder=../etc", { headers: R });
+    expect(badFolder.status).toBe(400);
+    expect(await badFolder.text()).toBe("ERR|invalid_folder");
+
+    // Folder survives a body edit and can be changed by PUT / PATCH.
+    const edited = (await asJson(
+      await app.request(`/api/v1/pages/${mid.id}`, {
+        method: "PUT",
+        headers: W,
+        body: JSON.stringify({ expected_version: 1, content_md: "# Mid Note\n\nbody v2" }),
+      }),
+    )) as { folder: string };
+    expect(edited.folder).toBe("work");
+    const moved = (await asJson(
+      await app.request(`/api/v1/pages/${mid.id}`, {
+        method: "PATCH",
+        headers: W,
+        body: JSON.stringify({ folder: "work/auction/2026" }),
+      }),
+    )) as { folder: string; pinned: boolean; status: string };
+    expect(moved.folder).toBe("work/auction/2026");
+    expect(root.id).toBeTruthy();
+  });
+
+  it("80. Pin & archive: sort, filters, shortcuts, and metadata PATCH", async () => {
+    const { app } = setup();
+    const a = await create(app, "# Alpha\n\nfirst");
+    const b = await create(app, "# Beta\n\nsecond");
+    const c = await create(app, "# Gamma\n\nthird");
+
+    const list = (await asJson(await app.request("/api/v1/query?limit=10", { headers: R }))) as {
+      items: Array<{ id: string; pinned: number }>;
+    };
+    expect(list.items.length).toBe(3);
+
+    const pinned = (await asJson(await app.request(`/api/v1/pages/${a.id}/pin`, { method: "POST", headers: W }))) as {
+      pinned: boolean;
+      status: string;
+    };
+    expect(pinned.pinned).toBe(true);
+    const afterPin = (await asJson(await app.request("/api/v1/query", { headers: R }))) as {
+      items: Array<{ id: string; pinned: number }>;
+    };
+    expect(afterPin.items[0].id).toBe(a.id);
+    expect(Number(afterPin.items[0].pinned)).toBe(1);
+
+    const unpinned = (await asJson(await app.request(`/api/v1/pages/${a.id}/unpin`, { method: "POST", headers: W }))) as {
+      pinned: boolean;
+    };
+    expect(unpinned.pinned).toBe(false);
+    await app.request(`/api/v1/pages/${a.id}/pin`, { method: "POST", headers: W });
+
+    const archived = (await asJson(await app.request(`/api/v1/pages/${b.id}/archive`, { method: "POST", headers: W }))) as {
+      status: string;
+    };
+    expect(archived.status).toBe("archived");
+    const live = (await asJson(await app.request("/api/v1/query", { headers: R }))) as { total: number; items: Array<{ id: string }> };
+    expect(live.items.map((i) => i.id)).not.toContain(b.id);
+    expect(live.total).toBe(2);
+    const archiveOnly = (await asJson(await app.request("/api/v1/query?status=archived", { headers: R }))) as {
+      total: number;
+      items: Array<{ id: string; status: string }>;
+    };
+    expect(archiveOnly.total).toBe(1);
+    expect(archiveOnly.items[0].id).toBe(b.id);
+    expect(archiveOnly.items[0].status).toBe("archived");
+    const everything = (await asJson(await app.request("/api/v1/query?status=all", { headers: R }))) as { total: number };
+    expect(everything.total).toBe(3);
+
+    // Trash is deliberately not part of `status=all`.
+    await app.request(`/api/v1/pages/${c.id}`, { method: "DELETE", headers: W });
+    const stillThree = (await asJson(await app.request("/api/v1/query?status=all", { headers: R }))) as { total: number };
+    expect(stillThree.total).toBe(2);
+
+    // Archived notes stay readable, and the archived flag is on the page body.
+    const archivedPage = (await asJson(await app.request(`/api/v1/pages/${b.id}`, { headers: R }))) as { status: string };
+    expect(archivedPage.status).toBe("archived");
+    const back = (await asJson(await app.request(`/api/v1/pages/${b.id}/unarchive`, { method: "POST", headers: W }))) as {
+      status: string;
+    };
+    expect(back.status).toBe("normal");
+
+    const invalid = await app.request("/api/v1/query?status=trashed", { headers: R });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.text()).toBe("ERR|invalid_status");
+
+    const missing = await app.request("/api/v1/pages/nope/pin", { method: "POST", headers: W });
+    expect(missing.status).toBe(404);
+
+    // Metadata PATCH: explicit pin/status, optimistic guard, and empty body refusal.
+    const patched = (await asJson(
+      await app.request(`/api/v1/pages/${b.id}`, {
+        method: "PATCH",
+        headers: W,
+        body: JSON.stringify({ pinned: true, folder: "archive/2026", expected_version: 1 }),
+      }),
+    )) as { pinned: boolean; folder: string };
+    expect(patched.pinned).toBe(true);
+    expect(patched.folder).toBe("archive/2026");
+    const stale = await app.request(`/api/v1/pages/${b.id}`, {
+      method: "PATCH",
+      headers: W,
+      body: JSON.stringify({ pinned: false, expected_version: 99 }),
+    });
+    expect(stale.status).toBe(409);
+    const empty = await app.request(`/api/v1/pages/${b.id}`, { method: "PATCH", headers: W, body: JSON.stringify({}) });
+    expect(empty.status).toBe(400);
+    expect(await empty.text()).toBe("ERR|invalid_patch_payload");
+
+    // A read token cannot organise, and the demo refuses every write with its own code.
+    const readDenied = await app.request(`/api/v1/pages/${b.id}/archive`, { method: "POST", headers: R });
+    expect(readDenied.status).toBe(403);
+    const demo = setup(true);
+    const demoId = "demo-protected-note";
+    await demo.storage.execute(
+      "INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', '[]', 1, 'owner', 'normal', ?, ?)",
+      [demoId, "# Demo Protected\n\nbody", "Demo Protected", "body", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"],
+    );
+    const demoArchive = await demo.app.request(`/api/v1/pages/${demoId}/archive`, { method: "POST", headers: W });
+    expect(demoArchive.status).toBe(403);
+    expect(await demoArchive.text()).toBe("ERR|demo_read_only");
+  });
+
+  it("81. Actor filter narrows the list and search to the last editor", async () => {
+    const { app } = setup();
+    const byWriter = await create(app, "# Writer Note\n\nby rina");
+    const byAdmin = await create(app, "# Owner Note\n\nby owner", {}, A);
+    const actors = (await asJson(await app.request("/api/v1/query?actor=rina-main", { headers: R }))) as {
+      total: number;
+      items: Array<{ id: string; last_actor: string }>;
+    };
+    expect(actors.total).toBe(1);
+    expect(actors.items[0].id).toBe(byWriter.id);
+    expect(actors.items[0].last_actor).toBe("rina-main");
+    const owner = (await asJson(await app.request("/api/v1/query?actor=owner-admin", { headers: R }))) as { total: number };
+    expect(owner.total).toBe(1);
+    const searched = (await asJson(await app.request("/api/v1/query?q=Owner&actor=owner-admin", { headers: R }))) as {
+      total: number;
+      items: Array<{ id: string }>;
+    };
+    expect(searched.items.map((i) => i.id)).toEqual([byAdmin.id]);
+    const nobody = (await asJson(await app.request("/api/v1/query?actor=ghost", { headers: R }))) as { total: number };
+    expect(nobody.total).toBe(0);
+  });
+
+  it("82. Activity timeline merges edits and comments, newest first, and hides trashed notes", async () => {
+    const { app } = setup();
+    const note = await create(app, "# Timeline Note\n\nv1");
+    await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Timeline Note\n\nv2" }),
+    });
+    await app.request(`/api/v1/pages/${note.id}/comments`, {
+      method: "POST",
+      headers: W,
+      body: JSON.stringify({ content: "looks good" }),
+    });
+
+    const activity = (await asJson(await app.request("/api/v1/activity", { headers: R }))) as {
+      items: Array<{ actor: string; action: string; memo_id: string; title: string; version: number | null; created_at: string }>;
+      total: number;
+    };
+    expect(activity.total).toBe(2);
+    const actions = activity.items.map((i) => i.action);
+    expect(actions).toContain("edit");
+    expect(actions).toContain("comment");
+    expect(activity.items[0].created_at >= activity.items[1].created_at).toBe(true);
+    const editRow = activity.items.find((i) => i.action === "edit")!;
+    expect(editRow.actor).toBe("rina-main");
+    expect(editRow.memo_id).toBe(note.id);
+    expect(editRow.title).toBe("Timeline Note");
+    expect(editRow.version).toBe(1);
+    const commentRow = activity.items.find((i) => i.action === "comment")!;
+    expect(commentRow.actor).toBe("rina-main");
+
+    const limited = (await asJson(await app.request("/api/v1/activity?limit=1", { headers: R }))) as { items: unknown[] };
+    expect(limited.items.length).toBe(1);
+    const byMemo = (await asJson(await app.request(`/api/v1/activity?memo_id=${note.id}`, { headers: R }))) as { total: number };
+    expect(byMemo.total).toBe(2);
+
+    await app.request(`/api/v1/pages/${note.id}`, { method: "DELETE", headers: W });
+    const afterTrash = (await asJson(await app.request("/api/v1/activity", { headers: R }))) as { total: number };
+    expect(afterTrash.total).toBe(0);
+  });
+
+  it("83. Token expiry: stored timestamp, listing, invalid values and 401 ERR|token_expired", async () => {
+    const { app, storage } = setup();
+    const issued = (await asJson(
+      await app.request("/api/v1/tokens", {
+        method: "POST",
+        headers: A,
+        body: JSON.stringify({ agent_id: "temp-agent", role: "read", expires_in_days: 30 }),
+      }),
+    )) as { id: string; token: string; expires_at: string | null };
+    expect(issued.expires_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    const days = (Date.parse(issued.expires_at as string) - Date.now()) / 86_400_000;
+    expect(days).toBeGreaterThan(29);
+    expect(days).toBeLessThan(31);
+
+    const never = (await asJson(
+      await app.request("/api/v1/tokens", {
+        method: "POST",
+        headers: A,
+        body: JSON.stringify({ agent_id: "forever-agent", role: "read", expires_in_days: 0 }),
+      }),
+    )) as { expires_at: string | null };
+    expect(never.expires_at).toBeNull();
+
+    for (const bad of [-1, 3651, 1.5, "soon"]) {
+      const res = await app.request("/api/v1/tokens", {
+        method: "POST",
+        headers: A,
+        body: JSON.stringify({ agent_id: `bad-expiry-${String(bad)}`, role: "read", expires_in_days: bad }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe("ERR|invalid_expiry");
+    }
+
+    const listed = (await asJson(await app.request("/api/v1/tokens", { headers: A }))) as {
+      items: Array<{ agent_id: string; expires_at: string | null; expired: boolean }>;
+    };
+    const tempRow = listed.items.find((t) => t.agent_id === "temp-agent")!;
+    expect(tempRow.expires_at).toBe(issued.expires_at);
+    expect(tempRow.expired).toBe(false);
+
+    // A live token works, then the same token is refused once its row says it expired.
+    expect((await app.request("/api/v1/query", { headers: { Authorization: `Bearer ${issued.token}` } })).status).toBe(200);
+    await storage.execute("UPDATE agent_tokens SET expires_at = ? WHERE id = ?", ["2000-01-01T00:00:00.000Z", issued.id]);
+    const expired = await app.request("/api/v1/query", { headers: { Authorization: `Bearer ${issued.token}` } });
+    expect(expired.status).toBe(401);
+    expect(await expired.text()).toBe("ERR|token_expired");
+    const expiredList = (await asJson(await app.request("/api/v1/tokens", { headers: A }))) as {
+      items: Array<{ agent_id: string; expired: boolean }>;
+    };
+    expect(expiredList.items.find((t) => t.agent_id === "temp-agent")?.expired).toBe(true);
+  });
+
+  it("84. PUT /pages/:id enforces the 1 MiB body cap with 413 ERR|payload_too_large", async () => {
+    const { app } = setup();
+    const note = await create(app, "# Size Guard\n\nsmall");
+    const huge = "x".repeat(1_048_577);
+    const tooBig = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: `# Big\n\n${huge}` }),
+    });
+    expect(tooBig.status).toBe(413);
+    expect(await tooBig.text()).toBe("ERR|payload_too_large");
+
+    const page = (await asJson(await app.request(`/api/v1/pages/${note.id}`, { headers: R }))) as { version: number };
+    expect(page.version).toBe(1); // the oversized write never landed
+
+    const ok = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Size Guard\n\nfine" }),
+    });
+    expect(ok.status).toBe(200);
+  });
+
+  it("85. MCP query_notes rejects an empty q (-32602 invalid_query) and honours limit", async () => {
+    const { app } = setup();
+    for (let i = 0; i < 6; i++) await create(app, `# MCP note ${i}\n\nfindable body`);
+    const call = (args: Record<string, unknown>) =>
+      app.request("/api/v1/mcp", {
+        method: "POST",
+        headers: W,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "query_notes", arguments: args } }),
+      });
+
+    for (const q of [undefined, "", "   "]) {
+      const res = await call(q === undefined ? {} : { q });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: { code: number; data: string } };
+      expect(body.error.code).toBe(-32602);
+      expect(body.error.data).toBe("ERR|invalid_query");
+    }
+
+    const two = (await (await call({ q: "findable", limit: 2 })).json()) as {
+      result: { content: Array<{ text: string }> };
+    };
+    expect((JSON.parse(two.result.content[0].text) as unknown[]).length).toBe(2);
+    const all = (await (await call({ q: "findable" })).json()) as { result: { content: Array<{ text: string }> } };
+    expect((JSON.parse(all.result.content[0].text) as unknown[]).length).toBe(6);
+    const clamped = (await (await call({ q: "findable", limit: 999 })).json()) as {
+      result: { content: Array<{ text: string }> };
+    };
+    expect((JSON.parse(clamped.result.content[0].text) as unknown[]).length).toBe(6);
+
+    const tools = (await asJson(
+      await app.request("/api/v1/mcp", {
+        method: "POST",
+        headers: W,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list" }),
+      }),
+    )) as { result: { tools: Array<{ name: string; inputSchema: { required?: string[] } }> } };
+    const queryTool = tools.result.tools.find((t) => t.name === "query_notes")!;
+    expect(queryTool.inputSchema.required).toContain("q");
+  });
+
+  it("86. Attachment filenames keep their extension for Unicode names", async () => {
+    const { app } = setup();
+    const upload = async (name: string) => {
+      const form = new FormData();
+      form.set("file", new File([new Uint8Array([1, 2, 3, 4])], name));
+      return (await asJson(
+        await app.request("/api/v1/files", { method: "POST", headers: { Authorization: "Bearer tok-write" }, body: form }),
+      )) as { key: string; content_type: string; url: string };
+    };
+
+    const pdf = await upload("보고서.pdf");
+    expect(pdf.key.endsWith("-file.pdf")).toBe(true);
+    expect(pdf.content_type).toBe("application/pdf");
+    const served = await app.request(pdf.url);
+    expect(served.headers.get("content-type")).toBe("application/pdf");
+
+    const xlsx = await upload("한글 문서.xlsx");
+    expect(xlsx.key.endsWith("-file.xlsx")).toBe(true);
+    expect(xlsx.content_type).toBe("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+
+    const hwp = await upload("회의록 12월.hwp");
+    expect(hwp.key.endsWith("-12_.hwp")).toBe(true);
+    expect(hwp.content_type).toBe("application/x-hwp");
+
+    const noExt = await upload("메모");
+    expect(noExt.key.endsWith("-file")).toBe(true);
+    expect(noExt.content_type).toBe("application/octet-stream");
+  });
+
+  it("87. Export and import carry folders, pin and archive state", async () => {
+    const { app, storage } = setup();
+    const folded = await create(app, "# Foldered Note\n\nbody", { folder: "work/auction", pinned: true });
+    const archived = await create(app, "# Archived Note\n\nbody", { folder: "work", status: "archived" });
+
+    const zip = await app.request("/api/v1/export/obsidian", { headers: R });
+    expect(zip.status).toBe(200);
+    const entries = readZipEntries(new Uint8Array(await zip.arrayBuffer()));
+    expect(entries.map((e) => e.name)).toContain("work/auction/Foldered Note.md");
+    expect(entries.map((e) => e.name)).toContain("work/Archived Note.md");
+    const manifest = JSON.parse(entries.find((e) => e.name === "_braidlog/manifest.json")!.text) as {
+      notes: Array<{ id: string; file: string; folder: string; pinned: boolean; status: string }>;
+    };
+    const foldedMeta = manifest.notes.find((n) => n.id === folded.id)!;
+    expect(foldedMeta.file).toBe("work/auction/Foldered Note.md");
+    expect(foldedMeta.folder).toBe("work/auction");
+    expect(foldedMeta.pinned).toBe(true);
+    expect(manifest.notes.find((n) => n.id === archived.id)!.status).toBe("archived");
+
+    // A fresh workspace imports the ZIP back, rebuilding folders from the manifest/paths.
+    const fresh = new NodeSqliteAdapter(":memory:", initSql);
+    const app2 = createSupernoteApp({
+      storage: fresh,
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner-admin", role: "admin" },
+        "tok-write": { agentId: "rina-main", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    const payload = entries
+      .filter((e) => !e.name.startsWith("_braidlog/"))
+      .map((e) => {
+        const meta = manifest.notes.find((n) => n.file === e.name);
+        return meta ? { path: e.name, content: e.text, folder: meta.folder, pinned: meta.pinned, status: meta.status } : { path: e.name, content: e.text };
+      });
+    const back = (await asJson(
+      await app2.request("/api/v1/import", {
+        method: "POST",
+        headers: A,
+        body: JSON.stringify({ files: payload }),
+      }),
+    )) as { imported: number };
+    expect(back.imported).toBe(2);
+    const rows = await fresh.query<{ folder: string; pinned: number; status: string }>(
+      "SELECT folder, pinned, status FROM memos ORDER BY folder ASC",
+    );
+    expect(rows.map((r) => r.folder)).toEqual(["work", "work/auction"]);
+    expect(rows.find((r) => r.folder === "work/auction")?.pinned).toBe(1);
+    expect(rows.find((r) => r.folder === "work")?.status).toBe("archived");
+
+    // A plain writer importing a nested path still gets the folder from the path alone.
+    await app.request("/api/v1/import", {
+      method: "POST",
+      headers: W,
+      body: JSON.stringify({ files: [{ path: "inbox/quick.md", content: "# Quick\n\nnested" }] }),
+    });
+    const quick = await storage.first<{ folder: string }>("SELECT folder FROM memos WHERE title = 'Quick'");
+    expect(quick?.folder).toBe("inbox");
+  });
+
+  it("88. Content-based diffs: an inserted line stays local (blocks + line diff + since_version)", async () => {
+    const before = "# Doc\n\nAlpha\n\nBeta\n\nGamma";
+    const after = "Fresh line\n\n# Doc\n\nAlpha\n\nBeta\n\nGamma";
+    const blocks = diffBlocks(before, after);
+    expect(blocks.changed_blocks.map((b) => b.text)).toEqual(["Fresh line"]);
+    expect(blocks.removed_block_ids).toEqual([]);
+    expect(blocks.unchanged_count).toBe(4);
+
+    const rows = lineDiff("# Doc\n\nAlpha\n\nBeta", "# Doc\n\nAlpha\n\nBeta\n\nGamma");
+    expect(rows.filter((r) => r.type === "add").map((r) => r.text)).toEqual(["", "Gamma"]);
+    expect(rows.filter((r) => r.type === "del")).toEqual([]);
+    const edit = lineDiff("Alpha\nBeta", "Alpha\nBeta changed");
+    expect(edit.map((r) => r.type)).toEqual(["same", "del", "add"]);
+
+    const { app } = setup();
+    const note = await create(app, "# Insert Target\n\nAlpha\n\nBeta");
+    await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "Top line\n\n# Insert Target\n\nAlpha\n\nBeta" }),
+    });
+    const diff = (await asJson(
+      await app.request(`/api/v1/pages/${note.id}?since_version=1`, { headers: R }),
+    )) as { changed_blocks: Array<{ text: string }>; unchanged_count: number };
+    expect(diff.changed_blocks.map((b) => b.text)).toEqual(["Top line"]);
+    expect(diff.unchanged_count).toBe(3);
+  });
+
+  it("89. Folder helper and image-compression helpers behave as pure functions", () => {
+    expect(normalizeFolder("  /work//auction/ ")).toBe("work/auction");
+    expect(normalizeFolder("/")).toBe("");
+    expect(normalizeFolder("../x")).toBeNull();
+    expect(normalizeFolder("a/./b")).toBe("a/b");
+    expect(normalizeFolder("x".repeat(201))).toBeNull();
+    expect(normalizeFolder("a/".repeat(120) + "b")).toBeNull();
+
+    expect(fitDimensions(4000, 3000)).toEqual({ width: 1280, height: 960 });
+    expect(fitDimensions(800, 600)).toEqual({ width: 800, height: 600 });
+    expect(fitDimensions(0, 0)).toEqual({ width: 0, height: 0 });
+    expect(fitDimensions(3000, 4000)).toEqual({ width: 960, height: 1280 });
+
+    expect(shouldCompressImage({ type: "image/jpeg", size: 2_400_000 })).toBe(true);
+    expect(shouldCompressImage({ type: "image/png", size: 2_400_000 })).toBe(true);
+    expect(shouldCompressImage({ type: "image/jpeg", size: 40_000 })).toBe(false);
+    expect(shouldCompressImage({ type: "image/gif", size: 2_400_000 })).toBe(false);
+    expect(shouldCompressImage({ type: "image/svg+xml", size: 2_400_000 })).toBe(false);
+    expect(shouldCompressImage({ type: "image/webp", size: 2_400_000 })).toBe(false);
+    expect(shouldCompressImage({ type: "image/avif", size: 2_400_000 })).toBe(false);
+    expect(shouldCompressImage({ type: "application/pdf", size: 2_400_000 })).toBe(false);
+    expect(shouldCompressImage({ type: "image/jpeg", size: 2_400_000 }, true)).toBe(false);
+
+    expect(formatBytes(844)).toBe("844 B");
+    expect(formatBytes(143_360)).toBe("140 KB");
+    expect(formatBytes(2_516_582)).toBe("2.4 MB");
+    expect(compressedName("IMG_0421.JPG")).toBe("IMG_0421.webp");
+    expect(compressedName("noext")).toBe("noext.webp");
+  });
+});
+
+describe("Batch 2 second audit: streaming stats, block edits, demo history, import detail", () => {
+  const W = { Authorization: "Bearer tok-write", "Content-Type": "application/json" };
+  const R = { Authorization: "Bearer tok-read" };
+  const ADM = { Authorization: "Bearer tok-admin", "Content-Type": "application/json" };
+
+  function setup(readOnlyDemo = false) {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      readOnlyDemo,
+      blob: new LocalFsBlobAdapter(mkdtempSync(join(tmpdir(), "sn2-batch2b-"))),
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner-admin", role: "admin" },
+        "tok-write": { agentId: "rina-main", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    return { app, storage };
+  }
+
+  it("90. File responses are measured from Content-Length, never by cloning the body", async () => {
+    const { app, storage } = setup();
+    const form = new FormData();
+    form.set("file", new File([new Uint8Array([9, 8, 7, 6, 5])], "shot.png", { type: "image/png" }));
+    const up = (await asJson(
+      await app.request("/api/v1/files", { method: "POST", headers: { Authorization: "Bearer tok-write" }, body: form }),
+    )) as { key: string; url: string };
+
+    const served = await app.request(up.url, { headers: { Authorization: "Bearer tok-read" } });
+    expect(served.status).toBe(200);
+    expect((await served.arrayBuffer()).byteLength).toBe(5);
+    const rows = await storage.query<{ endpoint: string; method: string; res_bytes: number; status: number }>(
+      "SELECT endpoint, method, res_bytes, status FROM agent_api_stats WHERE endpoint LIKE ?",
+      [`%${up.key}%`],
+    );
+    expect(rows.length).toBe(1);
+    expect(rows[0].method).toBe("GET");
+    expect(rows[0].status).toBe(200);
+    expect(rows[0].res_bytes).toBe(5);
+
+    const stats = (await asJson(await app.request("/api/v1/agent/stats", { headers: R }))) as {
+      agents: Array<{ agent_id: string; calls: number }>;
+    };
+    expect(stats.agents.length).toBeGreaterThan(0);
+  });
+
+  it("91. PATCH replace keeps a code fence and refuses table / list replaces", async () => {
+    const { app } = setup();
+    const created = (await asJson(
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: W,
+        body: JSON.stringify({
+          content: "# Code Note\n\n```ts\nconst a = 1;\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n- one\n  - two\n",
+        }),
+      }),
+    )) as { id: string };
+    const page = (await asJson(await app.request(`/api/v1/pages/${created.id}?include=blocks`, { headers: R }))) as {
+      blocks: Array<{ id: string; type: string; text: string }>;
+    };
+    const code = page.blocks.find((b) => b.type === "code")!;
+    const table = page.blocks.find((b) => b.type === "table")!;
+    const list = page.blocks.find((b) => b.type === "list")!;
+    expect(code).toBeTruthy();
+    expect(table).toBeTruthy();
+    expect(list).toBeTruthy();
+
+    const replaced = await app.request(`/api/v1/pages/${created.id}/blocks`, {
+      method: "PATCH",
+      headers: W,
+      body: JSON.stringify({
+        expected_version: 1,
+        ops: [{ op: "replace", target: code.id, text: "const a = 2;\nconst b = 3;" }],
+      }),
+    });
+    expect(replaced.status).toBe(200);
+    const after = (await asJson(await app.request(`/api/v1/pages/${created.id}`, { headers: R }))) as { content_md: string };
+    expect(after.content_md).toContain("```ts\nconst a = 2;\nconst b = 3;\n```");
+    expect(after.content_md).not.toContain("const a = 1;");
+    // Tables and lists survive untouched.
+    expect(after.content_md).toContain("| a | b |");
+    expect(after.content_md).toContain("- one");
+
+    for (const target of [table.id, list.id]) {
+      const res = await app.request(`/api/v1/pages/${created.id}/blocks`, {
+        method: "PATCH",
+        headers: W,
+        body: JSON.stringify({ expected_version: 2, ops: [{ op: "replace", target, text: "flat text" }] }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe("ERR|unsupported_block_edit");
+    }
+
+    // A fenced text sent back with its own fence is unwrapped, not double-fenced.
+    const reFenced = await app.request(`/api/v1/pages/${created.id}/blocks`, {
+      method: "PATCH",
+      headers: W,
+      body: JSON.stringify({
+        expected_version: 2,
+        ops: [{ op: "replace", target: code.id, text: "```ts\nconst c = 4;\n```" }],
+      }),
+    });
+    expect(reFenced.status).toBe(200);
+    const final = (await asJson(await app.request(`/api/v1/pages/${created.id}`, { headers: R }))) as { content_md: string };
+    expect(final.content_md).toContain("```ts\nconst c = 4;\n```");
+    expect(final.content_md.match(/```/g)?.length).toBe(2);
+  });
+
+  it("92. Anonymous demo history redacts old snapshot bodies; a token still reads them", async () => {
+    // The demo worker is read-only, so the note is written through a writable app over the
+    // same storage — exactly the shape of the live demo (seeded, then served read-only).
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const tokens = {
+      "tok-admin": { agentId: "owner-admin", role: "admin" as const },
+      "tok-write": { agentId: "rina-main", role: "write" as const },
+      "tok-read": { agentId: "muse", role: "read" as const },
+    };
+    const writer = createSupernoteApp({ storage, bootstrapTokens: tokens });
+    const app = createSupernoteApp({ storage, readOnlyDemo: true, bootstrapTokens: tokens });
+    const seeded = (await asJson(
+      await writer.request("/api/v1/ingest", {
+        method: "POST",
+        headers: W,
+        body: JSON.stringify({ content: "# Public Note\n\nSECRET-DRAFT-ONE" }),
+      }),
+    )) as { id: string };
+    const id = seeded.id;
+    await writer.request(`/api/v1/pages/${id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Public Note\n\nclean public body" }),
+    });
+
+    const anon = await app.request(`/api/v1/pages/${id}/history`);
+    expect(anon.status).toBe(200);
+    const anonBody = (await anon.text()) as string;
+    expect(anonBody).not.toContain("SECRET-DRAFT-ONE");
+    const anonJson = JSON.parse(anonBody) as {
+      redacted: boolean;
+      items: Array<{ version: number; reason: string; actor: string; created_at: string; content?: string; redacted?: boolean }>;
+    };
+    expect(anonJson.redacted).toBe(true);
+    expect(anonJson.items[0].version).toBe(1);
+    expect(anonJson.items[0].reason).toBe("edit");
+    expect(anonJson.items[0].actor).toBe("rina-main");
+    expect(anonJson.items[0].content).toBeUndefined();
+    expect(anonJson.items[0].redacted).toBe(true);
+
+    const authed = (await asJson(
+      await app.request(`/api/v1/pages/${id}/history`, { headers: { Authorization: "Bearer tok-read" } }),
+    )) as { redacted?: boolean; items: Array<{ content?: string }> };
+    expect(authed.redacted).toBeUndefined();
+    expect(authed.items[0].content).toContain("SECRET-DRAFT-ONE");
+
+    // The demo's published read token is anonymous in effect and gets the same redaction.
+    const demoApp = createSupernoteApp({
+      storage,
+      readOnlyDemo: true,
+      bootstrapTokens: { "demo-public-readonly": { agentId: "demo-visitor", role: "read" as const } },
+    });
+    const viaDemoToken = (await asJson(
+      await demoApp.request(`/api/v1/pages/${id}/history`, { headers: { Authorization: "Bearer demo-public-readonly" } }),
+    )) as { redacted?: boolean; items: Array<{ content?: string }> };
+    expect(viaDemoToken.redacted).toBe(true);
+    expect(viaDemoToken.items[0].content).toBeUndefined();
+  });
+
+  it("94. Batch 2 UI copy is translated in all 5 locales", () => {
+    const en = createTranslator("en");
+    const keys = [
+      "nav.pinned",
+      "nav.archived",
+      "nav.activity",
+      "sidebar.folders",
+      "sidebar.actors",
+      "actor.all",
+      "folder.root",
+      "folder.empty",
+      "folder.expand",
+      "folder.collapse",
+      "note.pin",
+      "note.unpin",
+      "note.pinned",
+      "note.archive",
+      "note.unarchive",
+      "note.archived",
+      "note.folder",
+      "note.folderPlaceholder",
+      "editor.mode",
+      "editor.write",
+      "editor.preview",
+      "editor.previewEmpty",
+      "editor.pasteHint",
+      "img.keepOriginal",
+      "img.keepOriginalHint",
+      "img.compressed",
+      "checklist.toggle",
+      "history.diff",
+      "history.redacted",
+      "activity.title",
+      "activity.empty",
+      "activity.refresh",
+      "activity.comment",
+      "activity.edit",
+      "invite.expiryLabel",
+      "invite.expiryNever",
+      "invite.expiry30",
+      "invite.expiry90",
+      "invite.expiry365",
+      "invite.expiryHint",
+      "invite.expiresAt",
+      "invite.expired",
+      "lightbox.title",
+      "lightbox.close",
+    ] as const;
+    for (const key of keys) {
+      expect(en(key).length).toBeGreaterThan(0);
+      for (const locale of ["ko", "ja", "zh", "es"] as const) {
+        const message = createTranslator(locale)(key);
+        expect(message.length).toBeGreaterThan(0);
+        expect(message).not.toBe(en(key));
+      }
+    }
+  });
+
+  it("93. /import explains every skip in skipped_detail", async () => {
+    const { app } = setup();
+    await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: W,
+      body: JSON.stringify({ content: "# Existing\n\nsame body" }),
+    });
+    const res = (await asJson(
+      await app.request("/api/v1/import", {
+        method: "POST",
+        headers: W,
+        body: JSON.stringify({
+          files: [
+            { path: "_braidlog/manifest.json", content: '{"format":"braidlog"}' },
+            { path: "empty.md", content: "---\n\n---\n" },
+            { path: "existing.md", content: "# Existing\n\nsame body" },
+            { path: "fresh.md", content: "# Fresh\n\nimported body" },
+          ],
+        }),
+      }),
+    )) as {
+      imported: number;
+      skipped: number;
+      skipped_detail: Array<{ path: string; reason: string }>;
+    };
+    expect(res.imported).toBe(1);
+    expect(res.skipped).toBe(3);
+    expect(res.skipped_detail).toEqual(
+      expect.arrayContaining([
+        { path: "_braidlog/manifest.json", reason: "export_metadata" },
+        { path: "empty.md", reason: "empty_content" },
+        { path: "existing.md", reason: "duplicate" },
+      ]),
+    );
+    expect(res.skipped_detail.some((d) => d.path === "fresh.md")).toBe(false);
+  });
+});
+
 describe("Markdown link safety (M5)", () => {
   it("61. only http(s)/mailto/relative targets stay clickable; script and data URLs do not", async () => {
     const { isSafeUrl } = await import("../web/src/lib/safe-url.js");
@@ -2194,7 +3001,7 @@ describe("Collaboration & admin features (14 checks)", () => {
     expect(listBody).not.toContain("token_hash");
     const listJson = JSON.parse(listBody) as { items: Array<{ id: string; agent_id: string; role: string; created_at: string }> };
     const row = listJson.items.find((it) => it.agent_id === "keyring-3")!;
-    expect(Object.keys(row).sort()).toEqual(["agent_id", "created_at", "id", "role"]);
+    expect(Object.keys(row).sort()).toEqual(["agent_id", "created_at", "expired", "expires_at", "id", "role"]);
 
     // Role changes take effect on the next request.
     const promoted = await app.request(`/api/v1/tokens/${issued.id}`, { method: "PATCH", headers: A_ADMIN, body: JSON.stringify({ role: "admin" }) });

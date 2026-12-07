@@ -12,8 +12,10 @@ import {
   extractTitle,
   extractWikilinks,
   markdownToBlocks,
+  normalizeFolder,
   parseToonPayload,
   publicBlocks,
+  replaceCodeBlockText,
   sha256Hex,
   stripFrontmatter,
 } from "./lib/note-utils.js";
@@ -45,6 +47,8 @@ interface MemoRow {
   version: number;
   last_actor: string;
   status: string;
+  folder: string;
+  pinned: number;
   ingest_hash: string | null;
   deleted_at: string | null;
   created_at: string;
@@ -86,6 +90,13 @@ const AGENT_GUIDE = [
   "22. Trash: GET /api/v1/trash lists trashed notes; POST /api/v1/pages/:id/restore restores one; DELETE ?hard=true (admin) purges for good.",
   "23. History: GET /api/v1/pages/:id/history returns memo_snapshots newest first; restore a version with PUT /api/v1/pages/:id + expected_version.",
   "24. Comments: GET/POST /api/v1/pages/:id/comments (write+ to post; author = your token's agent id).",
+  "25. Folders: optional `folder` ('work/auction', no '..') on ingest/PUT/PATCH; GET /api/v1/folders lists them with note counts.",
+  "26. Organise: PATCH /api/v1/pages/:id sets folder/pinned/status; POST .../pin, .../unpin, .../archive, .../unarchive.",
+  "27. Scoped lists: GET /api/v1/query?status=normal|archived|all&folder=<path>&actor=<agent_id>; pinned notes sort first.",
+  "28. Activity: GET /api/v1/activity?limit=50 returns the recent edit/comment timeline (actor, action, memo, version).",
+  "29. Token expiry: POST /api/v1/tokens takes expires_in_days (0/null = never); an expired token answers 401 ERR|token_expired.",
+  "30. Block edits: PATCH replace covers headings/paragraphs/callouts/code (fence + language kept); table/list replaces answer 400 ERR|unsupported_block_edit — use PUT.",
+  "31. Attachments: DELETE /api/v1/files/<key> answers 409 ERR|file_in_use while a live note embeds it; ?force=true overrides. /import returns skipped_detail.",
 ].join("\n");
 
 function errText(code: string, status: 400 | 401 | 403 | 404 | 409 | 500) {
@@ -113,6 +124,8 @@ function batchChanges(entry: unknown): number {
  */
 const DEMO_PUBLIC_READ_PATHS: RegExp[] = [
   /^\/api(?:\/v1)?\/query$/,
+  /^\/api(?:\/v1)?\/folders$/,
+  /^\/api(?:\/v1)?\/activity$/,
   /^\/api(?:\/v1)?\/pages\/[^/]+$/,
   /^\/api(?:\/v1)?\/pages\/[^/]+\/history$/,
   /^\/api(?:\/v1)?\/pages\/[^/]+\/comments$/,
@@ -179,28 +192,113 @@ const MIME_BY_EXT: Record<string, string> = {
   zip: "application/zip",
 };
 
-/** Keep the stored key URL-safe: ASCII letters, digits, dot, dash, underscore. */
+/** Keep the stored key URL-safe while preserving the extension `mimeFromKey` needs. */
 function safeFilename(raw: string): string {
   const base = (raw.split(/[\\/]/).pop() ?? "").normalize("NFKC");
-  const cleaned = base.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+/, "").slice(-80);
-  return cleaned || "file";
+  // Split the extension first: sanitising the whole name would turn `보고서.pdf` into
+  // `_.pdf`, and a key without a known extension is served as application/octet-stream.
+  const dot = base.lastIndexOf(".");
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const rawExt = dot > 0 ? base.slice(dot + 1) : "";
+  const ext = rawExt.toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 10);
+  const cleaned =
+    stem
+      .replace(/[^A-Za-z0-9._-]+/g, "_")
+      .replace(/^[._]+/, "")
+      .slice(0, 80) || "file";
+  return ext ? `${cleaned}.${ext}` : cleaned;
 }
 
-/** Parse an opaque keyset cursor `"<updated_at>|<id>"`. Invalid cursors fall back to offset mode. */
-function parseCursor(raw: string): { updatedAt: string; id: string } | null {
+/** Escape `%`, `_` and `\` for a SQL `LIKE ... ESCAPE '\'` prefix match. */
+function escapeLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/**
+ * Parse an opaque keyset cursor. Current form is `"<pinned>|<updated_at>|<id>"`; the
+ * earlier two-part form `"<updated_at>|<id>"` still parses (pinned = 0) so an agent that
+ * stored a cursor before pinning existed keeps paging. Invalid cursors fall back to offset mode.
+ */
+function parseCursor(raw: string): { pinned: number; updatedAt: string; id: string } | null {
   if (!raw) return null;
-  const idx = raw.indexOf("|");
-  if (idx <= 0 || idx === raw.length - 1) return null;
-  const updatedAt = raw.slice(0, idx);
-  const id = raw.slice(idx + 1);
+  const parts = raw.split("|");
+  let pinned = 0;
+  let updatedAt = "";
+  let id = "";
+  if (parts.length === 3) {
+    if (!/^[01]$/.test(parts[0])) return null;
+    pinned = Number(parts[0]);
+    updatedAt = parts[1];
+    id = parts[2];
+  } else if (parts.length === 2) {
+    updatedAt = parts[0];
+    id = parts[1];
+  } else {
+    return null;
+  }
+  if (!updatedAt || !id || id.length > 200) return null;
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(updatedAt)) return null;
-  if (id.length > 200) return null;
-  return { updatedAt, id };
+  return { pinned, updatedAt, id };
 }
 
 function mimeFromKey(key: string): string {
   const ext = key.includes(".") ? key.slice(key.lastIndexOf(".") + 1).toLowerCase() : "";
   return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+/** The minimum a JSON body reader needs from a Hono context. */
+type JsonBodyContext = {
+  req: { header: (name: string) => string | undefined; text: () => Promise<string> };
+};
+
+/**
+ * Read a JSON body with the same 1 MiB ceiling `POST /ingest` enforces. The declared
+ * `Content-Length` is checked before the body is buffered, and the real byte length after
+ * (a chunked request may lie), so `PUT /pages/:id` can no longer be used to push a giant
+ * payload past the ingest guard.
+ */
+async function readJsonBody(
+  c: JsonBodyContext,
+  maxBytes: number,
+): Promise<{ tooLarge: boolean; value: unknown }> {
+  const declared = Number(c.req.header("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > maxBytes) return { tooLarge: true, value: null };
+  const raw = await c.req.text();
+  if (new TextEncoder().encode(raw).byteLength > maxBytes) return { tooLarge: true, value: null };
+  try {
+    return { tooLarge: false, value: JSON.parse(raw) };
+  } catch {
+    return { tooLarge: false, value: null };
+  }
+}
+
+const MEMO_STATUSES = new Set(["normal", "archived"]);
+
+type MemoMeta = { folder?: string; pinned?: boolean; status?: "normal" | "archived" };
+
+/** Validate the optional organisation fields shared by ingest, PUT and PATCH. */
+function parseMemoMeta(body: { folder?: unknown; pinned?: unknown; status?: unknown }):
+  | ({ ok: true } & MemoMeta)
+  | { ok: false; code: string } {
+  const out: MemoMeta = {};
+  if (body.folder !== undefined) {
+    if (typeof body.folder !== "string") return { ok: false, code: "invalid_folder" };
+    const folder = normalizeFolder(body.folder);
+    if (folder === null) return { ok: false, code: "invalid_folder" };
+    out.folder = folder;
+  }
+  if (body.pinned !== undefined) {
+    if (typeof body.pinned === "boolean") out.pinned = body.pinned;
+    else if (body.pinned === 0 || body.pinned === 1) out.pinned = body.pinned === 1;
+    else return { ok: false, code: "invalid_pinned" };
+  }
+  if (body.status !== undefined) {
+    if (typeof body.status !== "string" || !MEMO_STATUSES.has(body.status)) {
+      return { ok: false, code: "invalid_status" };
+    }
+    out.status = body.status as "normal" | "archived";
+  }
+  return { ok: true, ...out };
 }
 
 export function createSupernoteApp(deps: AppDeps) {
@@ -362,21 +460,50 @@ export function createSupernoteApp(deps: AppDeps) {
     const path = c.req.path;
     if (path.endsWith("/health") || path.endsWith("/openapi.json")) return;
     const auth = c.get("auth") as AuthIdentity | undefined;
-    if (!auth) return; // Never burn DB writes on unauthenticated / 401 requests
-    if (deps.readOnlyDemo) return;
-    const agentId = auth.agentId;
-    const cloned = c.res.clone();
-    const resText = await cloned.text().catch(() => "");
-    const resBytes = new TextEncoder().encode(resText).byteLength;
-    try {
-      await deps.storage.execute(
-        `INSERT INTO agent_api_stats (agent_id, endpoint, method, status, req_bytes, res_bytes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [agentId, path, c.req.method, c.res.status, reqBytes, resBytes, new Date().toISOString()],
-      );
-    } catch {
-      // telemetry must never break API responses
+    if (!auth) {
+      // Public reads (notably `GET /files/:key`) never call `authenticate` in their handler,
+      // so when a caller does present a token, resolve it here to bill the bytes to them.
+      const bearer = (c.req.header("authorization") ?? "").startsWith("Bearer ");
+      if (!bearer) return;
+      const authErr = await authenticate(c, false);
+      if (authErr) return;
     }
+    const identity = (c.get("auth") as AuthIdentity | undefined) ?? auth;
+    if (!identity) return;
+    if (deps.readOnlyDemo) return;
+    const agentId = identity.agentId;
+    let resBytes = 0;
+    if (path.includes("/files/")) {
+      // Attachment responses can be megabytes and are streamed: cloning them just to
+      // count bytes doubles the memory cost and delays the response. The header is enough.
+      resBytes = Number(c.res.headers.get("content-length") ?? 0) || 0;
+    } else {
+      const cloned = c.res.clone();
+      const resText = await cloned.text().catch(() => "");
+      resBytes = new TextEncoder().encode(resText).byteLength;
+    }
+    const record = (async () => {
+      try {
+        await deps.storage.execute(
+          `INSERT INTO agent_api_stats (agent_id, endpoint, method, status, req_bytes, res_bytes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [agentId, path, c.req.method, c.res.status, reqBytes, resBytes, new Date().toISOString()],
+        );
+      } catch {
+        // telemetry must never break API responses
+      }
+    })();
+    // On Workers, keep the response flusher from waiting on a stats row.
+    try {
+      const ctx = c.executionCtx;
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(record);
+        return;
+      }
+    } catch {
+      // Node has no execution context; fall through and await the write.
+    }
+    await record;
   });
 
   // Auth middleware for protected routes
@@ -415,12 +542,20 @@ export function createSupernoteApp(deps: AppDeps) {
       return null;
     }
     const hash = await sha256Hex(token);
-    const row = await deps.storage.first<{ agent_id: string; role: "read" | "write" | "admin" }>(
-      "SELECT agent_id, role FROM agent_tokens WHERE token_hash = ?",
+    const row = await deps.storage.first<{ agent_id: string; role: "read" | "write" | "admin"; expires_at: string | null }>(
+      "SELECT agent_id, role, expires_at FROM agent_tokens WHERE token_hash = ?",
       [hash],
     );
     if (!row) {
       return new Response("ERR|unauthorized", { status: 401 });
+    }
+    // An expired token is refused before any role check, with its own code so the caller
+    // knows to ask for a fresh one instead of hunting for a typo.
+    if (row.expires_at) {
+      const expiresAt = Date.parse(row.expires_at);
+      if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+        return new Response("ERR|token_expired", { status: 401 });
+      }
     }
     if (needWrite && row.role === "read") {
       return new Response("ERR|forbidden_read_only_token", { status: 403 });
@@ -498,16 +633,27 @@ export function createSupernoteApp(deps: AppDeps) {
     app.get(`${prefix}/tokens`, async (c) => {
       const adminErr = await requireAdmin(c);
       if (adminErr) return adminErr;
-      const rows = await deps.storage.query<{ id: string; agent_id: string; role: string; created_at: string }>(
-        "SELECT id, agent_id, role, created_at FROM agent_tokens ORDER BY created_at ASC, id ASC",
-      );
-      return c.json({ ok: true, total: rows.length, items: rows });
+      const rows = await deps.storage.query<{
+        id: string;
+        agent_id: string;
+        role: string;
+        created_at: string;
+        expires_at: string | null;
+      }>("SELECT id, agent_id, role, created_at, expires_at FROM agent_tokens ORDER BY created_at ASC, id ASC");
+      // `expired` is derived here so a manage-access list does not have to re-implement the
+      // clock comparison the auth path uses.
+      const now = Date.now();
+      const items = rows.map((row) => ({
+        ...row,
+        expired: row.expires_at ? Date.parse(row.expires_at) <= now : false,
+      }));
+      return c.json({ ok: true, total: items.length, items });
     });
 
     app.post(`${prefix}/tokens`, async (c) => {
       const adminErr = await requireAdmin(c);
       if (adminErr) return adminErr;
-      const body = (await c.req.json().catch(() => null)) as { agent_id?: unknown; role?: unknown } | null;
+      const body = (await c.req.json().catch(() => null)) as { agent_id?: unknown; role?: unknown; expires_in_days?: unknown } | null;
       const agentId = typeof body?.agent_id === "string" ? body.agent_id.trim() : "";
       const role = body?.role;
       if (!agentId || agentId.length > 64 || !AGENT_ID_RE.test(agentId)) {
@@ -515,6 +661,16 @@ export function createSupernoteApp(deps: AppDeps) {
       }
       if (typeof role !== "string" || !TOKEN_ROLES.has(role)) {
         return c.text(errText("invalid_role", 400).body, 400);
+      }
+      // `null` / `0` / omitted = never expires; anything else is a day count up to 10 years.
+      const rawExpiry = body?.expires_in_days;
+      let expiresAt: string | null = null;
+      if (rawExpiry !== undefined && rawExpiry !== null) {
+        const days = Number(rawExpiry);
+        if (!Number.isInteger(days) || days < 0 || days > 3650) {
+          return c.text(errText("invalid_expiry", 400).body, 400);
+        }
+        if (days > 0) expiresAt = new Date(Date.now() + days * 86_400_000).toISOString();
       }
       // `agent_tokens.agent_id` is UNIQUE: one live token per agent id. Rotating means
       // revoking the old token first, which never silently revives a leaked one.
@@ -525,13 +681,13 @@ export function createSupernoteApp(deps: AppDeps) {
       const id = crypto.randomUUID();
       try {
         await deps.storage.execute(
-          "INSERT INTO agent_tokens (id, agent_id, token_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
-          [id, agentId, tokenHash, role, new Date().toISOString()],
+          "INSERT INTO agent_tokens (id, agent_id, token_hash, role, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+          [id, agentId, tokenHash, role, new Date().toISOString(), expiresAt],
         );
       } catch {
         return c.text(errText("agent_exists", 409).body, 409);
       }
-      return c.json({ ok: true, id, agent_id: agentId, role, token }, 201);
+      return c.json({ ok: true, id, agent_id: agentId, role, expires_at: expiresAt, token }, 201);
     });
 
     app.patch(`${prefix}/tokens/:id`, async (c) => {
@@ -595,6 +751,108 @@ export function createSupernoteApp(deps: AppDeps) {
       return c.json({ ok: true, total: rows.length, items: rows });
     });
 
+    // 2c.2 Folders — distinct folder paths with live-note counts (read+; public in the demo).
+    app.get(`${prefix}/folders`, async (c) => {
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      const rows = await deps.storage.query<{ folder: string; count: number; archived: number; updated_at: string }>(
+        `SELECT folder,
+                SUM(CASE WHEN status = 'normal' THEN 1 ELSE 0 END) AS count,
+                SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archived,
+                MAX(updated_at) AS updated_at
+           FROM memos
+          WHERE status IN ('normal', 'archived')
+          GROUP BY folder
+          ORDER BY folder ASC`,
+      );
+      const items = rows.map((row) => ({
+        folder: row.folder ?? "",
+        count: Number(row.count ?? 0),
+        archived: Number(row.archived ?? 0),
+        updated_at: row.updated_at,
+      }));
+      // `paths` is the flattened tree the sidebar walks: every ancestor of a used folder
+      // appears once, so `work/auction` also creates `work` even when no note sits there.
+      const seen = new Set<string>();
+      for (const item of items) {
+        if (!item.folder) {
+          // Root-level notes still need the root node in the tree.
+          seen.add("");
+          continue;
+        }
+        const segments = item.folder.split("/");
+        for (let i = 1; i <= segments.length; i++) seen.add(segments.slice(0, i).join("/"));
+      }
+      return c.json({ ok: true, total: items.length, paths: [...seen].sort(), items });
+    });
+
+    // 2c.3 Activity — the recent edit/comment timeline across live notes (read+; demo-public).
+    app.get(`${prefix}/activity`, async (c) => {
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 200);
+      const memoFilter = (c.req.query("memo_id") ?? "").trim();
+      const actorFilter = (c.req.query("actor") ?? "").trim();
+      const memoClause = memoFilter ? " AND s.memo_id = ?" : "";
+      const actorClause = actorFilter ? " AND s.actor = ?" : "";
+      const params = [...(memoFilter ? [memoFilter] : []), ...(actorFilter ? [actorFilter] : [])];
+      const snapshots = await deps.storage.query<{
+        id: string;
+        memo_id: string;
+        version: number;
+        reason: string;
+        actor: string;
+        created_at: string;
+        title: string;
+      }>(
+        `SELECT s.id, s.memo_id, s.version, s.reason, s.actor, s.created_at, m.title
+           FROM memo_snapshots s JOIN memos m ON m.id = s.memo_id
+          WHERE m.status != 'trashed'${memoClause}${actorClause}
+          ORDER BY s.created_at DESC, s.id DESC LIMIT ?`,
+        [...params, limit],
+      );
+      const commentClause = memoFilter ? " AND c.memo_id = ?" : "";
+      const commentActorClause = actorFilter ? " AND c.author = ?" : "";
+      const comments = await deps.storage.query<{
+        id: string;
+        memo_id: string;
+        actor: string;
+        created_at: string;
+        title: string;
+        snippet: string;
+      }>(
+        `SELECT c.id, c.memo_id, c.author AS actor, c.created_at, m.title, substr(c.content, 1, 140) AS snippet
+           FROM comments c JOIN memos m ON m.id = c.memo_id
+          WHERE m.status != 'trashed'${commentClause}${commentActorClause}
+          ORDER BY c.created_at DESC, c.id DESC LIMIT ?`,
+        [...params, limit],
+      );
+      const timeline = [
+        ...snapshots.map((row) => ({
+          id: row.id,
+          actor: row.actor,
+          action: row.reason,
+          memo_id: row.memo_id,
+          title: row.title,
+          version: row.version,
+          created_at: row.created_at,
+        })),
+        ...comments.map((row) => ({
+          id: row.id,
+          actor: row.actor,
+          action: "comment",
+          memo_id: row.memo_id,
+          title: row.title,
+          version: null,
+          created_at: row.created_at,
+          snippet: row.snippet,
+        })),
+      ]
+        .sort((a, b) => (a.created_at === b.created_at ? (a.id < b.id ? 1 : -1) : a.created_at < b.created_at ? 1 : -1))
+        .slice(0, limit);
+      return c.json({ ok: true, limit, total: timeline.length, items: timeline });
+    });
+
     // 2d. Version history — read+ (public in READ_ONLY_DEMO for a live note).
     app.get(`${prefix}/pages/:id/history`, async (c) => {
       const authErr = await authenticate(c, false);
@@ -603,6 +861,14 @@ export function createSupernoteApp(deps: AppDeps) {
       const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
       if (!row) return c.text(errText("page_not_found", 404).body, 404);
       const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 200);
+      // A public demo should not hand an anonymous visitor text that was deliberately
+      // deleted from the current note: snapshot metadata stays, the old body does not.
+      const presented = (c.req.header("authorization") ?? "").startsWith("Bearer ");
+      // The public demo token is published in the bundle, so it is anonymous in effect: a
+      // visitor holding it must not read text the owner removed. Only a real read+ identity
+      // (an owner's own token) sees snapshot bodies.
+      const demoVisitor = c.get("auth").agentId === "demo-visitor";
+      const redact = Boolean(deps.readOnlyDemo) && (!presented || demoVisitor);
       const [countRows, items] = (await deps.storage.batch([
         { sql: "SELECT COUNT(*) AS c FROM memo_snapshots WHERE memo_id = ?", params: [id] },
         {
@@ -611,13 +877,24 @@ export function createSupernoteApp(deps: AppDeps) {
           params: [id, limit],
         },
       ])) as [Array<{ c: number }>, Array<Record<string, unknown>>];
+      const rows = redact
+        ? items.map((item) => ({
+            id: item.id,
+            version: item.version,
+            reason: item.reason,
+            actor: item.actor,
+            created_at: item.created_at,
+            redacted: true,
+          }))
+        : items;
       return c.json({
         ok: true,
         id,
         current: { version: row.version, title: row.title, updated_at: row.updated_at, last_actor: row.last_actor },
         total: countRows[0]?.c ?? items.length,
         limit,
-        items,
+        ...(redact ? { redacted: true } : {}),
+        items: rows,
       });
     });
 
@@ -685,7 +962,12 @@ export function createSupernoteApp(deps: AppDeps) {
       if (file.size > MAX_UPLOAD_BYTES) return c.text("ERR|file_too_large", 413);
       const filename = safeFilename(file.name || "file");
       const key = `${crypto.randomUUID()}-${filename}`;
-      const contentType = file.type && file.type.length < 200 ? file.type : mimeFromKey(filename);
+      // A multipart part often arrives as `application/octet-stream` even for a `.pdf`;
+      // trust the extension we preserved over that placeholder so the file is served right.
+      const guessed = mimeFromKey(filename);
+      const declaredType =
+        file.type && file.type.length < 200 && file.type !== "application/octet-stream" ? file.type : "";
+      const contentType = declaredType || guessed;
       await deps.blob.put(key, await file.arrayBuffer(), contentType);
       return c.json(
         {
@@ -728,6 +1010,15 @@ export function createSupernoteApp(deps: AppDeps) {
       if (!deps.blob) return c.text("ERR|blob_not_configured", 501);
       const obj = await deps.blob.get(key);
       if (!obj) return c.text("ERR|file_not_found", 404);
+      // A live note that still embeds this file would render a broken image after the
+      // delete. Refuse unless the caller insists with `?force=true`.
+      if (c.req.query("force") !== "true") {
+        const refs = await deps.storage.first<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM memos WHERE status != 'trashed' AND instr(content, ?) > 0",
+          [`/files/${key}`],
+        );
+        if ((refs?.c ?? 0) > 0) return c.text("ERR|file_in_use", 409);
+      }
       await deps.blob.delete(key);
       return c.json({ ok: true, key, deleted: 1 });
     });
@@ -751,6 +1042,7 @@ export function createSupernoteApp(deps: AppDeps) {
       }
       let content = "";
       let explicitTags: string[] = [];
+      let meta: MemoMeta = {};
       const actor = auth.agentId; // Always token-derived; never allow TOON/body actor spoofing
 
       const ct = c.req.header("content-type") ?? "";
@@ -763,6 +1055,9 @@ export function createSupernoteApp(deps: AppDeps) {
           if (body.tags !== undefined && (!Array.isArray(body.tags) || !body.tags.every((t) => typeof t === "string"))) {
             return c.text(errText("invalid_tags", 400).body, 400);
           }
+          const validatedMeta = parseMemoMeta(body);
+          if (!validatedMeta.ok) return c.text(errText(validatedMeta.code, 400).body, 400);
+          meta = { folder: validatedMeta.folder, pinned: validatedMeta.pinned, status: validatedMeta.status };
           explicitTags = (body.tags as string[] | undefined) ?? [];
           if (body.toon !== undefined) {
             if (typeof body.toon !== "string") return c.text(errText("invalid_ingest_payload", 400).body, 400);
@@ -829,9 +1124,23 @@ export function createSupernoteApp(deps: AppDeps) {
 
       try {
         await deps.storage.execute(
-          `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'normal', ?, ?, ?)`,
-          [id, cleanContent, title, summaryL0, JSON.stringify(headings), JSON.stringify(tags), actor, ingestHash, now, now],
+          `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at, folder, pinned)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            id,
+            cleanContent,
+            title,
+            summaryL0,
+            JSON.stringify(headings),
+            JSON.stringify(tags),
+            actor,
+            meta.status ?? "normal",
+            ingestHash,
+            now,
+            now,
+            meta.folder ?? "",
+            meta.pinned ? 1 : 0,
+          ],
         );
       } catch {
         const race = await deps.storage.first<{ id: string; version: number }>(
@@ -851,7 +1160,7 @@ export function createSupernoteApp(deps: AppDeps) {
       return c.json({ ok: true, id, version: 1, dedup: 0 }, 201);
     });
 
-    // 4. Query (FTS5 -> Vector -> AI synonym OR fallback)
+    // 4. Query (FTS5 -> Vector -> AI synonym), scoped by status / folder / actor
     app.get(`${prefix}/query`, async (c) => {
       const authErr = await authenticate(c, false);
       if (authErr) return authErr;
@@ -860,6 +1169,41 @@ export function createSupernoteApp(deps: AppDeps) {
       const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 10) || 10, 1), 50);
       const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
       const format = (c.req.query("format") ?? "json").toLowerCase();
+
+      // `status` defaults to live notes; `archived` opens the archive and `all` covers both
+      // (trash stays behind GET /trash so a deleted note never leaks into a public list).
+      const statusRaw = (c.req.query("status") ?? "normal").trim().toLowerCase();
+      if (statusRaw !== "normal" && statusRaw !== "archived" && statusRaw !== "all") {
+        return c.text(errText("invalid_status", 400).body, 400);
+      }
+      const filters: string[] = [];
+      const filterParams: Array<string | number | null> = [];
+      if (statusRaw === "all") filters.push("m.status IN ('normal', 'archived')");
+      else {
+        filters.push("m.status = ?");
+        filterParams.push(statusRaw);
+      }
+
+      const folderQuery = c.req.query("folder");
+      if (folderQuery !== undefined) {
+        const folder = normalizeFolder(folderQuery);
+        if (folder === null) return c.text(errText("invalid_folder", 400).body, 400);
+        if (folder === "") filters.push("m.folder = ''");
+        else {
+          // Exact folder or any descendant: `work` also lists `work/auction`.
+          filters.push("(m.folder = ? OR m.folder LIKE ? ESCAPE '\\')");
+          filterParams.push(folder, `${escapeLike(folder)}/%`);
+        }
+      }
+
+      const actorQuery = (c.req.query("actor") ?? "").trim();
+      if (actorQuery) {
+        if (actorQuery.length > 64) return c.text(errText("invalid_actor", 400).body, 400);
+        filters.push("m.last_actor = ?");
+        filterParams.push(actorQuery);
+      }
+      const scopeWhere = filters.join(" AND ");
+
       const cleanCell = (v: unknown) => String(v ?? "").replace(/[\r\n|]+/g, " ").trim();
       const toToon = (mode: string, total: number, echoOffset: number, rows: Array<Record<string, unknown>>) => {
         const header = `OK|mode=${mode}|total=${total}|limit=${limit}|offset=${echoOffset}`;
@@ -867,24 +1211,31 @@ export function createSupernoteApp(deps: AppDeps) {
       };
 
       if (!q) {
-        // P1-5 keyset cursor `"<updated_at>|<id>"`; plain `offset` stays backwards-compatible.
+        // P1-5 keyset cursor; pinned notes come first, then newest-updated.
         const cursor = parseCursor((c.req.query("cursor") ?? "").trim());
         const echoOffset = cursor ? 0 : offset;
         const listSql = cursor
-          ? "SELECT id, title, summary_l0, tags_json, version, last_actor, updated_at FROM memos WHERE status = 'normal' AND (updated_at < ? OR (updated_at = ? AND id < ?)) ORDER BY updated_at DESC, id DESC LIMIT ?"
-          : "SELECT id, title, summary_l0, tags_json, version, last_actor, updated_at FROM memos WHERE status = 'normal' ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?";
+          ? `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
+               FROM memos m
+              WHERE ${scopeWhere}
+                AND (m.pinned < ? OR (m.pinned = ? AND (m.updated_at < ? OR (m.updated_at = ? AND m.id < ?))))
+              ORDER BY m.pinned DESC, m.updated_at DESC, m.id DESC LIMIT ?`
+          : `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
+               FROM memos m
+              WHERE ${scopeWhere}
+              ORDER BY m.pinned DESC, m.updated_at DESC, m.id DESC LIMIT ? OFFSET ?`;
         const listParams = cursor
-          ? [cursor.updatedAt, cursor.updatedAt, cursor.id, limit + 1]
-          : [limit + 1, offset];
+          ? [...filterParams, cursor.pinned, cursor.pinned, cursor.updatedAt, cursor.updatedAt, cursor.id, limit + 1]
+          : [...filterParams, limit + 1, offset];
         const [cntRows, fetched] = (await deps.storage.batch([
-          { sql: "SELECT COUNT(*) AS cnt FROM memos WHERE status = 'normal'", params: [] },
+          { sql: `SELECT COUNT(*) AS cnt FROM memos m WHERE ${scopeWhere}`, params: filterParams },
           { sql: listSql, params: listParams },
         ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
         const total = cntRows[0]?.cnt ?? 0;
         const hasMore = fetched.length > limit;
         const items = hasMore ? fetched.slice(0, limit) : fetched;
         const last = items[items.length - 1];
-        const next_cursor = hasMore && last ? `${String(last.updated_at)}|${String(last.id)}` : null;
+        const next_cursor = hasMore && last ? `${Number(last.pinned ?? 0)}|${String(last.updated_at)}|${String(last.id)}` : null;
         if (format === "toon") {
           return c.body(toToon("list", total, echoOffset, items), 200, { "Content-Type": "text/plain; charset=utf-8" });
         }
@@ -911,17 +1262,17 @@ export function createSupernoteApp(deps: AppDeps) {
               sql: `SELECT COUNT(*) AS cnt
                     FROM memos_fts f
                     JOIN memos m ON m.id = f.memo_id
-                    WHERE memos_fts MATCH ? AND m.status = 'normal'`,
-              params: [ftsExpr],
+                    WHERE memos_fts MATCH ? AND ${scopeWhere}`,
+              params: [ftsExpr, ...filterParams],
             },
             {
-              sql: `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at
+              sql: `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
                     FROM memos_fts f
                     JOIN memos m ON m.id = f.memo_id
-                    WHERE memos_fts MATCH ? AND m.status = 'normal'
-                    ORDER BY bm25(memos_fts)
+                    WHERE memos_fts MATCH ? AND ${scopeWhere}
+                    ORDER BY m.pinned DESC, bm25(memos_fts)
                     LIMIT ? OFFSET ?`,
-              params: [ftsExpr, limit, offset],
+              params: [ftsExpr, ...filterParams, limit, offset],
             },
           ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
           const ftsTotal = countRows[0]?.cnt ?? 0;
@@ -939,13 +1290,15 @@ export function createSupernoteApp(deps: AppDeps) {
 
       // LIKE fallback stays unfiltered only while nothing matched at all.
       if (total === 0 && tokens.length > 0) {
-        const where = tokens.map(() => "(instr(lower(content), lower(?)) > 0 OR instr(lower(title), lower(?)) > 0)").join(" AND ");
+        const where = tokens.map(() => "(instr(lower(m.content), lower(?)) > 0 OR instr(lower(m.title), lower(?)) > 0)").join(" AND ");
         const params = tokens.flatMap((t) => [t, t]);
         const [cntRows, listRows] = (await deps.storage.batch([
-          { sql: `SELECT COUNT(*) AS cnt FROM memos WHERE status = 'normal' AND ${where}`, params },
+          { sql: `SELECT COUNT(*) AS cnt FROM memos m WHERE ${scopeWhere} AND ${where}`, params: [...filterParams, ...params] },
           {
-            sql: `SELECT id, title, summary_l0, tags_json, version, last_actor, updated_at FROM memos WHERE status = 'normal' AND ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-            params: [...params, limit, offset],
+            sql: `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
+                  FROM memos m WHERE ${scopeWhere} AND ${where}
+                  ORDER BY m.pinned DESC, m.updated_at DESC LIMIT ? OFFSET ?`,
+            params: [...filterParams, ...params, limit, offset],
           },
         ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
         items = listRows;
@@ -964,8 +1317,9 @@ export function createSupernoteApp(deps: AppDeps) {
           const ids = ranked.map((m) => m.id);
           const ph = ids.map(() => "?").join(",");
           const rows = await deps.storage.query<Record<string, unknown>>(
-            `SELECT id, title, summary_l0, tags_json, version, last_actor, updated_at FROM memos WHERE status = 'normal' AND id IN (${ph})`,
-            ids,
+            `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
+               FROM memos m WHERE ${scopeWhere} AND m.id IN (${ph})`,
+            [...filterParams, ...ids],
           );
           // `IN (...)` rows come back in table order: re-apply score order, then page.
           const byId = new Map(rows.map((row) => [String(row.id), row]));
@@ -987,13 +1341,15 @@ export function createSupernoteApp(deps: AppDeps) {
         expansionInfo = { source: expansion.source, used_today: expansion.used_today, daily_cap: expansion.daily_cap };
         const synonyms = expansion.keywords;
         if (synonyms.length > 0) {
-          const where = synonyms.map(() => "(instr(lower(content), lower(?)) > 0 OR instr(lower(title), lower(?)) > 0)").join(" OR ");
+          const where = synonyms.map(() => "(instr(lower(m.content), lower(?)) > 0 OR instr(lower(m.title), lower(?)) > 0)").join(" OR ");
           const params = synonyms.flatMap((s) => [s, s]);
           const [countRows, rows] = (await deps.storage.batch([
-            { sql: `SELECT COUNT(*) AS cnt FROM memos WHERE status = 'normal' AND (${where})`, params },
+            { sql: `SELECT COUNT(*) AS cnt FROM memos m WHERE ${scopeWhere} AND (${where})`, params: [...filterParams, ...params] },
             {
-              sql: `SELECT id, title, summary_l0, tags_json, version, last_actor, updated_at FROM memos WHERE status = 'normal' AND (${where}) ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-              params: [...params, limit, offset],
+              sql: `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
+                    FROM memos m WHERE ${scopeWhere} AND (${where})
+                    ORDER BY m.pinned DESC, m.updated_at DESC LIMIT ? OFFSET ?`,
+              params: [...filterParams, ...params, limit, offset],
             },
           ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
           total = countRows[0]?.cnt ?? 0;
@@ -1104,6 +1460,9 @@ export function createSupernoteApp(deps: AppDeps) {
         version: row.version,
         last_actor: row.last_actor,
         status: row.status,
+        folder: row.folder ?? "",
+        pinned: Boolean(row.pinned),
+        created_at: row.created_at,
         updated_at: row.updated_at,
       };
       if (include === "content_md" || include === "all") res.content_md = row.content;
@@ -1124,10 +1483,15 @@ export function createSupernoteApp(deps: AppDeps) {
       const body = (await c.req.json().catch(() => null)) as {
         expected_version?: number;
         ops?: Array<{ op: "replace" | "insert" | "delete"; target: string; position?: "before" | "after"; text?: string }>;
+        folder?: unknown;
+        pinned?: unknown;
+        status?: unknown;
       } | null;
       if (!body || typeof body.expected_version !== "number" || !Array.isArray(body.ops)) {
         return c.text(errText("invalid_patch_payload", 400).body, 400);
       }
+      const meta = parseMemoMeta(body);
+      if (!meta.ok) return c.text(errText(meta.code, 400).body, 400);
       // An empty op list or an unknown op used to bump the version with no visible change.
       const PATCH_OPS = new Set(["replace", "insert", "delete"]);
       if (body.ops.length === 0 || !body.ops.every((op) => op && typeof op.op === "string" && PATCH_OPS.has(op.op))) {
@@ -1142,8 +1506,20 @@ export function createSupernoteApp(deps: AppDeps) {
         const idx = blocks.findIndex((b) => b.id === op.target);
         if (idx === -1) return c.text(errText("invalid_target", 400).body, 400);
         if (op.op === "replace") {
-          // Drop `raw` so the edited text is re-rendered; keep `sep` so spacing survives.
-          blocks[idx] = { ...blocks[idx], text: op.text ?? "", raw: undefined };
+          // Headings, paragraphs, callouts and code can be replaced textually. A table or a
+          // nested list has no single-safe text form, so editing one must go through PUT
+          // (a replace there would silently flatten the structure).
+          const current = blocks[idx];
+          if (current.type === "table" || current.type === "list") {
+            return c.text(errText("unsupported_block_edit", 400).body, 400);
+          }
+          if (current.type === "code") {
+            // Keep the fence and language: the raw source held them.
+            blocks[idx] = { ...current, text: replaceCodeBlockText(current.raw, op.text ?? ""), raw: undefined };
+          } else {
+            // Drop `raw` so the edited text is re-rendered; keep `sep` so spacing survives.
+            blocks[idx] = { ...current, text: op.text ?? "", raw: undefined };
+          }
         } else if (op.op === "delete") {
           blocks.splice(idx, 1);
         } else if (op.op === "insert") {
@@ -1178,7 +1554,7 @@ export function createSupernoteApp(deps: AppDeps) {
       // the guarded UPDATE applied, so a failed write can never leave a stray snapshot behind.
       const patchRes = await deps.storage.batch([
         {
-          sql: `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?
+          sql: `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?, folder = ?, pinned = ?, status = ?
                 WHERE id = ? AND version = ? AND status != 'trashed'`,
           params: [
             nextContent,
@@ -1190,6 +1566,9 @@ export function createSupernoteApp(deps: AppDeps) {
             auth.agentId,
             now,
             nextHash,
+            meta.folder ?? (row.folder ?? ""),
+            meta.pinned === undefined ? Number(row.pinned ?? 0) : meta.pinned ? 1 : 0,
+            meta.status ?? (row.status === "archived" ? "archived" : "normal"),
             id,
             body.expected_version,
           ],
@@ -1222,16 +1601,23 @@ export function createSupernoteApp(deps: AppDeps) {
       const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
       if (!row) return c.text(errText("page_not_found", 404).body, 404);
 
-      const body = (await c.req.json().catch(() => null)) as {
-        expected_version?: number;
+      const body = await readJsonBody(c, MAX_INGEST_BYTES);
+      if (body.tooLarge) return c.text("ERR|payload_too_large", 413);
+      const parsedBody = body.value as {
+        expected_version?: unknown;
         content?: unknown;
         content_md?: unknown;
+        folder?: unknown;
+        pinned?: unknown;
+        status?: unknown;
       } | null;
-      const raw = body?.content_md ?? body?.content;
-      if (!body || typeof body.expected_version !== "number" || typeof raw !== "string" || !raw.trim()) {
+      const raw = parsedBody?.content_md ?? parsedBody?.content;
+      if (!parsedBody || typeof parsedBody.expected_version !== "number" || typeof raw !== "string" || !raw.trim()) {
         return c.text(errText("invalid_patch_payload", 400).body, 400);
       }
-      if (body.expected_version !== row.version) {
+      const meta = parseMemoMeta(parsedBody);
+      if (!meta.ok) return c.text(errText(meta.code, 400).body, 400);
+      if (parsedBody.expected_version !== row.version) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
 
@@ -1241,11 +1627,14 @@ export function createSupernoteApp(deps: AppDeps) {
       const now = new Date().toISOString();
       const nextTags = computeTags(row.tags_json, row.content, nextContent);
       const nextHash = await resolveIngestHash(id, nextContent);
+      const nextFolder = meta.folder ?? (row.folder ?? "");
+      const nextPinned = meta.pinned === undefined ? Number(row.pinned ?? 0) : meta.pinned ? 1 : 0;
+      const nextStatus = meta.status ?? (row.status === "archived" ? "archived" : "normal");
 
       // See PATCH above: the optimistic lock and its history snapshot commit together.
       const putRes = await deps.storage.batch([
         {
-          sql: `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?
+          sql: `UPDATE memos SET content = ?, title = ?, summary_l0 = ?, headings_json = ?, tags_json = ?, version = ?, last_actor = ?, updated_at = ?, ingest_hash = ?, folder = ?, pinned = ?, status = ?
                 WHERE id = ? AND version = ? AND status != 'trashed'`,
           params: [
             nextContent,
@@ -1257,8 +1646,11 @@ export function createSupernoteApp(deps: AppDeps) {
             auth.agentId,
             now,
             nextHash,
+            nextFolder,
+            nextPinned,
+            nextStatus,
             id,
-            body.expected_version,
+            parsedBody.expected_version,
           ],
         },
         {
@@ -1277,8 +1669,87 @@ export function createSupernoteApp(deps: AppDeps) {
         await deps.vector.upsert(id, `${extractTitle(nextContent)}\n${nextContent}`, { status: "normal" }).catch(() => {});
       }
 
-      return c.json({ ok: true, id, version: nextVersion });
+      return c.json({ ok: true, id, version: nextVersion, folder: nextFolder, pinned: Boolean(nextPinned), status: nextStatus });
     });
+
+    // 6c. Organise a note without editing its body: folder, pin, archive.
+    const applyMemoFlags = async (
+      id: string,
+      auth: AuthIdentity,
+      current: MemoRow,
+      patch: { pinned?: boolean; status?: "normal" | "archived" },
+    ): Promise<
+      | { ok: true; id: string; pinned: boolean; status: string; version: number; updated_at: string }
+      | { ok: false }
+    > => {
+      const pinned = patch.pinned === undefined ? Number(current.pinned ?? 0) : patch.pinned ? 1 : 0;
+      const status = patch.status ?? (current.status === "archived" ? "archived" : "normal");
+      const now = new Date().toISOString();
+      const res = await deps.storage.execute(
+        "UPDATE memos SET pinned = ?, status = ?, last_actor = ?, updated_at = ? WHERE id = ? AND version = ?",
+        [pinned, status, auth.agentId, now, id, current.version],
+      );
+      if (res.changes === 0) return { ok: false };
+      return { ok: true, id, pinned: Boolean(pinned), status, version: current.version, updated_at: now };
+    };
+
+    app.patch(`${prefix}/pages/:id`, async (c) => {
+      const authErr = await authenticate(c, true);
+      if (authErr) return authErr;
+      const id = c.req.param("id");
+      const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
+      if (!row) return c.text(errText("page_not_found", 404).body, 404);
+      const read = await readJsonBody(c, MAX_INGEST_BYTES);
+      if (read.tooLarge) return c.text("ERR|payload_too_large", 413);
+      const body = (read.value ?? {}) as { folder?: unknown; pinned?: unknown; status?: unknown; expected_version?: unknown };
+      const meta = parseMemoMeta(body);
+      if (!meta.ok) return c.text(errText(meta.code, 400).body, 400);
+      if (meta.folder === undefined && meta.pinned === undefined && meta.status === undefined) {
+        return c.text(errText("invalid_patch_payload", 400).body, 400);
+      }
+      if (body.expected_version !== undefined) {
+        if (typeof body.expected_version !== "number") return c.text(errText("invalid_patch_payload", 400).body, 400);
+        if (body.expected_version !== row.version) return c.text(errText("version_conflict", 409).body, 409);
+      }
+      const now = new Date().toISOString();
+      const folder = meta.folder ?? (row.folder ?? "");
+      const pinned = meta.pinned === undefined ? Number(row.pinned ?? 0) : meta.pinned ? 1 : 0;
+      const status = meta.status ?? (row.status === "archived" ? "archived" : "normal");
+      const res = await deps.storage.execute(
+        "UPDATE memos SET folder = ?, pinned = ?, status = ?, last_actor = ?, updated_at = ? WHERE id = ? AND version = ?",
+        [folder, pinned, status, c.get("auth").agentId, now, id, row.version],
+      );
+      if (res.changes === 0) return c.text(errText("version_conflict", 409).body, 409);
+      return c.json({
+        ok: true,
+        id,
+        version: row.version,
+        folder: meta.folder === undefined ? undefined : folder,
+        pinned: Boolean(pinned),
+        status,
+        updated_at: now,
+      });
+    });
+
+    // Pin / archive shortcuts: POST with no body (the note id decides the target state).
+    const flagRoutes: Array<{ suffix: string; patch: { pinned?: boolean; status?: "normal" | "archived" } }> = [
+      { suffix: ":id/pin", patch: { pinned: true } },
+      { suffix: ":id/unpin", patch: { pinned: false } },
+      { suffix: ":id/archive", patch: { status: "archived" } },
+      { suffix: ":id/unarchive", patch: { status: "normal" } },
+    ];
+    for (const route of flagRoutes) {
+      app.post(`${prefix}/pages/${route.suffix}`, async (c) => {
+        const authErr = await authenticate(c, true);
+        if (authErr) return authErr;
+        const id = c.req.param("id") ?? "";
+        const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
+        if (!row) return c.text(errText("page_not_found", 404).body, 404);
+        const out = await applyMemoFlags(id, c.get("auth"), row, route.patch);
+        if (!out.ok) return c.text(errText("version_conflict", 409).body, 409);
+        return c.json(out);
+      });
+    }
 
     // 7. Soft Delete (hard=true allowed only for owner/admin) & Restore
     app.delete(`${prefix}/pages/:id`, async (c) => {
@@ -1487,6 +1958,9 @@ export function createSupernoteApp(deps: AppDeps) {
           path: string;
           content: string;
           tags?: string[];
+          folder?: string;
+          pinned?: boolean;
+          status?: string;
           created_at?: string;
           updated_at?: string;
           last_actor?: string;
@@ -1521,6 +1995,7 @@ export function createSupernoteApp(deps: AppDeps) {
       let imported = 0;
       let skipped = 0;
       let restored = 0;
+      const skippedDetail: Array<{ path: string; reason: string }> = [];
       const wikilinkSources: Array<{ id: string; markdown: string }> = [];
       const vectorTargets: Array<{ id: string; title: string; body: string }> = [];
       const now = new Date().toISOString();
@@ -1528,12 +2003,16 @@ export function createSupernoteApp(deps: AppDeps) {
       const enc = new TextEncoder();
       const validated: Array<{
         id: string;
+        path: string;
         clean: string;
         hash: string;
         tags: string[];
         createdAt: string;
         updatedAt: string;
         actor: string;
+        folder: string;
+        pinned: number;
+        status: string;
         comments: Array<{ id: string; content: string; author: string; created_at: string; updated_at: string }>;
       }> = [];
       for (const f of body.files) {
@@ -1547,6 +2026,7 @@ export function createSupernoteApp(deps: AppDeps) {
         // Obsidian ZIP must not turn the manifest into a memo.
         if (f.path.startsWith("_braidlog/")) {
           skipped++;
+          skippedDetail.push({ path: f.path, reason: "export_metadata" });
           continue;
         }
         const fileBytes = enc.encode(f.content).byteLength;
@@ -1564,6 +2044,7 @@ export function createSupernoteApp(deps: AppDeps) {
         const clean = stripFrontmatter(f.content);
         if (!clean) {
           skipped++;
+          skippedDetail.push({ path: f.path, reason: "empty_content" });
           continue;
         }
         const preserveMeta = auth.role === "admin";
@@ -1594,14 +2075,26 @@ export function createSupernoteApp(deps: AppDeps) {
                 updated_at: typeof cm.updated_at === "string" && cm.updated_at ? cm.updated_at : now,
               }))
           : [];
+        // A note inside a ZIP folder (`work/auction/x.md`) keeps that folder; an admin
+        // re-importing our own manifest also restores an explicit folder, pin and status.
+        const meta = preserveMeta ? parseMemoMeta({ folder: f.folder, pinned: f.pinned, status: f.status }) : null;
+        const metaOk = meta && meta.ok ? meta : null;
+        const pathFolder = normalizeFolder(f.path.replace(/\\/g, "/").split("/").slice(0, -1).join("/"));
+        const folder = metaOk && metaOk.folder !== undefined ? metaOk.folder : pathFolder ?? "";
+        const pinned = metaOk && metaOk.pinned ? 1 : 0;
+        const status = metaOk && metaOk.status ? metaOk.status : "normal";
         validated.push({
           id: preserveMeta && typeof f.id === "string" && f.id ? f.id : crypto.randomUUID(),
+          path: f.path,
           clean,
           hash: await sha256Hex(clean),
           tags,
           createdAt: preserveMeta && typeof f.created_at === "string" && f.created_at ? f.created_at : now,
           updatedAt: preserveMeta && typeof f.updated_at === "string" && f.updated_at ? f.updated_at : now,
           actor: preserveMeta && typeof f.last_actor === "string" && f.last_actor ? f.last_actor : auth.agentId,
+          folder,
+          pinned,
+          status,
           comments,
         });
       }
@@ -1622,13 +2115,14 @@ export function createSupernoteApp(deps: AppDeps) {
             vectorTargets.push({ id: exists.id, title: extractTitle(item.clean), body: item.clean });
           } else {
             skipped++;
+            skippedDetail.push({ path: item.path, reason: "duplicate" });
           }
           continue;
         }
         try {
           await deps.storage.execute(
-            `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'normal', ?, ?, ?)`,
+            `INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, ingest_hash, created_at, updated_at, folder, pinned)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
             [
               item.id,
               item.clean,
@@ -1637,14 +2131,18 @@ export function createSupernoteApp(deps: AppDeps) {
               JSON.stringify(extractHeadingsL1(item.clean)),
               JSON.stringify(item.tags),
               item.actor,
+              item.status,
               item.hash,
               item.createdAt,
               item.updatedAt,
+              item.folder,
+              item.pinned,
             ],
           );
         } catch {
           // K5: a UNIQUE/constraint race skips this file instead of failing the whole batch.
           skipped++;
+          skippedDetail.push({ path: item.path, reason: "insert_failed" });
           continue;
         }
         for (const cm of item.comments) {
@@ -1689,7 +2187,15 @@ export function createSupernoteApp(deps: AppDeps) {
           edgesImported++;
         }
       }
-      return c.json({ ok: true, imported, skipped, restored, edges_imported: edgesImported, wikilink_edges: wikilinksMatched });
+      return c.json({
+        ok: true,
+        imported,
+        skipped,
+        skipped_detail: skippedDetail,
+        restored,
+        edges_imported: edgesImported,
+        wikilink_edges: wikilinksMatched,
+      });
     });
 
     // 12. Obsidian ZIP Export
@@ -1697,7 +2203,7 @@ export function createSupernoteApp(deps: AppDeps) {
       const authErr = await authenticate(c, false);
       if (authErr) return authErr;
       const rows = await deps.storage.query<MemoRow>(
-        "SELECT * FROM memos WHERE status = 'normal' ORDER BY updated_at DESC, id ASC",
+        "SELECT * FROM memos WHERE status IN ('normal', 'archived') ORDER BY updated_at DESC, id ASC",
       );
       const enc = new TextEncoder();
       // The `.md` files stay plain Obsidian notes; `_braidlog/manifest.json` carries what a
@@ -1761,7 +2267,14 @@ export function createSupernoteApp(deps: AppDeps) {
         // `[[Title]]` resolves by file name in Obsidian, so the name must be the bare title.
         // Slice by code point (emoji-safe) and only number real title collisions.
         const base = [...r.title.replace(/[/\\:*?"<>|]/g, "_").replace(/[\r\n\t]+/g, " ")].slice(0, 40).join("").trim() || r.id;
-        const dedupeKey = base.toLowerCase();
+        // Folders become real directories in the vault; each segment is cleaned for ZIP safety.
+        const folder = (r.folder ?? "")
+          .split("/")
+          .map((segment) => segment.replace(/[\\:*?"<>|\u0000-\u001f]/g, "_").trim())
+          .filter(Boolean)
+          .slice(0, 8)
+          .join("/");
+        const dedupeKey = `${folder.toLowerCase()}/${base.toLowerCase()}`;
         const seen = (usedNames.get(dedupeKey) ?? 0) + 1;
         usedNames.set(dedupeKey, seen);
         const name = seen === 1 ? base : `${base} (${seen})`;
@@ -1774,12 +2287,15 @@ export function createSupernoteApp(deps: AppDeps) {
           tags = [];
         }
         const frontmatter = tags.length > 0 ? `---\ntags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]\n---\n\n` : "";
-        const fileName = `${name}.md`;
+        const fileName = folder ? `${folder}/${name}.md` : `${name}.md`;
         files.push({ name: fileName, data: enc.encode(frontmatter + r.content) });
         manifestNotes.push({
           id: r.id,
           title: r.title,
           file: fileName,
+          folder: r.folder ?? "",
+          pinned: Boolean(r.pinned),
+          status: r.status,
           version: r.version,
           created_at: r.created_at,
           updated_at: r.updated_at,
@@ -1891,7 +2407,7 @@ export function createSupernoteApp(deps: AppDeps) {
           id: rpcId,
           result: {
             tools: [
-              { name: "query_notes", description: "Search notes with L0 summaries", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
+              { name: "query_notes", description: "Search notes with L0 summaries (q is required; optional limit 1..50)", inputSchema: { type: "object", properties: { q: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 50 } }, required: ["q"] } },
               { name: "read_note", description: "Read note by ID", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
               { name: "ingest_note", description: "Create note", inputSchema: { type: "object", properties: { content: { type: "string" } }, required: ["content"] } },
             ],
@@ -1904,10 +2420,20 @@ export function createSupernoteApp(deps: AppDeps) {
         const rawArgs = params.arguments;
         const args = (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>;
         if (name === "query_notes") {
-          const q = String(args.q ?? "");
+          // An empty query used to match everything (`instr(content, '') > 0`), which made a
+          // stray tool call dump the whole workspace. It is an invalid argument, not a search.
+          const q = String(args.q ?? "").trim();
+          if (!q) return rpcError(-32602, "Query must not be empty", 400, "invalid_query");
+          const requested = Number(args.limit ?? 10);
+          const limit = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 1), 50) : 10;
           const rows = await deps.storage.query(
-            "SELECT id, title, summary_l0 FROM memos WHERE status = 'normal' AND instr(lower(content), lower(?)) > 0 LIMIT 10",
-            [q],
+            `SELECT id, title, summary_l0, folder, pinned, version, updated_at
+               FROM memos
+              WHERE status = 'normal'
+                AND (instr(lower(content), lower(?)) > 0 OR instr(lower(title), lower(?)) > 0)
+              ORDER BY pinned DESC, updated_at DESC
+              LIMIT ?`,
+            [q, q, limit],
           );
           return c.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text: JSON.stringify(rows) }] } });
         }
@@ -1998,6 +2524,11 @@ export function createSupernoteApp(deps: AppDeps) {
       "- Trash: GET /api/v1/trash · restore POST /api/v1/pages/<id>/restore · purge DELETE /api/v1/pages/<id>?hard=true",
       "- History: GET /api/v1/pages/<id>/history (snapshots, newest first)",
       "- Comments: GET/POST /api/v1/pages/<id>/comments",
+      "- Folders: optional `folder` on ingest/PUT/PATCH · GET /api/v1/folders (counts)",
+      "- Pin & archive: POST /api/v1/pages/<id>/pin|/unpin|/archive|/unarchive · PATCH /pages/<id>",
+      "- Scoped list: GET /api/v1/query?status=normal|archived|all&folder=<path>&actor=<id> (pinned first)",
+      "- Activity: GET /api/v1/activity?limit=50 (recent edits + comments)",
+      "- Token expiry: POST /api/v1/tokens { expires_in_days } · expired -> 401 ERR|token_expired",
       "- Health: GET /api/v1/health",
       "- Skill: skills/braidlog/SKILL.md + scripts/sn.mjs",
       "",
@@ -2038,6 +2569,27 @@ export function createSupernoteApp(deps: AppDeps) {
               description: "`toon` returns `OK|mode=...|total=...|limit=...|offset=...` + `id|title|summary_l0` lines for search and list mode",
               schema: { type: "string", enum: ["json", "toon"] },
             },
+            {
+              name: "status",
+              in: "query",
+              required: false,
+              description: "`normal` (default), `archived` or `all` (both live and archived; trash stays behind /trash)",
+              schema: { type: "string", enum: ["normal", "archived", "all"] },
+            },
+            {
+              name: "folder",
+              in: "query",
+              required: false,
+              description: "Exact folder path or any descendant (`work` also matches `work/auction`); `folder=` selects the root",
+              schema: { type: "string" },
+            },
+            {
+              name: "actor",
+              in: "query",
+              required: false,
+              description: "Only notes last edited by this agent id",
+              schema: { type: "string" },
+            },
           ],
           responses: { "200": { description: "Query results" } },
         },
@@ -2059,16 +2611,41 @@ export function createSupernoteApp(deps: AppDeps) {
           responses: { "200": { description: "Page detail" }, "404": { description: "Not found" } },
         },
         put: {
-          summary: "Full markdown replace with optimistic locking (`expected_version`) and wikilink graph auto-sync",
-          responses: { "200": { description: "Updated" }, "409": { description: "Version conflict" } },
+          summary: "Full markdown replace with optimistic locking (`expected_version`), optional folder/pinned/status, and wikilink graph auto-sync; body capped at 1 MiB -> 413 ERR|payload_too_large",
+          responses: { "200": { description: "Updated" }, "409": { description: "Version conflict" }, "413": { description: "Payload too large" } },
+        },
+        patch: {
+          summary: "Organise a note without editing its body: `{ folder?, pinned?, status? }` (optional `expected_version` guard)",
+          responses: { "200": { description: "Updated" }, "400": { description: "Invalid folder/pin/status" }, "409": { description: "Version conflict" } },
         },
         delete: { summary: "Soft delete or admin hard delete (?hard=true; purges unreferenced attachments)", responses: { "200": { description: "Deleted" } } },
       },
-      "/api/v1/pages/{id}/blocks": { patch: { summary: "Optimistic-locked block patch (auto-syncs [[wikilink]] edges)", responses: { "200": { description: "Updated" }, "409": { description: "Version conflict" } } } },
+      "/api/v1/pages/{id}/blocks": {
+        patch: {
+          summary: "Optimistic-locked block patch (auto-syncs [[wikilink]] edges). `replace` works for headings/paragraphs/callouts/code (the code fence and language are kept); tables and lists answer 400 ERR|unsupported_block_edit — use PUT.",
+          responses: { "200": { description: "Updated" }, "400": { description: "Invalid payload or unsupported block edit" }, "409": { description: "Version conflict" } },
+        },
+      },
+      "/api/v1/pages/{id}/pin": { post: { summary: "Pin a note (pinned notes sort first in /query)", responses: { "200": { description: "Pinned" }, "404": { description: "Not found" } } } },
+      "/api/v1/pages/{id}/unpin": { post: { summary: "Remove a pin", responses: { "200": { description: "Unpinned" } } } },
+      "/api/v1/pages/{id}/archive": { post: { summary: "Move a note to the archive (status=archived, still readable with ?status=archived|all)", responses: { "200": { description: "Archived" } } } },
+      "/api/v1/pages/{id}/unarchive": { post: { summary: "Bring an archived note back to normal", responses: { "200": { description: "Unarchived" } } } },
+      "/api/v1/folders": { get: { summary: "Distinct folder paths with live-note counts and flattened ancestor `paths` (read+; public in the demo)", responses: { "200": { description: "Folders" } } } },
+      "/api/v1/activity": {
+        get: {
+          summary: "Recent edit/comment timeline across live notes (read+; public in the demo)",
+          parameters: [
+            { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } },
+            { name: "memo_id", in: "query", required: false, schema: { type: "string" } },
+            { name: "actor", in: "query", required: false, schema: { type: "string" } },
+          ],
+          responses: { "200": { description: "Activity timeline" } },
+        },
+      },
       "/api/v1/pages/{id}/restore": { post: { summary: "Restore soft-deleted note", responses: { "200": { description: "Restored" } } } },
       "/api/v1/pages/{id}/history": {
         get: {
-          summary: "Version history: memo_snapshots newest first, plus the current version summary (read+; 404 if the note is missing or trashed)",
+          summary: "Version history: memo_snapshots newest first, plus the current version summary (read+; 404 if the note is missing or trashed). In READ_ONLY_DEMO an anonymous read returns `redacted: true` items without `content`.",
           parameters: [
             { name: "id", in: "path", required: true, schema: { type: "string" } },
             { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 200 } },
@@ -2088,8 +2665,8 @@ export function createSupernoteApp(deps: AppDeps) {
       "/api/v1/tokens": {
         get: { summary: "List agent tokens (admin only; never returns hashes)", responses: { "200": { description: "Tokens" }, "403": { description: "Admin required / read-only demo" } } },
         post: {
-          summary: "Issue a token `{ agent_id, role }` → `201 { token }` — plaintext shown once, only the SHA-256 hash is stored",
-          responses: { "201": { description: "Created" }, "400": { description: "Invalid agent_id or role" }, "403": { description: "Admin required / read-only demo" }, "409": { description: "Agent already has a token" } },
+          summary: "Issue a token `{ agent_id, role, expires_in_days? }` → `201 { token, expires_at }` — plaintext shown once, only the SHA-256 hash is stored; `0`/`null` = never expires",
+          responses: { "201": { description: "Created" }, "400": { description: "Invalid agent_id, role or expiry" }, "403": { description: "Admin required / read-only demo" }, "409": { description: "Agent already has a token" } },
         },
       },
       "/api/v1/tokens/{id}": {
@@ -2110,11 +2687,12 @@ export function createSupernoteApp(deps: AppDeps) {
           responses: { "200": { description: "File bytes" }, "404": { description: "Not found" } },
         },
         delete: {
-          summary: "Delete an attachment (admin only; 403 otherwise)",
-          responses: { "200": { description: "Deleted" }, "403": { description: "Admin role required" }, "404": { description: "Not found" } },
+          summary: "Delete an attachment (admin only; 409 ERR|file_in_use while a non-trashed note links it, ?force=true overrides)",
+          parameters: [{ name: "force", in: "query", required: false, schema: { type: "string" } }],
+          responses: { "200": { description: "Deleted" }, "403": { description: "Admin role required" }, "404": { description: "Not found" }, "409": { description: "File in use" } },
         },
       },
-      "/api/v1/import": { post: { summary: "Bulk import Markdown/Obsidian notes, temporal edges & [[wikilink]] auto-edges", responses: { "200": { description: "Imported" } } } },
+      "/api/v1/import": { post: { summary: "Bulk import Markdown/Obsidian notes (folder from path/manifest, pin & status for admins), temporal edges & [[wikilink]] auto-edges; `skipped_detail` explains every skipped file", responses: { "200": { description: "Imported" } } } },
       "/api/v1/export/obsidian": { get: { summary: "Export all active notes as Obsidian ZIP", responses: { "200": { description: "ZIP archive" } } } },
       "/api/v1/graph/{id}": { get: { summary: "Read temporal knowledge graph edges (?as_of=)", responses: { "200": { description: "Graph edges" } } } },
       "/api/v1/agent/stats": { get: { summary: "Per-agent byte telemetry", responses: { "200": { description: "Stats" } } } },

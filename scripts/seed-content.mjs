@@ -14,6 +14,17 @@ export const DEMO_NOTES = [
   "# Temporal Knowledge Graph\n\nSingle-cardinality facts (`price`, `status`) automatically supersede prior values via `superseded_by` while preserving `as_of` history. Wikilink mentions in any note auto-sync graph edges, so neighbors appear without a manual sync call.",
 ];
 
+/**
+ * Where each demo note lives in the workspace: folder path, pin, archive state.
+ * Keeps the public demo useful for touring the folder tree, the Pinned view and the Archive.
+ */
+export const DEMO_LAYOUT = new Map([
+  ["Braidlog — Capability Showcase", { folder: "demo", pinned: true, status: "normal" }],
+  ["Team of Agents — Architecture Overview", { folder: "demo/agents", pinned: false, status: "normal" }],
+  ["Tokenomics Benchmark", { folder: "demo/benchmark", pinned: false, status: "normal" }],
+  ["Temporal Knowledge Graph", { folder: "demo/graph", pinned: false, status: "archived" }],
+]);
+
 /** Old showcase titles → the new Braidlog title, so a rename updates the same memo instead of duplicating it. */
 export const LEGACY_TITLES = new Map([["Braidlog — Capability Showcase", ["Supernote v2 — Capability Showcase"]]]);
 
