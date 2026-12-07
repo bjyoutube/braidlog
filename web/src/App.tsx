@@ -2522,10 +2522,10 @@ export function App() {
                         className="stitch-card flex cursor-pointer flex-col p-3.5 transition hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                       >
                         <div
-                          className="mb-2 flex items-center justify-between gap-2 text-xs"
+                          className="mb-2 flex min-w-0 items-center justify-between gap-2 text-xs"
                           style={{ color: "var(--muted)" }}
                         >
-                          <span className="flex min-w-0 items-center gap-1">
+                          <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
                             {Boolean(item.pinned) && (
                               <Pin className="size-3 shrink-0" style={{ color: "var(--accent)" }} aria-label={t("note.pinned")} />
                             )}
@@ -2533,7 +2533,7 @@ export function App() {
                               {formatStamp(item.updated_at, locale)}
                             </time>
                           </span>
-                          <span className="truncate">
+                          <span className="min-w-0 truncate whitespace-nowrap">
                             {item.folder ? `${item.folder} · ` : ""}🤖 {item.last_actor} · v{item.version}
                           </span>
                         </div>
@@ -2597,11 +2597,11 @@ export function App() {
                 style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
               >
                 <div
-                  className="mb-4 flex items-center justify-between gap-2 border-b pb-3"
+                  className="mb-4 flex flex-col gap-2 border-b pb-3 sm:flex-row sm:items-center sm:justify-between"
                   style={{ borderColor: "var(--border)" }}
                 >
-                  <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs" style={{ color: "var(--muted)" }}>
-                    <span className="truncate">🤖 {detail.last_actor} · v{detail.version}</span>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs" style={{ color: "var(--muted)" }}>
+                    <span className="shrink-0 whitespace-nowrap">🤖 {detail.last_actor} · v{detail.version}</span>
                     {detail.folder ? (
                       <button
                         type="button"
@@ -2611,7 +2611,7 @@ export function App() {
                           closeDetail();
                           void loadList(search, { scope: "all", folder: detail.folder });
                         }}
-                        className="inline-flex max-w-full items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10.5px] hover:opacity-80"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10.5px] hover:opacity-80"
                         style={{ borderColor: "var(--border)" }}
                         title={t("note.folder")}
                       >
@@ -2619,17 +2619,17 @@ export function App() {
                       </button>
                     ) : null}
                     {detail.pinned && (
-                      <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}>
+                      <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}>
                         <Pin className="size-3" /> {t("note.pinned")}
                       </span>
                     )}
                     {detail.status === "archived" && (
-                      <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--surface-2)" }}>
+                      <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px]" style={{ backgroundColor: "var(--surface-2)" }}>
                         <Archive className="size-3" /> {t("note.archived")}
                       </span>
                     )}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  </div>
+                  <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => void setMemoFlag("pinned")}
@@ -3400,7 +3400,7 @@ export function App() {
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 >
                   <span className="truncate text-[13px] font-semibold">{row.title}</span>
-                  <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                  <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
                     🤖 {row.last_actor} · {formatStamp(row.updated_at, locale)}
                   </span>
                   <div className="flex justify-end gap-1.5">
