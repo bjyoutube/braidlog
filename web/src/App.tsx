@@ -235,6 +235,8 @@ export function App() {
   const [searchText, setSearchText] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  // #12: tags come from the whole workspace, not from the one page of notes the list has loaded.
+  const [globalTags, setGlobalTags] = useState<Array<{ tag: string; count: number }>>([]);
   // Organisation: folder tree, pinned/archived/activity views, actor filter.
   const [scope, setScope] = useState<ViewScope>("all");
   const [folders, setFolders] = useState<FolderRow[]>([]);
@@ -244,6 +246,7 @@ export function App() {
   const [actorFilter, setActorFilter] = useState<string | null>(null);
   const [activityRows, setActivityRows] = useState<ActivityRow[]>([]);
   const [activityLoading, setActivityLoading] = useState(false);
+  const [activityError, setActivityError] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const [historyDiff, setHistoryDiff] = useState(false);
   const [inviteExpiry, setInviteExpiry] = useState<number>(0);
@@ -251,6 +254,9 @@ export function App() {
   const [composerFolder, setComposerFolder] = useState("");
   const [composerTab, setComposerTab] = useState<"write" | "preview">("write");
   const [editFolder, setEditFolder] = useState("");
+  // The folder as it was when editing started, so a reload knows whether the user typed their own
+  // value (keep it) or never touched it (adopt whatever the newest version says).
+  const [editFolderBase, setEditFolderBase] = useState("");
   const [editorTab, setEditorTab] = useState<"write" | "preview">("write");
   const [uploading, setUploading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -271,6 +277,9 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   const swipeRef = useRef<{ x: number; y: number; active: boolean | null }>({ x: 0, y: 0, active: null });
   const detailReqRef = useRef(0);
+  // #16: which note the pane is actually showing. An async answer (history, reload-latest) that
+  // comes back after the user moved to another note is discarded instead of repainting that note.
+  const openNoteIdRef = useRef<string | null>(null);
 
   // Outline resizer on desktop
   const [outlineWidth, setOutlineWidth] = useState<number>(() => Number(localStorage.getItem("sn2.outlineW")) || 240);
@@ -286,6 +295,13 @@ export function App() {
   const [editDraft, setEditDraft] = useState("");
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  // R1/#14: what the user had typed when a 409 arrived, kept next to the version that won.
+  const [editConflict, setEditConflict] = useState<{
+    draft: string;
+    latest: string;
+    folderMine: string;
+    folderTheirs: string;
+  } | null>(null);
   const [wikiPreview, setWikiPreview] = useState<{ title: string; summary: string } | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
   const [statsRows, setStatsRows] = useState<Array<{ agent_id: string; calls: number; res_bytes: number }>>([]);
@@ -303,6 +319,7 @@ export function App() {
   const [inviteShare, setInviteShare] = useState<{ url: string; text: string } | null>(null);
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [tokensLoading, setTokensLoading] = useState(false);
+  const [tokensError, setTokensError] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [trashRows, setTrashRows] = useState<TrashRow[]>([]);
   const [trashBusy, setTrashBusy] = useState(false);
@@ -312,6 +329,8 @@ export function App() {
   const [historyPick, setHistoryPick] = useState<string | null>(null);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [comments, setComments] = useState<CommentRow[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState(false);
+  const [commentsError, setCommentsError] = useState(false);
   const [commentDraft, setCommentDraft] = useState("");
   const [commentBusy, setCommentBusy] = useState(false);
   const [toast, setToast] = useState("");
@@ -365,7 +384,7 @@ export function App() {
 
   const loadList = async (
     q = search,
-    opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null },
+    opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null; tag?: string | null },
   ) => {
     const wantedScope = opts?.scope ?? scope;
     const wantedFolder = opts?.folder !== undefined ? opts.folder : folderFilter;
@@ -381,6 +400,9 @@ export function App() {
       if (wantedScope === "archived") params.set("status", "archived");
       if (wantedFolder !== null) params.set("folder", wantedFolder);
       if (wantedActor) params.set("actor", wantedActor);
+      // #12: the tag filter is a server-side scope, so it reaches notes past the first page.
+      const wantedTag = opts?.tag !== undefined ? opts.tag : tagFilter;
+      if (wantedTag) params.set("tag", wantedTag);
       const res = await fetch(`/api/v1/query?${params.toString()}`, { headers: authHeaders() });
       if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
         // A stale token in storage must not hide the public demo notes.
@@ -411,8 +433,9 @@ export function App() {
         setAllItems(list);
         setWorkspaceTotal(tot);
       }
-      // Fresh folder counts keep the tree in step with edits made elsewhere.
+      // Fresh folder counts and tag counts keep the sidebar in step with edits made elsewhere.
       void loadFolders();
+      void loadTags();
     } catch {
       setListError("error");
     } finally {
@@ -422,14 +445,18 @@ export function App() {
 
   const loadActivity = async () => {
     setActivityLoading(true);
+    setActivityError(false);
     try {
       const res = await fetch("/api/v1/activity?limit=80", { headers: authHeaders() });
-      if (res.ok) {
-        const data = await res.json();
-        setActivityRows((data.items ?? []) as ActivityRow[]);
+      if (!res.ok) {
+        setActivityError(true);
+        return;
       }
+      const data = await res.json();
+      setActivityRows((data.items ?? []) as ActivityRow[]);
     } catch {
-      // the timeline is optional chrome; a failure leaves it as it was
+      // #17: a failure is a state of its own — not the same as "no activity yet".
+      setActivityError(true);
     } finally {
       setActivityLoading(false);
     }
@@ -447,6 +474,17 @@ export function App() {
     }
   };
 
+  const loadTags = async () => {
+    try {
+      const res = await fetch("/api/v1/tags", { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      setGlobalTags(((data.items ?? []) as Array<{ tag: string; count: number }>).filter((row) => row && typeof row.tag === "string"));
+    } catch {
+      // the tag list is navigation chrome; the local counts still render
+    }
+  };
+
   const loadMore = async () => {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
@@ -457,6 +495,7 @@ export function App() {
       if (scope === "archived") params.set("status", "archived");
       if (folderFilter !== null) params.set("folder", folderFilter);
       if (actorFilter) params.set("actor", actorFilter);
+      if (tagFilter) params.set("tag", tagFilter);
       const res = await fetch(`/api/v1/query?${params.toString()}`, {
         headers: authHeaders(),
       });
@@ -540,19 +579,48 @@ export function App() {
 
   // Comments follow the open note (by id, so a version reload does not refetch needlessly).
   const detailId = detail?.id ?? null;
+  const loadComments = async (memoId: string) => {
+    setCommentsLoading(true);
+    setCommentsError(false);
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(memoId)}/comments`, { headers: authHeaders() });
+      if (!res.ok) {
+        setCommentsError(true);
+        return;
+      }
+      const data = (await res.json()) as { items?: CommentRow[] };
+      setComments(data.items ?? []);
+    } catch {
+      setCommentsError(true);
+    } finally {
+      setCommentsLoading(false);
+    }
+  };
   useEffect(() => {
     if (!detailId) {
       setComments([]);
       setCommentDraft("");
+      setCommentsError(false);
+      setCommentsLoading(false);
       return;
     }
     let alive = true;
+    setCommentsLoading(true);
+    setCommentsError(false);
     fetch(`/api/v1/pages/${encodeURIComponent(detailId)}/comments`, { headers: authHeaders() })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (!r.ok) throw new Error("comments_failed");
+        return r.json();
+      })
       .then((d: { items?: CommentRow[] } | null) => {
         if (alive) setComments(d?.items ?? []);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (alive) setCommentsError(true);
+      })
+      .finally(() => {
+        if (alive) setCommentsLoading(false);
+      });
     return () => {
       alive = false;
     };
@@ -620,6 +688,7 @@ export function App() {
       const m = window.location.pathname.match(/^\/memo\/([^/]+)$/);
       if (m) {
         const id = decodeURIComponent(m[1]);
+        openNoteIdRef.current = id;
         setSelectedId(id);
         setDetailLoading(true);
         try {
@@ -638,6 +707,7 @@ export function App() {
           setDetailLoading(false);
         }
       } else {
+        openNoteIdRef.current = null;
         setSelectedId(null);
         setDetail(null);
         setDetailError(null);
@@ -657,8 +727,11 @@ export function App() {
       window.history.pushState({ memoId: id }, "", `/memo/${encodeURIComponent(id)}`);
     }
     const reqId = ++detailReqRef.current;
+    openNoteIdRef.current = id;
     setSelectedId(id);
     setEditing(false);
+    setEditConflict(null);
+    setEditFolderBase("");
     setInsightMd("");
     setDetailError(null);
     setDetailLoading(true);
@@ -685,6 +758,7 @@ export function App() {
 
   const closeDetail = () => {
     detailReqRef.current++;
+    openNoteIdRef.current = null;
     setEditorFull(false);
     if (window.history.state?.memoId) {
       window.history.back();
@@ -711,8 +785,12 @@ export function App() {
         await openDetail(detail.id);
         await loadList(search);
       } else if (res.status === 409) {
-        // Optimistic lock lost: someone edited this note first. Keep the draft and say so.
+        // Optimistic lock lost: someone edited (or moved) this note first. Keep the draft and say so.
         setEditError(t("note.editConflict"));
+      } else if (res.status === 400) {
+        // A body that is only frontmatter is refused as empty — say that instead of "try again".
+        const code = (await res.text()).trim();
+        setEditError(code === "ERR|empty_content" ? t("note.editEmpty") : t("note.editFailed"));
       } else {
         setEditError(t("note.editFailed"));
       }
@@ -725,16 +803,38 @@ export function App() {
 
   const reloadLatestEdit = async () => {
     if (!detail) return;
+    // #16: this response belongs to the note that was open when the reload started. If the user
+    // switches to another note meanwhile, a late answer must not replace that note's editor.
+    const targetId = detail.id;
     try {
-      const res = await fetch(`/api/v1/pages/${detail.id}`, { headers: authHeaders() });
+      const res = await fetch(`/api/v1/pages/${targetId}`, { headers: authHeaders() });
       // M3: only clear the conflict state when the reload actually succeeded — otherwise the
       // user would keep the stale draft with no warning and silently overwrite the newer note.
       if (!res.ok) return;
       const fresh = (await res.json()) as MemoDetail;
+      if (openNoteIdRef.current !== targetId) return;
+      // R1/#14: keep what the user typed instead of replacing it, and show the two side by side.
+      const myDraft = editDraft;
+      const myFolder = editFolder;
+      // #15: only adopt the newest folder when the user never typed their own — otherwise their
+      // intentional move would be silently undone by someone else's older change.
+      const folderUntouched = myFolder.trim() === editFolderBase.trim();
       setDetail(fresh);
       setEditDraft(fresh.content_md ?? "");
+      if (folderUntouched) {
+        setEditFolder(fresh.folder ?? "");
+        setEditFolderBase(fresh.folder ?? "");
+      }
       setEditError(null);
       setEditing(true);
+      if (myDraft.trim() && myDraft !== (fresh.content_md ?? "")) {
+        setEditConflict({
+          draft: myDraft,
+          latest: fresh.content_md ?? "",
+          folderMine: myFolder,
+          folderTheirs: fresh.folder ?? "",
+        });
+      }
     } catch {
       // Network failure: leave the banner and the draft untouched.
     }
@@ -743,14 +843,14 @@ export function App() {
   const applySearch = (q: string) => {
     setSearch(q);
     setTagFilter(null);
-    void loadList(q);
+    void loadList(q, { tag: null });
   };
 
   const clearSearch = () => {
     setSearch("");
     setSearchText("");
     setTagFilter(null);
-    void loadList("");
+    void loadList("", { tag: null });
   };
 
   const toggleSearch = () => {
@@ -765,7 +865,10 @@ export function App() {
   };
 
   const toggleTag = (tag: string) => {
-    setTagFilter((prev) => (prev === tag ? null : tag));
+    const next = tagFilter === tag ? null : tag;
+    setTagFilter(next);
+    // The filter is re-run on the server, so it applies to every matching note, not just this page.
+    void loadList(search, { tag: next });
   };
 
   // --- Organisation views: every switch reloads the list with its own scope -------------
@@ -776,14 +879,14 @@ export function App() {
       void loadActivity();
       return;
     }
-    void loadList(search, { scope: next });
+    void loadList(search, { scope: next, tag: null });
   };
 
   const selectFolder = (folder: string | null) => {
     setFolderFilter(folder);
     setScope("all");
     setTagFilter(null);
-    void loadList(search, { scope: "all", folder });
+    void loadList(search, { scope: "all", folder, tag: null });
   };
 
   const selectActor = (actor: string | null) => {
@@ -1047,11 +1150,17 @@ export function App() {
   // --- Invite / access management ---
   const loadTokens = async () => {
     setTokensLoading(true);
+    setTokensError(false);
     try {
       const r = await fetch("/api/v1/tokens", { headers: authHeaders() });
-      if (r.ok) setTokens(((await r.json()).items ?? []) as TokenRow[]);
+      if (!r.ok) {
+        setTokensError(true);
+        return;
+      }
+      setTokens(((await r.json()).items ?? []) as TokenRow[]);
     } catch {
-      // the list is optional chrome; a failure leaves the panel empty
+      // #17: "could not load" must look different from "there are no tokens".
+      setTokensError(true);
     } finally {
       setTokensLoading(false);
     }
@@ -1217,13 +1326,16 @@ export function App() {
   // --- Version history ---
   const openHistory = async () => {
     if (!detail) return;
+    // #16: note A's history must never land in note B's dialog.
+    const targetId = detail.id;
     setHistoryOpen(true);
     setHistoryBusy(true);
     setHistoryRows([]);
     setHistoryPick(null);
     setHistoryCurrent(detail.version);
     try {
-      const res = await fetch(`/api/v1/pages/${detail.id}/history`, { headers: authHeaders() });
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(targetId)}/history`, { headers: authHeaders() });
+      if (openNoteIdRef.current !== targetId) return;
       if (res.ok) {
         const data = await res.json();
         setHistoryRows((data.items ?? []) as HistoryRow[]);
@@ -1232,7 +1344,7 @@ export function App() {
         showToast(t("error.actionFailed"));
       }
     } catch {
-      showToast(t("error.actionFailed"));
+      if (openNoteIdRef.current === targetId) showToast(t("error.actionFailed"));
     } finally {
       setHistoryBusy(false);
     }
@@ -1469,11 +1581,16 @@ export function App() {
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
+    // #12: the workspace-wide list is authoritative; local counts only fill in tags the server
+    // has not reported yet (an offline page, or a note created a moment ago).
+    for (const row of globalTags) counts.set(row.tag, row.count);
     for (const item of statsSource) {
-      for (const tag of tagsOf(item)) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      for (const tag of tagsOf(item)) {
+        if (!counts.has(tag)) counts.set(tag, 1);
+      }
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([tag]) => tag);
-  }, [statsSource]);
+  }, [statsSource, globalTags]);
 
   const agentCount = useMemo(() => new Set(statsSource.map((i) => i.last_actor)).size, [statsSource]);
 
@@ -2183,7 +2300,19 @@ export function App() {
                   {activityLoading ? t("common.loadingMore") : t("activity.refresh")}
                 </button>
               </div>
-              {activityRows.length === 0 ? (
+              {activityError ? (
+                <div className="stitch-card flex flex-col items-center gap-2 px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
+                  <span>{t("error.loadFailed")}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadActivity()}
+                    className="stitch-btn h-8 px-3 text-xs"
+                    style={{ backgroundColor: "var(--surface-2)" }}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              ) : activityRows.length === 0 ? (
                 <div className="stitch-card px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
                   {activityLoading ? t("common.loadingMore") : t("activity.empty")}
                 </div>
@@ -2698,8 +2827,10 @@ export function App() {
                       onClick={() => {
                         setEditDraft(detail.content_md);
                         setEditFolder(detail.folder ?? "");
+                        setEditFolderBase(detail.folder ?? "");
                         setEditorTab("write");
                         setEditError(null);
+                        setEditConflict(null);
                         setEditing((v) => !v);
                       }}
                       disabled={demoMode}
@@ -2749,7 +2880,7 @@ export function App() {
                     <div className="mb-2 text-xs font-bold" style={{ color: "var(--accent)" }}>
                       ✨ {t("note.insight")}
                     </div>
-                    <MarkdownView content={insightMd} onWikiClick={handleWikiClick} />
+                    <MarkdownView content={insightMd} onWikiClick={handleWikiClick} externalImageLabel={t("image.loadExternal")} />
                   </div>
                 )}
 
@@ -2776,6 +2907,82 @@ export function App() {
                         >
                           {t("note.reloadLatest")}
                         </button>
+                      </div>
+                    )}
+                    {editConflict && (
+                      <div
+                        role="group"
+                        aria-label={t("note.conflictTitle")}
+                        className="rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed"
+                        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--accent)" }}
+                      >
+                        <div className="mb-1.5 flex flex-wrap items-baseline justify-between gap-2">
+                          <span className="font-bold">{t("note.conflictTitle")}</span>
+                          <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                            {t("note.conflictHint")}
+                          </span>
+                        </div>
+                        {editConflict.folderMine.trim() !== editConflict.folderTheirs.trim() && (
+                          <p className="mb-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
+                            {t("note.conflictFolder")}: {t("note.conflictMine")}{" "}
+                            <code>{editConflict.folderMine.trim() || "—"}</code> · {t("note.conflictTheirs")}{" "}
+                            <code>{editConflict.folderTheirs.trim() || "—"}</code>
+                          </p>
+                        )}
+                        <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--muted)" }}>
+                          <span style={{ color: "#f87171" }}>− {t("note.conflictMine")}</span>
+                          <span style={{ color: "#34d399" }}>+ {t("note.conflictTheirs")}</span>
+                        </div>
+                        <div
+                          className="max-h-40 overflow-y-auto rounded-lg border p-2 font-mono text-[11px] leading-relaxed"
+                          style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
+                        >
+                          {lineDiff(editConflict.draft, editConflict.latest).map((row, idx) => (
+                            <div
+                              key={idx}
+                              className="whitespace-pre-wrap px-1"
+                              style={{
+                                backgroundColor:
+                                  row.type === "add"
+                                    ? "rgba(52, 211, 153, 0.14)"
+                                    : row.type === "del"
+                                      ? "rgba(248, 113, 113, 0.14)"
+                                      : undefined,
+                                color: row.type === "add" ? "#34d399" : row.type === "del" ? "#f87171" : "var(--muted)",
+                              }}
+                            >
+                              {`${row.type === "add" ? "+ " : row.type === "del" ? "- " : "  "}${row.text}`}
+                            </div>
+                          ))}
+                        </div>
+                        <div className="mt-2 flex flex-wrap justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              // Put the user's own words back into the editor; the latest version is
+                              // already the base, so the next save is a normal edit on top of it.
+                              setEditDraft(editConflict.draft);
+                              if (editConflict.folderMine.trim() !== editConflict.folderTheirs.trim()) {
+                                setEditFolder(editConflict.folderMine);
+                                setEditFolderBase(editConflict.folderTheirs);
+                              }
+                              setEditConflict(null);
+                              showToast(t("note.conflictRestored"));
+                            }}
+                            className="stitch-btn h-8 px-3 text-xs text-white"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          >
+                            {t("note.conflictUseMine")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditConflict(null)}
+                            className="stitch-btn h-8 px-3 text-xs"
+                            style={{ backgroundColor: "var(--bg)" }}
+                          >
+                            {t("note.conflictUseTheirs")}
+                          </button>
+                        </div>
                       </div>
                     )}
                     <div className="flex items-center gap-1.5">
@@ -2842,6 +3049,7 @@ export function App() {
                             content={editDraft}
                             onWikiClick={handleWikiClick}
                             onImageClick={(src, alt) => setLightbox({ src, alt })}
+                            externalImageLabel={t("image.loadExternal")}
                           />
                         ) : (
                           <span className="text-xs" style={{ color: "var(--muted)" }}>
@@ -2860,6 +3068,7 @@ export function App() {
                           onClick={() => {
                             setEditing(false);
                             setEditError(null);
+                            setEditConflict(null);
                           }}
                           className="stitch-btn h-8 px-2.5 text-xs"
                           style={{ backgroundColor: "var(--surface-2)" }}
@@ -2885,6 +3094,7 @@ export function App() {
                     onToggleTask={demoMode ? undefined : toggleTaskAt}
                     onImageClick={(src, alt) => setLightbox({ src, alt })}
                     taskLabel={t("checklist.toggle")}
+                    externalImageLabel={t("image.loadExternal")}
                   />
                 )}
 
@@ -2895,7 +3105,27 @@ export function App() {
                     {t("comments.title")} · {comments.length}
                   </div>
                   <div className="flex flex-col gap-2">
-                    {comments.length === 0 && (
+                    {commentsLoading && comments.length === 0 && (
+                      <span className="text-xs" style={{ color: "var(--muted)" }}>
+                        {t("common.loadingMore")}
+                      </span>
+                    )}
+                    {commentsError && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--muted)" }}>
+                        <span>{t("error.loadFailed")}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (detailId) void loadComments(detailId);
+                          }}
+                          className="stitch-btn h-7 px-2.5 text-[11px]"
+                          style={{ backgroundColor: "var(--surface-2)" }}
+                        >
+                          {t("common.retry")}
+                        </button>
+                      </div>
+                    )}
+                    {!commentsLoading && !commentsError && comments.length === 0 && (
                       <span className="text-xs" style={{ color: "var(--muted)" }}>
                         {t("comments.empty")}
                       </span>
@@ -3321,9 +3551,27 @@ export function App() {
                 <div className="mb-2 text-xs font-bold" style={{ color: "var(--muted)" }}>
                   {t("invite.manage")}
                 </div>
-                {tokensLoading && (
+                {tokensLoading && tokens.length === 0 && (
                   <span className="text-xs" style={{ color: "var(--muted)" }}>
                     {t("common.loadingMore")}
+                  </span>
+                )}
+                {tokensError && (
+                  <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--muted)" }}>
+                    <span>{t("error.loadFailed")}</span>
+                    <button
+                      type="button"
+                      onClick={() => void loadTokens()}
+                      className="stitch-btn h-7 px-2.5 text-[11px]"
+                      style={{ backgroundColor: "var(--bg)" }}
+                    >
+                      {t("common.retry")}
+                    </button>
+                  </div>
+                )}
+                {!tokensLoading && !tokensError && tokens.length === 0 && (
+                  <span className="text-xs" style={{ color: "var(--muted)" }}>
+                    {t("invite.noTokens")}
                   </span>
                 )}
                 <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto">
@@ -3569,6 +3817,7 @@ export function App() {
                       content={historyPreview.content}
                       onWikiClick={handleWikiClick}
                       onImageClick={(src, alt) => setLightbox({ src, alt })}
+                      externalImageLabel={t("image.loadExternal")}
                     />
                   )}
                 </div>

@@ -16,7 +16,9 @@ import {
   normalizeFolder,
   sanitizeZipEntryName,
   stripFrontmatter,
+  ZIP_LIMITS,
 } from "../src/lib/note-utils.js";
+import { isSafeUrl } from "../web/src/lib/safe-url.js";
 import { parseInlineLink, splitTableRow } from "../web/src/lib/markdown-inline.js";
 import { createTranslator } from "../web/src/i18n.js";
 import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection } from "../web/src/lib/editor.js";
@@ -539,7 +541,8 @@ describe("Braidlog Contract Suite (48 checks)", () => {
       ["legacy-uuid-1"],
     );
     expect(row?.last_actor).toBe("muse");
-    expect(row?.created_at).toBe("2026-11-01T00:00:00Z");
+    // #7: a restored timestamp is normalised to ISO-8601 like every other write.
+    expect(row?.created_at).toBe(new Date("2026-11-01T00:00:00Z").toISOString());
     expect(JSON.parse(row!.tags_json)).toContain("migrated");
     const cm = await storage.first<{ count: number }>("SELECT COUNT(*) AS count FROM comments WHERE memo_id = ?", ["legacy-uuid-1"]);
     expect(cm?.count).toBe(1);
@@ -1259,10 +1262,11 @@ describe("READ_ONLY_DEMO public read access (5 checks)", () => {
     await seedNote(writer, "# Admin Surface\n\nTelemetry stays private.");
     const demo = setupTestApp({ storage, readOnlyDemo: true }).app;
 
-    // Byte telemetry is an owner surface, not public demo data.
+    // Byte telemetry is an owner surface, not public demo data. R2: in the demo an anonymous
+    // caller is told the door is closed (403) rather than being sent to look for a token (401).
     const stats = await demo.request("/api/v1/agent/stats");
-    expect(stats.status).toBe(401);
-    expect(await stats.text()).toBe("ERR|unauthorized");
+    expect(stats.status).toBe(403);
+    expect(await stats.text()).toBe("ERR|forbidden");
 
     // MCP is a POST endpoint whose tools can ingest: keep it token-only.
     const mcp = await demo.request("/api/v1/mcp", {
@@ -3098,9 +3102,15 @@ describe("Collaboration & admin features (14 checks)", () => {
 
     expect((await app.request("/api/v1/trash")).status).toBe(401);
 
-    // Demo: anonymous and tokenless callers stay 401 — trash is not a public read path.
+    // Demo: R2 — an anonymous caller gets 403 ERR|forbidden, and the published demo read token
+    // (anonymous in effect) gets the same. A real owner read+ token still reads it.
     const demo = setupTestApp({ storage, readOnlyDemo: true }).app;
-    expect((await demo.request("/api/v1/trash")).status).toBe(401);
+    const anonTrash = await demo.request("/api/v1/trash");
+    expect(anonTrash.status).toBe(403);
+    expect(await anonTrash.text()).toBe("ERR|forbidden");
+    const demoToken = await demo.request("/api/v1/trash", { headers: { Authorization: "Bearer demo-public-readonly" } });
+    expect(demoToken.status).toBe(403);
+    expect(await demoToken.text()).toBe("ERR|forbidden");
     expect((await demo.request("/api/v1/trash", { headers: H_READ_ONLY })).status).toBe(200);
   });
 
@@ -3624,7 +3634,9 @@ describe("Final integration patch (D1 cursor, deflate ZIP, manifest restore, ato
     });
     expect(parseInlineLink("not a link")).toBeNull();
     expect(splitTableRow("| a \\| b | c |")).toEqual(["a | b", "c"]);
-    expect(splitTableRow("| `x\\|y` | z |")).toEqual(["`x|y`", "z"]);
+    // A backslash is literal inside a code span, and the pipe inside it does not split the cell.
+    expect(splitTableRow("| `x\\|y` | z |")).toEqual(["`x\\|y`", "z"]);
+    expect(splitTableRow("| `a|b` | c |")).toEqual(["`a|b`", "c"]);
     expect(splitTableRow("| plain | cells |")).toEqual(["plain", "cells"]);
   });
 
@@ -3655,5 +3667,611 @@ describe("Final integration patch (D1 cursor, deflate ZIP, manifest restore, ato
     expect(headersFile).toContain("Content-Security-Policy: default-src 'self'");
     expect(headersFile).toContain("frame-ancestors 'none'");
     expect(headersFile).toContain("Referrer-Policy: no-referrer");
+  });
+});
+
+describe("Final hardening patch (R1-R5, N1/N2, #1-#17, D-1/D-2/D-3/D-6, L4/L6)", () => {
+  const W = { Authorization: "Bearer tok-write", "Content-Type": "application/json" };
+  const R = { Authorization: "Bearer tok-read" };
+  const ADM = { Authorization: "Bearer tok-admin", "Content-Type": "application/json" };
+  const fortyTags = Array.from({ length: 40 }, (_, i) => `t${i}`);
+  const fortyOneTags = Array.from({ length: 41 }, (_, i) => `t${i}`);
+
+  function suite(readOnlyDemo = false) {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      readOnlyDemo,
+      blob: new LocalFsBlobAdapter(mkdtempSync(join(tmpdir(), "sn2-final-"))),
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner", role: "admin" },
+        "tok-write": { agentId: "rina-main", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    return { app, storage };
+  }
+
+  const create = async (
+    app: ReturnType<typeof suite>["app"],
+    body: Record<string, unknown>,
+    headers: Record<string, string> = W,
+  ) =>
+    (await asJson(
+      await app.request("/api/v1/ingest", { method: "POST", headers, body: JSON.stringify(body) }),
+    )) as { id: string; version: number };
+
+  it("108. R1/#15: organising a note bumps its version, so a stale editor gets a clean 409", async () => {
+    const { app } = suite();
+    const note = await create(app, { content: "# Meta Note\n\nalpha" });
+    expect(note.version).toBe(1);
+
+    const moved = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PATCH",
+      headers: W,
+      body: JSON.stringify({ folder: "work/auction", expected_version: 1 }),
+    });
+    expect(moved.status).toBe(200);
+    const movedJson = (await moved.json()) as any;
+    expect(movedJson.version).toBe(2);
+    expect(movedJson.folder).toBe("work/auction");
+
+    const read = (await asJson(await app.request(`/api/v1/pages/${note.id}`, { headers: R }))) as any;
+    expect(read.version).toBe(2);
+    expect(read.folder).toBe("work/auction");
+
+    const stale = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Meta Note\n\nbeta" }),
+    });
+    expect(stale.status).toBe(409);
+    expect(await stale.text()).toBe("ERR|version_conflict");
+
+    const fresh = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 2, content_md: "# Meta Note\n\nbeta" }),
+    });
+    expect(fresh.status).toBe(200);
+    expect(((await fresh.json()) as any).version).toBe(3);
+  });
+
+  it("109. D-2: a lost optimistic lock never writes a second history snapshot", async () => {
+    const { app, storage } = suite();
+    const note = await create(app, { content: "# Snapshot Note\n\none" });
+    const put = (body: Record<string, unknown>) =>
+      app.request(`/api/v1/pages/${note.id}`, { method: "PUT", headers: W, body: JSON.stringify(body) });
+
+    expect((await put({ expected_version: 1, content_md: "# Snapshot Note\n\ntwo" })).status).toBe(200);
+    const lost = await put({ expected_version: 1, content_md: "# Snapshot Note\n\nthree" });
+    expect(lost.status).toBe(409);
+
+    const snaps = await storage.query<{ version: number; content: string }>(
+      "SELECT version, content FROM memo_snapshots WHERE memo_id = ?",
+      [note.id],
+    );
+    expect(snaps.length).toBe(1);
+    expect(snaps[0].content).toContain("one");
+
+    const page = (await asJson(await app.request(`/api/v1/pages/${note.id}`, { headers: R }))) as any;
+    expect(page.content_md).toContain("two");
+    expect(page.version).toBe(2);
+  });
+
+  it("110. #1/#2/D-6: 40-tag cap on dedup re-ingest, PUT and PATCH; explicit tags are honoured; GET returns tags", async () => {
+    const { app } = suite();
+    const note = await create(app, { content: "# Tag Limit\n\nbody", tags: fortyTags });
+    expect(note.id).toBeTruthy();
+
+    // Dedup path: the same body plus one more tag would make 41.
+    const dedupOver = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: W,
+      body: JSON.stringify({ content: "# Tag Limit\n\nbody", tags: ["one-more"] }),
+    });
+    expect(dedupOver.status).toBe(400);
+    expect(await dedupOver.text()).toBe("ERR|too_many_tags");
+
+    // PUT with an explicit list over the cap is refused, not silently ignored.
+    const putOver = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Tag Limit\n\nbody", tags: fortyOneTags }),
+    });
+    expect(putOver.status).toBe(400);
+    expect(await putOver.text()).toBe("ERR|too_many_tags");
+
+    // PATCH (organise) with an explicit list over the cap is refused too.
+    const patchOver = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PATCH",
+      headers: W,
+      body: JSON.stringify({ tags: fortyOneTags }),
+    });
+    expect(patchOver.status).toBe(400);
+    expect(await patchOver.text()).toBe("ERR|too_many_tags");
+
+    // An explicit list within the cap replaces the caller's tags (hashtags always count).
+    const putOk = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Tag Limit\n\nbody #hashtag", tags: ["alpha", "beta"] }),
+    });
+    expect(putOk.status).toBe(200);
+    const putJson = (await putOk.json()) as any;
+    expect(putJson.tags).toEqual(expect.arrayContaining(["alpha", "beta", "hashtag"]));
+
+    const read = (await asJson(await app.request(`/api/v1/pages/${note.id}`, { headers: R }))) as any;
+    expect(read.tags).toEqual(expect.arrayContaining(["alpha", "beta", "hashtag"]));
+
+    // PATCH can set tags without touching the body (and bumps the version).
+    const patched = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PATCH",
+      headers: W,
+      body: JSON.stringify({ tags: ["gamma"], expected_version: 2 }),
+    });
+    expect(patched.status).toBe(200);
+    const patchedJson = (await patched.json()) as any;
+    expect(patchedJson.version).toBe(3);
+    expect(patchedJson.tags).toEqual(expect.arrayContaining(["gamma", "hashtag"]));
+  });
+
+  it("111. #3: a frontmatter-only PUT answers 400 ERR|empty_content and leaves the note alone", async () => {
+    const { app } = suite();
+    const note = await create(app, { content: "# Keep Me\n\nreal body" });
+    const res = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: W,
+      body: JSON.stringify({ expected_version: 1, content_md: "---\ntags: [x]\n---\n" }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe("ERR|empty_content");
+
+    const page = (await asJson(await app.request(`/api/v1/pages/${note.id}`, { headers: R }))) as any;
+    expect(page.version).toBe(1);
+    expect(page.content_md).toContain("real body");
+  });
+
+  it("112. N1/N2/#7: a write token cannot inherit manifest metadata; an admin restores ISO timestamps, ids and edges", async () => {
+    const { app, storage } = suite();
+    const manifest = {
+      format: "braidlog",
+      version: 1,
+      notes: [
+        {
+          file: "a.md",
+          id: "spoofed-id",
+          title: "Spoof",
+          created_at: "2020-01-01T00:00:00Z",
+          updated_at: "2099-01-01T00:00:00Z",
+          last_actor: "ghost",
+          tags: ["from-manifest"],
+        },
+      ],
+    };
+    const spoof = await app.request("/api/v1/import", {
+      method: "POST",
+      headers: W,
+      body: JSON.stringify({
+        files: [
+          { path: "a.md", content: "# Spoof\n\nbody", id: "spoofed-id", last_actor: "ghost", created_at: "2020-01-01T00:00:00Z", updated_at: "2099-01-01T00:00:00Z" },
+          { path: "_braidlog/manifest.json", content: JSON.stringify(manifest) },
+        ],
+      }),
+    });
+    expect(spoof.status).toBe(200);
+    const spoofJson = (await spoof.json()) as any;
+    expect(spoofJson.manifest_restored).toBe(0);
+    const row = await storage.first<{ id: string; last_actor: string; created_at: string; updated_at: string }>(
+      "SELECT id, last_actor, created_at, updated_at FROM memos WHERE title = 'Spoof'",
+    );
+    expect(row?.last_actor).toBe("rina-main");
+    expect(row?.id).not.toBe("spoofed-id");
+    expect(Date.parse(row!.created_at)).toBeGreaterThan(Date.parse("2026-01-01T00:00:00Z"));
+    expect(Date.parse(row!.updated_at)).toBeLessThan(Date.parse("2099-01-01T00:00:00Z"));
+
+    // Admin round trip: ids, ISO timestamps (a future date falls back to now) and manual edges.
+    const adminManifest = {
+      format: "braidlog",
+      version: 1,
+      notes: [
+        {
+          file: "work/a.md",
+          id: "admin-note-a",
+          title: "Admin A",
+          folder: "work",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+          last_actor: "owner",
+          tags: ["alpha"],
+          edges: [
+            {
+              direction: "out",
+              id: "edge-a-b",
+              src_id: "admin-note-a",
+              rel: "related",
+              dst_id: "admin-note-b",
+              cardinality: "multi",
+              valid_from: "2026-01-03T00:00:00Z",
+              valid_until: null,
+              memo_id: "admin-note-a",
+              created_at: "2026-01-03T00:00:00Z",
+            },
+            // The mirror copy the export also writes on the far note must not become a second edge.
+            { direction: "in", id: "edge-a-b", src_id: "admin-note-a", rel: "related", dst_id: "admin-note-b", cardinality: "multi" },
+          ],
+        },
+        {
+          file: "work/b.md",
+          id: "admin-note-b",
+          title: "Admin B",
+          folder: "work",
+          created_at: "2099-01-01T00:00:00Z",
+          updated_at: "2099-01-01T00:00:00Z",
+          last_actor: "ghost",
+        },
+      ],
+    };
+    const restore = await app.request("/api/v1/import", {
+      method: "POST",
+      headers: ADM,
+      body: JSON.stringify({
+        files: [
+          { path: "work/a.md", content: "# Admin A\n\nA body" },
+          { path: "work/b.md", content: "# Admin B\n\nB body" },
+          { path: "_braidlog/manifest.json", content: JSON.stringify(adminManifest) },
+        ],
+      }),
+    });
+    expect(restore.status).toBe(200);
+    const restoreJson = (await restore.json()) as any;
+    expect(restoreJson.manifest_restored).toBe(2);
+    expect(restoreJson.edges_imported).toBe(1);
+
+    const a = await storage.first<{ id: string; created_at: string; updated_at: string; folder: string }>(
+      "SELECT id, created_at, updated_at, folder FROM memos WHERE id = 'admin-note-a'",
+    );
+    expect(a?.folder).toBe("work");
+    expect(a?.created_at).toBe(new Date("2026-01-01T00:00:00Z").toISOString());
+    const b = await storage.first<{ created_at: string; updated_at: string; last_actor: string }>(
+      "SELECT created_at, updated_at, last_actor FROM memos WHERE id = 'admin-note-b'",
+    );
+    expect(Date.parse(b!.created_at)).toBeLessThan(Date.parse("2099-01-01T00:00:00Z"));
+    expect(b?.last_actor).toBe("ghost");
+
+    const edge = await storage.first<{ id: string; src_id: string; dst_id: string; cardinality: string }>(
+      "SELECT id, src_id, dst_id, cardinality FROM edges WHERE id = 'edge-a-b'",
+    );
+    expect(edge?.src_id).toBe("admin-note-a");
+    expect(edge?.dst_id).toBe("admin-note-b");
+    expect(edge?.cardinality).toBe("multi");
+
+    // Re-importing the same archive does not duplicate the edge.
+    const again = await app.request("/api/v1/import", {
+      method: "POST",
+      headers: ADM,
+      body: JSON.stringify({
+        files: [
+          { path: "work/a.md", content: "# Admin A\n\nA body" },
+          { path: "work/b.md", content: "# Admin B\n\nB body" },
+          { path: "_braidlog/manifest.json", content: JSON.stringify(adminManifest) },
+        ],
+      }),
+    });
+    expect(((await again.json()) as any).edges_imported).toBe(0);
+  });
+
+  it("113. R3: an expired admin never counts as the live admin that keeps a workspace unlocked", async () => {
+    const { app, storage } = suite();
+    const now = Date.now();
+    const past = new Date(now - 86_400_000).toISOString();
+    const future = new Date(now + 86_400_000).toISOString();
+    await storage.execute(
+      "INSERT INTO agent_tokens (id, agent_id, token_hash, role, created_at, expires_at) VALUES (?, ?, ?, 'admin', ?, ?)",
+      ["tok-expired", "old-admin", "hash-1", past, past],
+    );
+    await storage.execute(
+      "INSERT INTO agent_tokens (id, agent_id, token_hash, role, created_at, expires_at) VALUES (?, ?, ?, 'admin', ?, ?)",
+      ["tok-live", "live-admin", "hash-2", past, future],
+    );
+
+    const demote = await app.request("/api/v1/tokens/tok-live", {
+      method: "PATCH",
+      headers: ADM,
+      body: JSON.stringify({ role: "write" }),
+    });
+    expect(demote.status).toBe(409);
+    expect(await demote.text()).toBe("ERR|last_admin_protected");
+
+    const revoke = await app.request("/api/v1/tokens/tok-live", { method: "DELETE", headers: ADM });
+    expect(revoke.status).toBe(409);
+
+    // The expired one protects nothing, so it can go.
+    const dropExpired = await app.request("/api/v1/tokens/tok-expired", { method: "DELETE", headers: ADM });
+    expect(dropExpired.status).toBe(200);
+  });
+
+  it("114. R4: Windows-forbidden characters are refused in folder paths", async () => {
+    const { app } = suite();
+    for (const folder of ["bad:name", "a*b", "q?", 'say"hi', "a<b", "a>b", "a|b"]) {
+      const res = await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: W,
+        body: JSON.stringify({ content: "# Win Folder\n\nbody", folder }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe("ERR|invalid_folder");
+    }
+    const ok = await create(app, { content: "# Good Folder\n\nbody", folder: "work/2026" });
+    expect(ok.id).toBeTruthy();
+  });
+
+  it("115. R5: MCP read_note reads archived notes (like REST) and still refuses trash", async () => {
+    const { app } = suite();
+    const note = await create(app, { content: "# Archived Note\n\narchived body" });
+    await app.request(`/api/v1/pages/${note.id}/archive`, { method: "POST", headers: W });
+
+    const call = (id: string) =>
+      app.request("/api/v1/mcp", {
+        method: "POST",
+        headers: R,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_note", arguments: { id } } }),
+      });
+    const archived = await call(note.id);
+    expect(archived.status).toBe(200);
+    const archivedJson = (await archived.json()) as any;
+    const text = JSON.parse(archivedJson.result.content[0].text) as any;
+    expect(text.content).toContain("archived body");
+    expect(text.status).toBe("archived");
+
+    await app.request(`/api/v1/pages/${note.id}`, { method: "DELETE", headers: W });
+    const trashed = await call(note.id);
+    expect(((await trashed.json()) as any).error.code).toBe(-32004);
+  });
+
+  it("116. #8-#11: strict JSON-RPC 2.0 envelope, typed tool arguments and -32603 on a storage failure", async () => {
+    const { app } = suite();
+    const post = (payload: unknown) =>
+      app.request("/api/v1/mcp", { method: "POST", headers: R, body: JSON.stringify(payload) });
+
+    const noVersion = await post({ id: 1, method: "tools/list" });
+    expect(noVersion.status).toBe(200);
+    expect(((await noVersion.json()) as any).error.code).toBe(-32600);
+
+    const oldVersion = await post({ jsonrpc: "1.0", id: 1, method: "tools/list" });
+    expect(((await oldVersion.json()) as any).error.code).toBe(-32600);
+
+    const badInit = await post({ jsonrpc: "2.0", id: 2, method: "initialize", params: "nope" });
+    expect(badInit.status).toBe(200);
+    expect(((await badInit.json()) as any).error.code).toBe(-32602);
+
+    const badClient = await post({ jsonrpc: "2.0", id: 3, method: "initialize", params: { clientInfo: { name: 7 } } });
+    expect(((await badClient.json()) as any).error.code).toBe(-32602);
+
+    const goodInit = await post({ jsonrpc: "2.0", id: 4, method: "initialize", params: { protocolVersion: "2025-03-26", clientInfo: { name: "claude-code" } } });
+    const goodInitJson = (await goodInit.json()) as any;
+    expect(goodInitJson.id).toBe(4);
+    expect(goodInitJson.result.protocolVersion).toBe("2025-03-26");
+
+    // An object sent as `content` is a client bug, not the note "[object Object]".
+    const objectContent = await app.request("/api/v1/mcp", {
+      method: "POST",
+      headers: W,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "ingest_note", arguments: { content: { object: true } } } }),
+    });
+    expect(objectContent.status).toBe(200);
+    expect(((await objectContent.json()) as any).error.code).toBe(-32602);
+
+    // A storage exception inside a tool keeps the JSON-RPC envelope and the request id.
+    const failing = createSupernoteApp({
+      storage: {
+        query: async () => {
+          throw new Error("storage exploded");
+        },
+        first: async () => {
+          throw new Error("storage exploded");
+        },
+        execute: async () => {
+          throw new Error("storage exploded");
+        },
+        batch: async () => {
+          throw new Error("storage exploded");
+        },
+      },
+      bootstrapTokens: { "tok-read": { agentId: "muse", role: "read" } },
+    });
+    const boom = await failing.request("/api/v1/mcp", {
+      method: "POST",
+      headers: R,
+      body: JSON.stringify({ jsonrpc: "2.0", id: "boom-1", method: "tools/call", params: { name: "read_note", arguments: { id: "x" } } }),
+    });
+    expect(boom.status).toBe(200);
+    const boomJson = (await boom.json()) as any;
+    expect(boomJson.id).toBe("boom-1");
+    expect(boomJson.error.code).toBe(-32603);
+    expect(boomJson.error.data).toBe("ERR|internal_error");
+  });
+
+  it("117. #6: attachment references are matched exactly, not as a prefix of a longer key", async () => {
+    const { app } = suite();
+    const upload = async (name: string) => {
+      const form = new FormData();
+      form.set("file", new File([new Uint8Array([1, 2, 3])], name, { type: "image/png" }));
+      const res = await app.request("/api/v1/files", { method: "POST", headers: { Authorization: "Bearer tok-admin" }, body: form });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { key: string }).key;
+    };
+    const exactKey = await upload("report.png");
+    const prefixKey = await upload("photo.png");
+
+    await create(app, { content: `# Exact\n\n![r](/api/v1/files/${exactKey})` }, ADM);
+    const blocked = await app.request(`/api/v1/files/${exactKey}`, { method: "DELETE", headers: ADM });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.text()).toBe("ERR|file_in_use");
+
+    // Only `<key>x` is mentioned, which is a different key: the delete goes through.
+    await create(app, { content: `# Prefix\n\n![p](/api/v1/files/${prefixKey}x)` }, ADM);
+    const deleted = await app.request(`/api/v1/files/${prefixKey}`, { method: "DELETE", headers: ADM });
+    expect(deleted.status).toBe(200);
+  });
+
+  it("118. #4/#5: a chunked body over the cap aborts with 413 on ingest, PUT and import", async () => {
+    const { app } = suite();
+    const note = await create(app, { content: "# Chunk Target\n\nsmall" });
+    const big = new Uint8Array(2 * 1024 * 1024).fill(0x61);
+    const streamOf = (payload: Uint8Array) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload);
+          controller.close();
+        },
+      });
+
+    const ingestRes = await app.request(
+      new Request("http://localhost/api/v1/ingest", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-write", "Content-Type": "application/json" },
+        body: streamOf(big),
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(ingestRes.status).toBe(413);
+    expect(await ingestRes.text()).toBe("ERR|ingest_payload_too_large");
+
+    const putRes = await app.request(
+      new Request(`http://localhost/api/v1/pages/${note.id}`, {
+        method: "PUT",
+        headers: { Authorization: "Bearer tok-write", "Content-Type": "application/json" },
+        body: streamOf(big),
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(putRes.status).toBe(413);
+    expect(await putRes.text()).toBe("ERR|payload_too_large");
+
+    const hugeImport = new Uint8Array(6_500_000).fill(0x7b);
+    const importRes = await app.request(
+      new Request("http://localhost/api/v1/import", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-write", "Content-Type": "application/json" },
+        body: streamOf(hugeImport),
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(importRes.status).toBe(413);
+    expect(await importRes.text()).toBe("ERR|import_payload_too_large");
+  });
+
+  it("119. D-3/ZIP cap: 48 MiB ceiling, sanitised entry-name dedupe, and a hard export limit", async () => {
+    expect(ZIP_LIMITS.maxTotalBytes).toBe(48 * 1024 * 1024);
+    await expect(
+      buildZip([{ name: "a.bin", data: new Uint8Array(25 * 1024 * 1024) }, { name: "b.bin", data: new Uint8Array(25 * 1024 * 1024) }]),
+    ).rejects.toMatchObject({ code: "zip_too_large" });
+
+    const { app } = suite();
+    // Titles that differ only in a control character collapse to the same sanitised name.
+    await create(app, { content: "# Twin\u0001\n\nfirst" });
+    await create(app, { content: "# Twin\u0002\n\nsecond" });
+    const zip = await app.request("/api/v1/export/obsidian", { headers: R });
+    expect(zip.status).toBe(200);
+    const names = readZipEntries(new Uint8Array(await zip.arrayBuffer())).map((e) => e.name);
+    const twins = names.filter((n) => n.startsWith("Twin"));
+    expect(twins.length).toBe(2);
+    expect(new Set(twins).size).toBe(2);
+  });
+
+  it("120. #12: GET /tags counts across the workspace and ?tag= filters past the first page", async () => {
+    const { app } = suite();
+    await create(app, { content: "# First\n\nbody", tags: ["shared"] });
+    await create(app, { content: "# Second\n\nbody", tags: ["shared"] });
+    await create(app, { content: "# Third\n\nbody", tags: ["late"] });
+
+    const tags = (await asJson(await app.request("/api/v1/tags", { headers: R }))) as any;
+    expect(tags.ok).toBe(true);
+    const byTag = new Map(tags.items.map((row: any) => [row.tag, row.count]));
+    expect(byTag.get("shared")).toBe(2);
+    expect(byTag.get("late")).toBe(1);
+
+    const filtered = (await asJson(await app.request("/api/v1/query?limit=1&tag=late", { headers: R }))) as any;
+    expect(filtered.total).toBe(1);
+    expect(filtered.items[0].title).toBe("Third");
+
+    const invalid = await app.request(`/api/v1/query?tag=${"x".repeat(101)}`, { headers: R });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.text()).toBe("ERR|invalid_tag");
+
+    // Public in the read-only demo, like the other navigation lists.
+    const demo = suite(true).app;
+    expect((await demo.request("/api/v1/tags")).status).toBe(200);
+  });
+
+  it("121. L4/L6/#13/#18: nosniff everywhere, network-path URLs blocked, code-span pipes kept", () => {
+    for (const bad of ["//evil.example/x.png", "/\\evil.example/x.png", "\\\\evil.example\\x"]) {
+      expect(isSafeUrl(bad)).toBe(false);
+      expect(isSafeUrl(bad, { mailto: true })).toBe(false);
+    }
+    for (const ok of ["/api/v1/files/abc.png", "/logo.png", "https://example.com/a.png", "images/a.png", "#top"]) {
+      expect(isSafeUrl(ok)).toBe(true);
+    }
+    expect(splitTableRow("| `a|b` | c |")).toEqual(["`a|b`", "c"]);
+    expect(splitTableRow("| `a|b` and `c|d` | e |")).toEqual(["`a|b` and `c|d`", "e"]);
+  });
+
+  it("123. D-1 round trip: an exported ZIP imports into a fresh workspace with ids, edges, folder, pin and comments", async () => {
+    const source = suite();
+    const target = await create(source.app, { content: "# Round Target\n\ntarget body" });
+    const note = await create(
+      source.app,
+      { content: "# Round Source\n\nlinks [[Round Target]]", folder: "work/deep", pinned: true, tags: ["trip"] },
+      ADM,
+    );
+    await source.app.request(`/api/v1/pages/${note.id}/comments`, {
+      method: "POST",
+      headers: ADM,
+      body: JSON.stringify({ content: "a comment" }),
+    });
+
+    const zipRes = await source.app.request("/api/v1/export/obsidian", { headers: ADM });
+    expect(zipRes.status).toBe(200);
+    const entries = readZipEntries(new Uint8Array(await zipRes.arrayBuffer()));
+    const files = entries.map((entry) => ({ path: entry.name, content: entry.text }));
+    expect(files.some((f) => f.path === "_braidlog/manifest.json")).toBe(true);
+
+    const cloneApp = suite();
+    const imported = await cloneApp.app.request("/api/v1/import", {
+      method: "POST",
+      headers: ADM,
+      body: JSON.stringify({ files }),
+    });
+    expect(imported.status).toBe(200);
+    const result = (await imported.json()) as any;
+    expect(result.imported).toBe(2);
+    expect(result.manifest_restored).toBe(2);
+
+    const restored = await cloneApp.storage.first<{ id: string; folder: string; pinned: number; title: string }>(
+      "SELECT id, folder, pinned, title FROM memos WHERE id = ?",
+      [note.id],
+    );
+    expect(restored?.folder).toBe("work/deep");
+    expect(Number(restored?.pinned)).toBe(1);
+    expect(restored?.title).toBe("Round Source");
+
+    const edges = await cloneApp.storage.query<{ src_id: string; dst_id: string; rel: string }>(
+      "SELECT src_id, dst_id, rel FROM edges WHERE rel = 'wikilink'",
+    );
+    expect(edges.length).toBeGreaterThan(0);
+    expect(edges[0].src_id).toBe(note.id);
+    expect(edges[0].dst_id).toBe(target.id);
+
+    const comments = await cloneApp.storage.query<{ content: string }>("SELECT content FROM comments WHERE memo_id = ?", [note.id]);
+    expect(comments.map((c) => c.content)).toContain("a comment");
+  });
+
+  it("122. L4: every response (API, error, static) carries X-Content-Type-Options: nosniff", async () => {
+    const { app } = suite();
+    for (const path of ["/api/v1/health", "/api/v1/nope", "/llms.txt"]) {
+      const res = await app.request(path);
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    }
   });
 });

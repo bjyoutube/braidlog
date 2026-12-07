@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
-import { parseInlineLink, splitTableRow } from "./markdown-inline";
+import { useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import { isTableDelimiterRow, parseInlineLink, splitTableRow } from "./markdown-inline";
 import { isSafeUrl as isSafeMarkdownUrl } from "./safe-url";
 
 type Block =
@@ -47,7 +48,7 @@ function parseBlocks(content: string): Block[] {
       continue;
     }
 
-    if (/^\|.*\|$/.test(line) && i + 1 < lines.length && /^\|?[\s:|-]+\|?$/.test(lines[i + 1].trim())) {
+    if (/^\|.*\|$/.test(line) && i + 1 < lines.length && isTableDelimiterRow(splitTableRow(lines[i + 1].trim()))) {
       const header = splitTableRow(line);
       const rows: string[][] = [];
       i += 2;
@@ -115,11 +116,75 @@ function isSafeUrl(raw: string, opts?: { mailto?: boolean }): boolean {
   return isSafeMarkdownUrl(raw, opts);
 }
 
+/**
+ * #18: an image written into a note belongs to whoever wrote the note, and a third-party URL
+ * would tell that host the visitor's IP and reading time the moment the note opens. Only
+ * same-origin images (attachments under `/api/v1/files/`, `/logo.png`, relative paths) load on
+ * their own; an external `https://` image renders as a click-to-load placeholder instead.
+ */
+function isExternalImage(src: string): boolean {
+  const compact = src.trim().replace(/[\u0000-\u0020\u007f]/g, "");
+  if (compact.startsWith("//") || compact.startsWith("/\\") || compact.startsWith("\\\\")) return true;
+  if (!/^https?:\/\//i.test(compact)) return false;
+  if (typeof window === "undefined") return true;
+  try {
+    return new URL(compact, window.location.href).origin !== window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
+/** An image that only fetches a third-party host after an explicit click. */
+function MarkdownImage({
+  src,
+  alt,
+  onClick,
+  className,
+  style,
+  label,
+}: {
+  src: string;
+  alt: string;
+  onClick?: () => void;
+  className: string;
+  style?: CSSProperties;
+  label: string;
+}) {
+  const [allowed, setAllowed] = useState(() => !isExternalImage(src));
+  if (!allowed) {
+    return (
+      <button
+        type="button"
+        onClick={() => setAllowed(true)}
+        className="my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-dashed px-2.5 py-1.5 text-left text-xs"
+        style={{ borderColor: "var(--border)", color: "var(--muted)", backgroundColor: "var(--surface-2)" }}
+        title={src}
+      >
+        <span aria-hidden="true">🖼</span>
+        <span className="min-w-0 truncate">{alt || label}</span>
+        <span className="shrink-0 opacity-70">· {label}</span>
+      </button>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onClick={onClick}
+      className={className}
+      style={style}
+    />
+  );
+}
+
 function renderInline(
   text: string,
   onWikiClick?: (title: string) => void,
   keyPrefix = "i",
   onImageClick?: (src: string, alt: string) => void,
+  imageLabel = "Load external image",
 ): ReactNode[] {
   const parts: ReactNode[] = [];
   // Link/image targets may contain balanced parentheses (`.../Foo_(bar)`), so the URL part is
@@ -151,11 +216,11 @@ function renderInline(
       if (mm) {
         if (isSafeUrl(mm[2])) {
           parts.push(
-            <img
+            <MarkdownImage
               key={k}
               src={mm[2]}
               alt={mm[1]}
-              loading="lazy"
+              label={imageLabel}
               onClick={() => onImageClick?.(mm[2], mm[1])}
               className={`my-1 inline-block max-h-64 max-w-full rounded-lg border ${onImageClick ? "cursor-zoom-in" : ""}`}
               style={{ borderColor: "var(--border)" }}
@@ -220,6 +285,7 @@ export function MarkdownView({
   onToggleTask,
   onImageClick,
   taskLabel,
+  externalImageLabel,
 }: {
   content: string;
   onWikiClick?: (title: string) => void;
@@ -229,14 +295,19 @@ export function MarkdownView({
   onImageClick?: (src: string, alt: string) => void;
   /** Localised accessible name for a checklist toggle. */
   taskLabel?: string;
+  /** Localised call to action on a third-party image that has not been loaded yet. */
+  externalImageLabel?: string;
 }) {
   const blocks = parseBlocks(content);
+  const imageLabel = externalImageLabel ?? "Load external image";
+  // Every inline run gets the same label, so a paragraph image is gated the same way as a list one.
+  const ri = (text: string, key: string) => renderInline(text, onWikiClick, key, onImageClick, imageLabel);
   return (
     <div className="flex flex-col gap-1.5 break-words text-sm leading-relaxed">
       {blocks.map((block, i) => {
         switch (block.type) {
           case "heading": {
-            const inline = renderInline(block.text, onWikiClick, `h${i}`);
+            const inline = ri(block.text, `h${i}`);
             if (block.level === 1) {
               return (
                 <h1 key={i} className="mt-1 text-xl font-bold">
@@ -265,12 +336,12 @@ export function MarkdownView({
             );
           }
           case "paragraph":
-            return <p key={i}>{renderInline(block.text, onWikiClick, `p${i}`)}</p>;
+            return <p key={i}>{ri(block.text, `p${i}`)}</p>;
           case "list":
             return block.ordered ? (
               <ol key={i} className="ml-5 flex list-decimal flex-col gap-1">
                 {block.items.map((item, j) => (
-                  <li key={j}>{renderInline(item, onWikiClick, `o${i}-${j}`, onImageClick)}</li>
+                  <li key={j}>{ri(item, `o${i}-${j}`)}</li>
                 ))}
               </ol>
             ) : (
@@ -301,7 +372,7 @@ export function MarkdownView({
                         <span
                           className={`min-w-0 ${done ? "line-through opacity-60" : ""}`}
                         >
-                          {renderInline(taskMatch[2], onWikiClick, `u${i}-${j}`, onImageClick)}
+                          {ri(taskMatch[2], `u${i}-${j}`)}
                         </span>
                       </li>
                     );
@@ -309,7 +380,7 @@ export function MarkdownView({
                   return (
                     <li key={j} className="flex gap-2">
                       <span style={{ color: "var(--accent)" }}>•</span>
-                      <span className="min-w-0">{renderInline(item, onWikiClick, `u${i}-${j}`, onImageClick)}</span>
+                      <span className="min-w-0">{ri(item, `u${i}-${j}`)}</span>
                     </li>
                   );
                 })}
@@ -322,7 +393,7 @@ export function MarkdownView({
                 className="border-l-2 pl-3 text-[13px] italic"
                 style={{ borderColor: "var(--accent)", color: "var(--muted)" }}
               >
-                {renderInline(block.text, onWikiClick, `q${i}`)}
+                {ri(block.text, `q${i}`)}
               </blockquote>
             );
           case "code":
@@ -343,7 +414,7 @@ export function MarkdownView({
                     <tr>
                       {block.header.map((cell, j) => (
                         <th key={j} className="whitespace-nowrap border-b px-2.5 py-1.5 font-semibold" style={{ borderColor: "var(--border)" }}>
-                          {renderInline(cell, onWikiClick, `th${i}-${j}`)}
+                          {ri(cell, `th${i}-${j}`)}
                         </th>
                       ))}
                     </tr>
@@ -353,7 +424,7 @@ export function MarkdownView({
                       <tr key={r}>
                         {row.map((cell, c) => (
                           <td key={c} className="border-b px-2.5 py-1.5 align-top" style={{ borderColor: "var(--border)" }}>
-                            {renderInline(cell, onWikiClick, `td${i}-${r}-${c}`)}
+                            {ri(cell, `td${i}-${r}-${c}`)}
                           </td>
                         ))}
                       </tr>
@@ -364,11 +435,11 @@ export function MarkdownView({
             );
           case "image":
             return isSafeUrl(block.src) ? (
-              <img
+              <MarkdownImage
                 key={i}
                 src={block.src}
                 alt={block.alt}
-                loading="lazy"
+                label={imageLabel}
                 onClick={() => onImageClick?.(block.src, block.alt)}
                 className={`max-h-[420px] max-w-full self-start rounded-lg border ${onImageClick ? "cursor-zoom-in" : ""}`}
                 style={{ borderColor: "var(--border)" }}

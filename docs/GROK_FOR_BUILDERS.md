@@ -17,7 +17,7 @@ Braidlog is an MIT-licensed knowledge hub with no identified AGPL direct depende
 
 - **Scoped identity & conflict safety**: Token-derived actor identity (`read` / `write` / `admin`), inline editing with `expected_version` optimistic locking and a localized `409` conflict banner.
 - **Byte-level context efficiency**: Layered reads (`L0 summary -> L1 outline -> full`) with `ETag/304`, `?since_version=<N>` incremental block diffs, `?cursor=<updated_at>|<id>` keyset paging (`next_cursor`, `offset` kept), and `?format=toon` compact output for both search and list mode.
-- **Measured payloads (`npm run bench`)**: `1,454 B` (3 notes) / `4,589 B` (10 notes) L0 search vs `6,913 B` full payload.
+- **Measured payloads (`npm run bench`)**: `1,454 B` (3 notes) / `4,589 B` (10 notes) L0 search vs `7,044 B` full payload.
 - **Self-updating graph & bounded AI**: `[[Wikilink]]` mentions auto-sync temporal graph edges on ingest/edit/import; AI synonym expansion is cached (200 entries / 1h) and capped (200 per UTC day).
 - **Portable stack & interfaces**: Runs on Cloudflare Workers + D1 or Node 22 built-in SQLite via `StorageAdapter`, exposes REST + OpenAPI 3.1 + MCP JSON-RPC 2.0, integrates Grok (`grok-3-mini`) for AI insights, and supports Markdown/Obsidian import & ZIP export.
 - **UI, tests & demo**: Web UI in 5 languages (EN/KO/JA/ZH/ES), 38 passing contract tests (`tests/contract.test.ts`), and a public read-only demo deployment.

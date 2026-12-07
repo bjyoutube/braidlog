@@ -3,6 +3,10 @@
  * only allowed to become a live URL when it is http(s) — plus `mailto:` for links — or a
  * same-origin relative target. `javascript:`, `data:`, `vbscript:` and friends are rejected and
  * rendered as plain text by the markdown view instead.
+ *
+ * L4: a protocol-relative target (`//evil.example/x`) or a backslash form the browser
+ * normalises into one (`/\evil.example/x`, `\\evil.example/x`) is never a same-origin path —
+ * it silently borrows the page's scheme and points at a third party, so it is refused too.
  */
 export function isSafeUrl(raw: string, opts?: { mailto?: boolean }): boolean {
   const value = raw.trim();
@@ -16,6 +20,9 @@ export function isSafeUrl(raw: string, opts?: { mailto?: boolean }): boolean {
     if (name === "http" || name === "https") return true;
     return Boolean(opts?.mailto) && name === "mailto";
   }
+  // Network-path reference: `//host/x` or its backslash twin. Not same-origin, so not allowed.
+  if (compact.startsWith("//") || compact.startsWith("/\\") || compact.startsWith("\\\\")) return false;
+  if (compact.startsWith("\\")) return false;
   // No scheme: same-document (`#x`), absolute path (`/x`) or a relative path.
   return /^(?:\/|#|\?|\.)/.test(compact) || /^[\w%\-.~]+(?:[/?#][^\s]*)?$/.test(compact);
 }

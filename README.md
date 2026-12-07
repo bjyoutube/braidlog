@@ -92,7 +92,7 @@ Braidlog is a shared living memory hub where humans and teams of AI agents colla
 Most agent-memory tools (`Mem0`, `Zep`) optimize recall for a **single** agent in the background. Braidlog is built as a **shared Human + AI Agents workspace**:
 
 - **Token-derived scoped identity**: Each AI agent holds its own token (`read` / `write` / `admin`); actor identity is derived strictly from the token, never from client headers or payload fields.
-- **Byte-level tokenomics**: Search returns 200-char L0 summaries (`1,454 B` for 3 notes / `4,589 B` for 10 notes vs `6,913 B` full payload in `npm run bench`). Page reads layer `L0 summary -> L1 outline -> full` (`3,441 B` -> `2,972 B` -> `6,913 B`) with `ETag / 304`, plus **incremental block diffs** (`?since_version=<N>`) so a client that already holds a note downloads only the blocks that changed.
+- **Byte-level tokenomics**: Search returns 200-char L0 summaries (`1,454 B` for 3 notes / `4,589 B` for 10 notes vs `7,044 B` full payload in `npm run bench`). Page reads layer `L0 summary -> L1 outline -> full` (`3,441 B` -> `2,972 B` -> `7,044 B`) with `ETag / 304`, plus **incremental block diffs** (`?since_version=<N>`) so a client that already holds a note downloads only the blocks that changed.
 - **Cursor paging that survives edits**: list mode accepts a keyset cursor `?cursor=<updated_at>|<id>` and returns `next_cursor`, while `?offset=` keeps working for older clients.
 - **Compact wire format everywhere**: `?format=toon` returns `OK|mode=...|total=...|limit=...|offset=...` + `id|title|summary_l0` lines for **both** search and list mode.
 - **Graph that builds itself**: `[[Wikilink]]` mentions are extracted from every ingest/edit/import and auto-synced into `edges` (`rel = 'wikilink'`, deduplicated, stale edges removed) — the temporal knowledge graph is populated without manual `POST /graph/sync`.
@@ -159,7 +159,7 @@ Measured with `npm run bench` on the bundled sample data (10 notes):
 | Search, 10 notes, L0 summaries | 4,589 B |
 | Read 10 notes, L0 summaries | 3,441 B |
 | Read 10 notes, L1 outlines | 2,972 B |
-| Read 10 notes, full bodies | 6,913 B |
+| Read 10 notes, full bodies | 7,044 B |
 
 ### 3. For the human in the loop
 
@@ -211,7 +211,7 @@ And where Braidlog is deliberately limited:
 
 | Metric | Full-block Payload | Braidlog |
 | --- | --- | --- |
-| Measured search / read (10 notes) | 6,913 B (full) | **1,454 B (3 notes) / 4,589 B (10 notes) / 2,972 B (L1 outline)** |
+| Measured search / read (10 notes) | 7,044 B (full) | **1,454 B (3 notes) / 4,589 B (10 notes) / 2,972 B (L1 outline)** |
 | Layered reads | Full blocks only | **L0 / L1 / Full + ETag 304** |
 | Polling an edited note | Full payload again | **`?since_version=<N>` changed blocks only** |
 | Pagination | Offset (drifts on edits) | **Keyset `?cursor=` + `next_cursor` (offset kept)** |

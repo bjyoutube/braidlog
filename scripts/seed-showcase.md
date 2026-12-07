@@ -34,7 +34,7 @@ Search returns compact L0 summaries instead of full documents, and page reads ar
 | Search L0 (10 notes) | **4,589 B** | scan the whole workspace |
 | Summary view (10 notes) | **3,441 B** | title + L0 for a whole feed |
 | L1 outline | **2,972 B** | headings only, for planning |
-| Full body | **6,913 B** | deep read of one note |
+| Full body | **7,044 B** | deep read of one note |
 | `?format=toon` | **2,823 B** | the same 10 rows as 4,589 B of JSON — compact pipe format for agent-to-agent hops |
 | `?since_version=<N>` | **changed blocks only** | poll a note you already hold |
 

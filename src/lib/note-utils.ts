@@ -409,6 +409,9 @@ export function normalizeFolder(raw: string): string | null {
     .map((segment) => segment.trim())
     .filter((segment) => segment !== "" && segment !== ".");
   if (segments.length === 0) return "";
+  // A folder becomes a real directory on export (and in an Obsidian vault), so Windows
+  // forbidden characters are refused here instead of being silently mangled downstream.
+  if (segments.some((segment) => /[<>:"|?*]/.test(segment))) return null;
   if (segments.some((segment) => segment === ".." || segment.length > 80)) return null;
   const folder = segments.join("/");
   return folder.length > 200 ? null : folder;
@@ -458,7 +461,9 @@ async function deflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
 export const ZIP_LIMITS = {
   maxEntries: 5_000,
   maxEntryBytes: 64 * 1024 * 1024,
-  maxTotalBytes: 256 * 1024 * 1024,
+  // A Cloudflare Worker has 128 MB of memory and building a ZIP needs the raw entries plus the
+  // archive itself: 48 MiB of source data stays well inside that, where 256 MiB could never fit.
+  maxTotalBytes: 48 * 1024 * 1024,
 } as const;
 
 export class ZipLimitError extends Error {
