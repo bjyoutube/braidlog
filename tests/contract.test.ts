@@ -3628,6 +3628,20 @@ describe("Final integration patch (D1 cursor, deflate ZIP, manifest restore, ato
     expect(splitTableRow("| plain | cells |")).toEqual(["plain", "cells"]);
   });
 
+  it("107. An unexpected storage exception answers 500 JSON ERR|internal_error, not plain text", async () => {
+    const boom = async () => {
+      throw new Error("storage exploded");
+    };
+    const app = createSupernoteApp({
+      storage: { query: boom, first: boom, execute: boom, batch: boom } as unknown as NodeSqliteAdapter,
+      bootstrapTokens: { "tok-write": { agentId: "rina-main", role: "write" } },
+    });
+    const res = await app.request("/api/v1/trash", { headers: H_WRITE });
+    expect(res.status).toBe(500);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(await res.json()).toEqual({ ok: false, error: "ERR|internal_error" });
+  });
+
   it("106. Responses carry a Content-Security-Policy and Referrer-Policy: no-referrer", async () => {
     const { app } = setupTestApp();
     for (const path of ["/api/v1/health", "/api/v1/query?limit=1"]) {
