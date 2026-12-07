@@ -2314,14 +2314,15 @@ export function createSupernoteApp(deps: AppDeps) {
       const batchIds = new Set<string>();
       const batchCommentIds = new Set<string>();
       for (const item of validated) {
-        const exists = batchHashes.has(item.hash) || batchIds.has(item.id)
-          ? { id: item.id, status: "normal" }
+        const inBatch = batchHashes.has(item.hash) || batchIds.has(item.id);
+        const exists = inBatch
+          ? null
           : await deps.storage.first<{ id: string; status: string }>(
               "SELECT id, status FROM memos WHERE ingest_hash = ? OR id = ?",
               [item.hash, item.id],
             );
-        if (exists) {
-          if (exists.status === "trashed" && !batchHashes.has(item.hash) && !batchIds.has(item.id)) {
+        if (inBatch || exists) {
+          if (exists && exists.status === "trashed") {
             // Importing an identical note that sits in the trash restores it.
             statements.push({
               sql: "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
@@ -2331,6 +2332,7 @@ export function createSupernoteApp(deps: AppDeps) {
             wikilinkSources.push({ id: exists.id, markdown: item.clean });
             vectorTargets.push({ id: exists.id, title: extractTitle(item.clean), body: item.clean });
           } else {
+            // Already present, either in the store or twice inside this same payload.
             skipped++;
             skippedDetail.push({ path: item.path, reason: "duplicate" });
           }
