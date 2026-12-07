@@ -3636,5 +3636,10 @@ describe("Final integration patch (D1 cursor, deflate ZIP, manifest restore, ato
       expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
       expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     }
+    // Static assets bypass the Worker, so the same policy ships as a `_headers` file.
+    const headersFile = readFileSync(new URL("../web/public/_headers", import.meta.url), "utf8");
+    expect(headersFile).toContain("Content-Security-Policy: default-src 'self'");
+    expect(headersFile).toContain("frame-ancestors 'none'");
+    expect(headersFile).toContain("Referrer-Policy: no-referrer");
   });
 });
