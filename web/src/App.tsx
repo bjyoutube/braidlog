@@ -838,13 +838,15 @@ export function App() {
         setInviteOutput(link);
         setInviteShare({ url: link, text: `${t("invite.title")} · Braidlog` });
         const ok = await copyText(link);
-        setInviteMsg({ kind: ok ? "ok" : "err", text: ok ? t("invite.humanLinkCopied") : t("invite.createFailed") });
+        // The token exists either way; if the clipboard is blocked, point at the box below
+        // instead of reporting a failed creation the user would retry into `agent_exists`.
+        setInviteMsg({ kind: "ok", text: ok ? t("invite.humanLinkCopied") : t("invite.copyManual") });
       } else {
         const prompt = agentOnboardingPrompt(origin, data.token);
         setInviteOutput(prompt);
         setInviteShare(null);
         const ok = await copyText(prompt);
-        setInviteMsg({ kind: ok ? "ok" : "err", text: ok ? t("invite.agentPromptCopied") : t("invite.createFailed") });
+        setInviteMsg({ kind: "ok", text: ok ? t("invite.agentPromptCopied") : t("invite.copyManual") });
       }
       setInviteName("");
       if (myRole === "admin") await loadTokens();

@@ -2439,6 +2439,7 @@ describe("Collaboration & admin features (14 checks)", () => {
       "comments.demoDisabled",
       "error.actionFailed",
       "invite.copyAgain",
+      "invite.copyManual",
       "invite.secureNote",
       "trash.adminOnly",
       "support.bug",
