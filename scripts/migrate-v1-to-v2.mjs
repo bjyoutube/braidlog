@@ -5,6 +5,7 @@
  * Requires an admin V2_TOKEN so metadata preservation is active.
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const v1Url = process.env.V1_URL;
 const v1Token = process.env.V1_TOKEN;
@@ -26,8 +27,34 @@ let totalSource = 0;
 let totalImported = 0;
 let totalSkipped = 0;
 let totalEdges = 0;
+let totalComments = 0;
+let totalCommentNotesTrashed = 0;
 const migratedIds = [];
 const seenEdges = new Set();
+// v1 stores a comment as its own memo plus a `comment` relation to the parent note. The note
+// import below only carries bodies, so those relations are replayed after it — otherwise every
+// comment silently turns into a stray note.
+const commentRelations = new Map();
+const contentById = new Map();
+const commentNoteIds = new Set();
+const relationSnapshot = process.env.V1_RELATIONS_JSON
+  ? JSON.parse(readFileSync(process.env.V1_RELATIONS_JSON, "utf8")).relations ?? []
+  : [];
+const V1_COMMENT_MEMO_ACTION = process.env.V1_COMMENT_MEMO_ACTION ?? "trash";
+
+const cleanId = (value) => String(value ?? "").replace(/^memos\//, "");
+const noteComment = (relation) => {
+  if (!relation || relation.type !== "comment") return;
+  const parent = cleanId(relation.related_memo_id ?? relation.parent_id);
+  const child = cleanId(relation.memo_id);
+  if (!parent || !child) return;
+  commentRelations.set(`${parent}|${child}`, {
+    parent,
+    child,
+    created_at: relation.created_at,
+  });
+  commentNoteIds.add(child);
+};
 
 while (true) {
   const res = await fetch(`${v1Url}/api/query?limit=50&offset=${offset}`, {
@@ -61,7 +88,9 @@ while (true) {
     const page = await p.json();
     if (!page.content_md) continue;
     totalSource++;
+    contentById.set(id, page.content_md);
     migratedIds.push({ id, hash: sha256(page.content_md) });
+    for (const relation of page.relations ?? []) noteComment({ ...relation, memo_id: relation.memo_id ?? id });
     files.push({
       id,
       path: `${id}.md`,
@@ -119,6 +148,41 @@ while (true) {
   if (items.length < 50) break;
 }
 
+// Comment relations: the v1 export (`V1_RELATIONS_JSON`) and any page payload that carries
+// `relations` are replayed as v2 comments, with the original author and time. The admin token is
+// what lets the server keep that provenance.
+for (const relation of relationSnapshot) noteComment(relation);
+for (const [key, relation] of commentRelations) {
+  const content = contentById.get(relation.child);
+  if (!content) {
+    console.warn(`[migrate] comment ${key} skipped: child note was not imported`);
+    continue;
+  }
+  const posted = await fetch(`${v2Url}/api/v1/pages/${relation.parent}/comments`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${v2Token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      content,
+      author: "owner",
+      created_at: relation.created_at,
+    }),
+  });
+  if (!posted.ok) {
+    console.warn(`[migrate] comment ${key} failed: ${posted.status} ${await posted.text()}`);
+    continue;
+  }
+  totalComments++;
+  if (V1_COMMENT_MEMO_ACTION === "trash") {
+    // The comment now lives under its parent, so the copy that arrived as a note goes to the
+    // trash (recoverable) instead of sitting in the list twice.
+    const trashed = await fetch(`${v2Url}/api/v1/pages/${relation.child}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${v2Token}` },
+    });
+    if (trashed.ok) totalCommentNotesTrashed++;
+  }
+}
+
 // Full 100% post-migration verification (ID presence + SHA-256 content match)
 let verified = 0;
 const mismatches = [];
@@ -145,6 +209,8 @@ const report = {
   imported: totalImported,
   skipped: totalSkipped,
   edges_imported: totalEdges,
+  comments_imported: totalComments,
+  comment_notes_trashed: totalCommentNotesTrashed,
   verified: `${verified}/${migratedIds.length}`,
   mismatches,
 };

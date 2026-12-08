@@ -8,3 +8,8 @@ BOOTSTRAP_TOKEN=
 
 # Optional: an xAI (Grok) key for the AI Insight panel. Workers AI is used otherwise.
 # XAI_API_KEY=
+
+# Optional: extra ids treated as people rather than agents for the 👤/🤖 badge, comma-separated.
+# The generic words human, owner, admin, user, web and ui always count as people, and anyone who
+# signs in is counted too; this is only for a token that should read as a person.
+# HUMAN_ACTORS=
