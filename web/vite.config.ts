@@ -16,6 +16,25 @@ export default defineConfig({
   build: {
     outDir: "../dist-web",
     emptyOutDir: true,
-    rollupOptions: { maxParallelFileOps: 2 },
+    rollupOptions: {
+      maxParallelFileOps: 2,
+      output: {
+        // Keep mermaid, cytoscape, d3, and @file-viewer out of manualChunks so they remain
+        // in their own on-demand chunks and are never pulled into an eager vendor bundle.
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "vendor-react";
+          if (/node_modules\/lucide-react\//.test(id)) return "vendor-icons";
+          if (
+            /node_modules\/(react-markdown|remark-[^/]+|rehype-[^/]+|micromark[^/]*|mdast[^/]*|unified|hast[^/]*|dompurify|katex)\//.test(
+              id,
+            )
+          ) {
+            return "vendor-markdown";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });
