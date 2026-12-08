@@ -38,6 +38,16 @@ import { roleLabel } from "../lib/note-utils";
 import { THEMES } from "../types";
 import type { FolderRow, Role, ViewScope } from "../types";
 
+/**
+ * Optional support address, baked in at build time (`VITE_SUPPORT_EMAIL`).
+ *
+ * A build that does not set it renders no mail link, so a public bundle never carries the
+ * owner's personal address in its JavaScript.
+ */
+const SUPPORT_EMAIL = String(
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_SUPPORT_EMAIL ?? "",
+).trim();
+
 /** The drag handlers a folder row or the trash zone needs to accept a dropped note card. */
 export type DropProps = {
   onDragOver: (e: ReactDragEvent) => void;
@@ -501,9 +511,13 @@ export function Sidebar({
                   <span aria-hidden="true" className="opacity-40">
                     ·
                   </span>
-                  <a href="mailto:podobong@gmail.com" className="hover:underline">
-                    {t("support.email")}
-                  </a>
+                  {/* The address comes from the build, not the source: a public bundle must not
+                      publish the owner's personal inbox. Unset → no mail link at all. */}
+                  {SUPPORT_EMAIL ? (
+                    <a href={`mailto:${SUPPORT_EMAIL}`} className="hover:underline">
+                      {t("support.email")}
+                    </a>
+                  ) : null}
                 </div>
               </div>
             </>
@@ -560,7 +574,9 @@ export function Sidebar({
                   setFolderFilter(null);
                   setActorFilter(null);
                   setScope("all");
-                  void loadList("", { scope: "all", folder: null, actor: null });
+                  // The tag is part of the request, not just of state: clearing it here and
+                  // leaving it out of `loadList` still sent the old tag to the server.
+                  void loadList("", { scope: "all", folder: null, actor: null, tag: null });
                 } else {
                   applyScope(entry.id);
                 }
@@ -672,7 +688,13 @@ export function Sidebar({
             <button
               type="button"
               aria-pressed={tagFilter === null}
-              onClick={() => setTagFilter(null)}
+              onClick={() => {
+                // "All tags" shows everything again: the tag must leave the server query too.
+                setTagFilter(null);
+                // `undefined` keeps the current search text; only the tag leaves the request.
+                void loadList(undefined, { tag: null });
+                onClose?.();
+              }}
               className={`flex min-h-[28px] items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] ${
                 tagFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
               }`}

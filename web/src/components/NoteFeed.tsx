@@ -260,7 +260,7 @@ export function NoteFeed({
                       }
                     }}
                     placeholder={t("search.placeholder")}
-                    className="h-full min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+                    className="h-full min-w-0 flex-1 rounded bg-transparent text-[13px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   />
                   {(searchText || search) && (
                     <button
@@ -300,7 +300,17 @@ export function NoteFeed({
                   {tagFilter && (
                     <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
                       #{tagFilter}
-                      <button type="button" aria-label={t("search.clear")} onClick={() => setTagFilter(null)} className="hover:opacity-80">
+                      <button
+                        type="button"
+                        aria-label={t("search.clear")}
+                        onClick={() => {
+                          // Clearing the chip must clear the server filter too, or the list keeps
+                          // showing only that tag while the chip says it is gone.
+                          setTagFilter(null);
+                          void loadList(search, { tag: null });
+                        }}
+                        className="hover:opacity-80"
+                      >
                         <X className="size-3.5" />
                       </button>
                     </span>
@@ -367,7 +377,7 @@ export function NoteFeed({
                     onChange={(e) => setComposerFolder(e.target.value)}
                     placeholder={t("note.folderPlaceholder")}
                     aria-label={t("note.folderPlaceholder")}
-                    className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
+                    className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
                     style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                   />
                   <label
@@ -393,7 +403,7 @@ export function NoteFeed({
                     onPaste={(e) => void handleEditorPaste("draft", e)}
                     onDrop={(e) => void handleEditorDrop("draft", e)}
                     placeholder={t("composer.placeholder")}
-                    className={`w-full resize-none bg-transparent text-[14px] leading-relaxed outline-none ${
+                    className={`w-full resize-none rounded bg-transparent text-[14px] leading-relaxed outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                       composerFull ? "min-h-0 flex-1" : ""
                     }`}
                   />
@@ -436,7 +446,7 @@ export function NoteFeed({
                       : demoMode
                         ? t("attach.disabledDemo")
                         : !blobEnabled
-                          ? t("attach.disabledNoBlob")
+                          ? t("attach.unavailable")
                           : t("editor.pasteHint")}
                   </span>
                   <button
@@ -455,12 +465,22 @@ export function NoteFeed({
 
               {/* Feed toolbar: count + list/gallery */}
               <div className="mt-1 flex items-center justify-between gap-2">
-                <span className="truncate text-[12px]" style={{ color: "var(--muted)" }}>
+                <span className="flex min-w-0 items-center gap-1.5 truncate text-[12px]" style={{ color: "var(--muted)" }}>
                   {tagFilter
                     ? `#${tagFilter}`
                     : search
                       ? `${t("search.applied")} · “${search}”`
-                      : `${visibleItems.length} / ${totalNotes}`}
+                      : listError
+                        ? `— / ${totalNotes}`
+                        : `${visibleItems.length} / ${totalNotes}`}
+                  {listLoading && items.length > 0 && (
+                    <span
+                      className="inline-block size-3 shrink-0 animate-spin rounded-full border border-current border-t-transparent"
+                      role="status"
+                      aria-label={t("common.loadingMore")}
+                      style={{ opacity: 0.6 }}
+                    />
+                  )}
                 </span>
                 <div
                   className="flex h-9 items-center gap-0.5 rounded-lg border p-0.5"
@@ -531,7 +551,15 @@ export function NoteFeed({
                 </div>
               ) : visibleItems.length === 0 ? (
                 <div className="stitch-card px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
-                  {tagFilter ? t("empty.filter") : search ? t("empty.search") : t("empty.notes")}
+                  {tagFilter
+                    ? t("empty.filter")
+                    : search
+                      ? t("empty.search")
+                      : scope === "archived"
+                        ? t("empty.archived")
+                        : scope === "pinned"
+                          ? t("empty.pinned")
+                          : t("empty.notes")}
                 </div>
               ) : (
                 <>
@@ -593,9 +621,13 @@ export function NoteFeed({
                               {formatStamp(item.updated_at, locale)}
                             </time>
                           </span>
-                          <span className="flex min-w-0 items-center gap-1 truncate whitespace-nowrap">
-                            {item.folder ? `${item.folder} · ` : ""}
-                            {actorKind(item.last_actor, item.actor_kind) === "agent" ? "🤖" : "👤"} {item.last_actor} · v{item.version}
+                          <span className="flex min-w-0 items-center gap-1 whitespace-nowrap">
+                            {/* `text-overflow` does nothing on a flex container: the text needs an
+                                inner element, or `owner-bootstrap` gets cut mid-word with no “…”. */}
+                            <span className="min-w-0 truncate">
+                              {item.folder ? `${item.folder} · ` : ""}
+                              {actorKind(item.last_actor, item.actor_kind) === "agent" ? "🤖" : "👤"} {item.last_actor} · v{item.version}
+                            </span>
                           </span>
                         </div>
                         <h3
@@ -614,19 +646,36 @@ export function NoteFeed({
                         >
                           {item.summary_l0}
                         </p>
-                          <div className="mt-2.5 flex items-end justify-between gap-2">
+                          <div
+                            className={
+                              viewMode === "gallery"
+                                ? // Two columns on a phone leave ~140px for this footer: the tag
+                                  // chips and the link share the width better stacked than side by
+                                  // side, where the chips collapsed to “#…” and the metadata was cut.
+                                  "mt-auto flex flex-col gap-1.5 pt-2.5"
+                                : "mt-auto flex items-end justify-between gap-2 pt-2.5"
+                            }
+                          >
                           <div className="flex min-w-0 flex-wrap gap-1">
                             {itemTags.map((tag) => (
+                              // `--muted` on `--surface-2` was 4.09:1 in the default light theme;
+                              // the soft accent text token clears AA in every theme.
                               <span
                                 key={tag}
-                                className="max-w-full truncate rounded-full px-1.5 py-0.5 text-xs"
-                                style={{ backgroundColor: "var(--surface-2)", color: "var(--muted)" }}
+                                className="min-w-14 max-w-full truncate rounded-full px-1.5 py-0.5 text-xs"
+                                style={{ backgroundColor: "var(--surface-2)", color: "var(--accent-soft-text)" }}
                               >
                                 #{tag}
                               </span>
                             ))}
                           </div>
-                          <span className="flex shrink-0 items-center gap-1">
+                          <span
+                            className={
+                              viewMode === "gallery"
+                                ? "flex shrink-0 items-center justify-end gap-1 self-end"
+                                : "flex shrink-0 items-center gap-1"
+                            }
+                          >
                             {/* 수정은 카드에서도 한 번에: 목록에서 바로 편집기로 들어간다. */}
                             <button
                               type="button"
@@ -641,7 +690,7 @@ export function NoteFeed({
                             >
                               <Pencil className="size-3.5" />
                             </button>
-                            <span className="text-xs font-medium" style={{ color: "var(--accent)" }}>
+                            <span className="text-xs font-medium" style={{ color: "var(--accent-soft-text)" }}>
                               {t("note.expand")} →
                             </span>
                           </span>

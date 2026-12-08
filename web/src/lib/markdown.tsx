@@ -217,7 +217,10 @@ function renderInline(
       const link = parseInlineLink(tok);
       const mm = link ? [tok, link.label, link.url] : null;
       if (mm) {
-        if (onFileClick && isPreviewableDocument(mm[2])) {
+        // Safety first: `isPreviewableDocument` only looks at the extension, so a
+        // `javascript:` or protocol-relative URL ending in `.pdf` would otherwise skip the URL
+        // check entirely and reach the viewer.
+        if (isSafeUrl(mm[2]) && onFileClick && isPreviewableDocument(mm[2])) {
           // `![report](...pdf)` is a document, not an image: open it in the viewer.
           parts.push(
             <button

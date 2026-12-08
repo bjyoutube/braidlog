@@ -19,6 +19,8 @@ export interface Env {
   BUILD_SHA?: string;
   DEPLOYED_AT?: string;
   READ_ONLY_DEMO?: string;
+  /** Trust `X-Forwarded-For` behind your own proxy. Unset on the plain Workers route. */
+  TRUST_PROXY?: string;
 }
 
 function createWorkerAi(env: Env): AiAdapter | undefined {
@@ -118,6 +120,7 @@ export default {
       deployedAt: env.DEPLOYED_AT,
       readOnlyDemo: env.READ_ONLY_DEMO === "true",
       humanActors: env.HUMAN_ACTORS,
+      trustProxy: env.TRUST_PROXY === "true",
       bootstrapTokens: Object.keys(bootstrapTokens).length > 0 ? bootstrapTokens : undefined,
       // The human sign-in tables are created on first use when `wrangler d1 migrations apply`
       // could not run (a deploy-only API token cannot touch D1). See storage/schema.ts.

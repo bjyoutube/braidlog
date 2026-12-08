@@ -41,19 +41,31 @@ function loadViewer(): Promise<ViewerApi> {
     script.src = VIEWER_SCRIPT;
     script.dataset.braidlogViewer = "1";
     const started = Date.now();
+    let settled = false;
+    /**
+     * A failed load leaves nothing behind: the promise is dropped (so the next open starts a
+     * fresh attempt) and the dead `<script>` is removed (a script element that already errored
+     * never re-runs, so reusing it would fail forever).
+     */
+    const fail = (reason: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(timer);
+      loadPromise = null;
+      if (!window.__braidlogViewer) script.remove();
+      reject(new Error(reason));
+    };
     const timer = window.setInterval(() => {
       if (window.__braidlogViewer) {
+        if (settled) return;
+        settled = true;
         window.clearInterval(timer);
         resolve(window.__braidlogViewer);
       } else if (Date.now() - started > 15_000) {
-        window.clearInterval(timer);
-        reject(new Error("viewer_load_timeout"));
+        fail("viewer_load_timeout");
       }
     }, 50);
-    script.addEventListener("error", () => {
-      window.clearInterval(timer);
-      reject(new Error("viewer_script_failed"));
-    });
+    script.addEventListener("error", () => fail("viewer_script_failed"), { once: true });
     if (!existing) document.head.appendChild(script);
   });
   return loadPromise;

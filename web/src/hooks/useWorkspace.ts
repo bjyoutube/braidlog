@@ -125,6 +125,13 @@ export function useWorkspace() {
   const [dragging, setDragging] = useState(false);
   const swipeRef = useRef<{ x: number; y: number; active: boolean | null }>({ x: 0, y: 0, active: null });
   const detailReqRef = useRef(0);
+  // Which `/query` answer owns the list. A filter, a search or a scope change issues a new
+  // request; the older one may still be on the wire, and its rows must not overwrite the newer
+  // answer (the classic "click All notes, see the tag's page arrive last" bug).
+  const listReqRef = useRef(0);
+  // One flag press at a time: a double tap used to send the same pin/archive/checklist write twice.
+  const memoFlagBusyRef = useRef(false);
+  const taskBusyRef = useRef(false);
   // #16: which note the pane is actually showing. An async answer (history, reload-latest) that
   // comes back after the user moved to another note is discarded instead of repainting that note.
   const openNoteIdRef = useRef<string | null>(null);
@@ -199,6 +206,7 @@ export function useWorkspace() {
   const [commentBusy, setCommentBusy] = useState(false);
   const commentFileRef = useRef<HTMLInputElement | null>(null);
   const [toast, setToast] = useState("");
+  const toastTimerRef = useRef<number | null>(null);
 
   // Markdown toolbar (composer + inline editor): cursors, uploads and fullscreen.
   const draftRef = useRef<HTMLTextAreaElement>(null);
@@ -219,8 +227,13 @@ export function useWorkspace() {
   }, [locale]);
 
   const showToast = (message: string) => {
+    // A second toast used to be cleared by the *first* toast's timer, cutting the new one short.
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     setToast(message);
-    window.setTimeout(() => setToast(""), 4000);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast("");
+    }, 4000);
   };
 
   useEffect(() => {
@@ -237,6 +250,14 @@ export function useWorkspace() {
       setComposerFull(false);
       setEditorFull(false);
       setLightbox(null);
+      // These overlays were only closable by their buttons or the backdrop; a keyboard user who
+      // tabbed off the button (or a phone with a hardware keyboard) had no way out with Esc.
+      setPwOpen(false);
+      setShareOpen(false);
+      setDocPreview(null);
+      setAccountMenuOpen(false);
+      setAccountSub("none");
+      setThemeMenuOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -314,6 +335,10 @@ export function useWorkspace() {
       return;
     }
     if (wantedScope === "graph") return;
+    // The tag is resolved here (not from state later) so a caller that clears the filter can
+    // pass `{ tag: null }` and be sure the request does not carry the old tag.
+    const wantedTag = opts?.tag !== undefined ? opts.tag : tagFilter;
+    const reqId = ++listReqRef.current;
     setListLoading(true);
     try {
       const params = new URLSearchParams({ limit: "40" });
@@ -322,9 +347,9 @@ export function useWorkspace() {
       if (wantedFolder !== null) params.set("folder", wantedFolder);
       if (wantedActor) params.set("actor", wantedActor);
       // #12: the tag filter is a server-side scope, so it reaches notes past the first page.
-      const wantedTag = opts?.tag !== undefined ? opts.tag : tagFilter;
       if (wantedTag) params.set("tag", wantedTag);
       const res = await fetch(`/api/v1/query?${params.toString()}`, { headers: authHeaders() });
+      if (reqId !== listReqRef.current) return;
       if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
         // A stale token in storage must not hide the public demo notes.
         setToken("demo-public-readonly");
@@ -342,6 +367,8 @@ export function useWorkspace() {
         return;
       }
       const data = await res.json();
+      // A newer request owns the screen now: this answer (an old filter, an old scope) is stale.
+      if (reqId !== listReqRef.current) return;
       const list = (data.items ?? []) as MemoSummary[];
       const tot = Number(data.total ?? list.length);
       // A row that moved on (another writer, another device) makes its cached body stale: drop it
@@ -356,7 +383,10 @@ export function useWorkspace() {
       // keeps the rest one press away instead of silently ending at 40 notes.
       setNextCursor((data.next_cursor as string | null | undefined) ?? null);
       setListError(null);
-      if (!q.trim()) {
+      // `allItems` feeds the sidebar's tag/actor counts and must stay the whole workspace: a
+      // filtered page (search, tag, folder, actor) no longer overwrites it, or clearing a filter
+      // would leave the chrome describing the filtered set.
+      if (!q.trim() && !wantedTag && !wantedActor && wantedFolder === null) {
         setAllItems(list);
         setWorkspaceTotal(tot);
       }
@@ -364,11 +394,11 @@ export function useWorkspace() {
       void loadFolders();
       void loadTags();
       // The five notes a thumb is most likely to hit next, fetched while the reader scans the list.
-      if (!q.trim() && !wantedTag) warmTopNotes(list);
+      if (!q.trim() && !wantedTag && reqId === listReqRef.current) warmTopNotes(list);
     } catch {
-      setListError("error");
+      if (reqId === listReqRef.current) setListError("error");
     } finally {
-      setListLoading(false);
+      if (reqId === listReqRef.current) setListLoading(false);
     }
   };
 
@@ -416,6 +446,8 @@ export function useWorkspace() {
 
   const loadMore = async () => {
     if (!nextCursor || loadingMore) return;
+    // Page 2 belongs to the list the reader is on now; a filter change meanwhile makes it moot.
+    const reqId = listReqRef.current;
     setLoadingMore(true);
     try {
       const params = new URLSearchParams({ limit: "40", cursor: nextCursor });
@@ -428,11 +460,13 @@ export function useWorkspace() {
       const res = await fetch(`/api/v1/query?${params.toString()}`, {
         headers: authHeaders(),
       });
+      if (reqId !== listReqRef.current) return;
       if (!res.ok) {
         setListError("error");
         return;
       }
       const data = await res.json();
+      if (reqId !== listReqRef.current) return;
       const page = (data.items ?? []) as MemoSummary[];
       // Compute the merge outside the state updater: calling `setAllItems` inside it made React
       // run a second state update during render (N5).
@@ -444,7 +478,7 @@ export function useWorkspace() {
       setNextCursor((data.next_cursor as string | null | undefined) ?? null);
       setListError(null);
     } catch {
-      setListError("error");
+      if (reqId === listReqRef.current) setListError("error");
     } finally {
       setLoadingMore(false);
     }
@@ -457,6 +491,26 @@ export function useWorkspace() {
     if (nextToken === token) {
       void loadList("");
       return;
+    }
+    // A different credential is a different reader: nothing from the previous session may stay
+    // on screen while the new one loads (a stale note body was readable across sign-ins).
+    cache.clear();
+    openNoteIdRef.current = null;
+    detailReqRef.current += 1;
+    setSelectedId(null);
+    setDetail(null);
+    setDetailBodyPending(false);
+    setDetailPreview(null);
+    setDetailLoading(false);
+    setDetailError(null);
+    setEditing(false);
+    setComments([]);
+    setCommentDraft("");
+    setCommentBusy(false);
+    setInsightMd("");
+    setStatsRows([]);
+    if (window.location.pathname.startsWith("/memo/")) {
+      window.history.replaceState(null, "", "/");
     }
     setToken(nextToken);
   };
@@ -472,9 +526,25 @@ export function useWorkspace() {
     localStorage.removeItem("sn2.token");
     setAccountMenuOpen(false);
     setAccountSub("none");
+    // Everything that belonged to the reader goes with the token — including the open note's
+    // address, or reloading the page would ask the server for a note this tab may no longer read.
+    cache.clear();
+    openNoteIdRef.current = null;
+    detailReqRef.current += 1;
+    window.history.replaceState(null, "", "/");
+    setSelectedId(null);
     setDetail(null);
+    setDetailBodyPending(false);
+    setDetailPreview(null);
+    setDetailError(null);
+    setEditing(false);
+    setComments([]);
+    setCommentDraft("");
+    setInsightMd("");
+    setStatsRows([]);
     setItems([]);
     setAllItems([]);
+    setWorkspaceTotal(null);
     setMyRole(null);
     setMyName(null);
     setToken("");
@@ -654,6 +724,9 @@ export function useWorkspace() {
       if (list.length > 0) showToast(t("comments.imageOnly"));
       return;
     }
+    // Compression is slow enough that the reader can move on; the photo belongs in the draft of
+    // the note it was attached to, not in whatever comment box is open when it finishes.
+    const targetNoteId = openNoteIdRef.current;
     setCommentAttachBusy(true);
     try {
       const compressed = await compressImage(image, { maxEdge: 1400, quality: 0.7 });
@@ -666,6 +739,7 @@ export function useWorkspace() {
         showToast(t("comments.imageOnly"));
         return;
       }
+      if (openNoteIdRef.current !== targetNoteId) return;
       setCommentDraft((draft) => {
         const sep = draft && !draft.endsWith("\n") ? "\n" : "";
         return `${draft}${sep}![사진](${dataUrl})`;
@@ -871,7 +945,9 @@ export function useWorkspace() {
     const timer = window.setTimeout(() => {
       setSearch(trimmed);
       setTagFilter(null);
-      void loadList(trimmed);
+      // State updates are not visible to the request issued in the same tick: pass the cleared
+      // tag explicitly, or the search would still be filtered by the tag it just dropped.
+      void loadList(trimmed, { tag: null });
     }, 300);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1147,7 +1223,9 @@ export function useWorkspace() {
           updated_at: saved.updated_at ?? new Date().toISOString(),
         });
         setEditing(false);
-        await openDetail(detail.id);
+        // Only re-open the saved note if the reader is still on it: a save that lands after they
+        // moved to another note must not yank the pane back.
+        if (openNoteIdRef.current === detail.id) await openDetail(detail.id);
         await loadList(search);
       } else if (res.status === 409) {
         // Optimistic lock lost: someone edited (or moved) this note first. Keep the draft and say so.
@@ -1268,7 +1346,9 @@ export function useWorkspace() {
   };
 
   const setMemoFlag = async (field: "pinned" | "status") => {
-    if (!detail || demoMode) return;
+    if (!detail || demoMode || memoFlagBusyRef.current) return;
+    // The request belongs to the note that was open when the button was pressed.
+    const targetId = detail.id;
     const action =
       field === "pinned"
         ? detail.pinned
@@ -1277,34 +1357,46 @@ export function useWorkspace() {
         : detail.status === "archived"
           ? "unarchive"
           : "archive";
-    const res = await fetch(`/api/v1/pages/${detail.id}/${action}`, { method: "POST", headers: authHeaders() });
-    if (!res.ok) {
+    memoFlagBusyRef.current = true;
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(targetId)}/${action}`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        showToast(t("error.actionFailed"));
+        return;
+      }
+      // The flag routes answer with the note's new version/flags — fold them into the cache so the
+      // pane never flickers back to the state it had before the press.
+      const saved = (await res.json().catch(() => ({}))) as {
+        version?: number;
+        pinned?: boolean;
+        status?: string;
+        updated_at?: string;
+      };
+      cache.patchDetail(targetId, (prev) => ({
+        ...prev,
+        version: typeof saved.version === "number" ? saved.version : prev.version,
+        pinned: saved.pinned ?? prev.pinned,
+        status: saved.status ?? prev.status,
+        updated_at: saved.updated_at ?? prev.updated_at,
+      }));
+      if (openNoteIdRef.current === targetId) await openDetail(targetId);
+      await loadList(search);
+    } catch {
       showToast(t("error.actionFailed"));
-      return;
+    } finally {
+      memoFlagBusyRef.current = false;
     }
-    // The flag routes answer with the note's new version/flags — fold them into the cache so the
-    // pane never flickers back to the state it had before the press.
-    const saved = (await res.json().catch(() => ({}))) as {
-      version?: number;
-      pinned?: boolean;
-      status?: string;
-      updated_at?: string;
-    };
-    const prev = cache.detailOf(detail.id) ?? detail;
-    cache.setDetail(detail.id, {
-      ...prev,
-      version: typeof saved.version === "number" ? saved.version : prev.version,
-      pinned: saved.pinned ?? prev.pinned,
-      status: saved.status ?? prev.status,
-      updated_at: saved.updated_at ?? prev.updated_at,
-    });
-    await openDetail(detail.id);
-    await loadList(search);
   };
 
   // --- Checklist toggle from the rendered note (indexes task items in reading order) ---
   const toggleTaskAt = async (taskIndex: number) => {
-    if (!detail || demoMode) return;
+    if (!detail || demoMode || taskBusyRef.current) return;
+    // A checklist toggle rewrites the whole body, so two quick taps would race on the version:
+    // one at a time, and always against the note it was pressed on.
+    const targetId = detail.id;
     const lines = detail.content_md.split("\n");
     let seen = -1;
     let target = -1;
@@ -1321,26 +1413,33 @@ export function useWorkspace() {
     lines[target] = lines[target].replace(/^(\s*[-*+]\s+\[)([ xX])(\])/, (_m, a: string, b: string, c: string) =>
       `${a}${b.trim() ? " " : "x"}${c}`,
     );
-    const res = await fetch(`/api/v1/pages/${detail.id}`, {
-      method: "PUT",
-      headers: authHeaders(),
-      body: JSON.stringify({ expected_version: detail.version, content_md: lines.join("\n") }),
-    });
-    if (res.ok) {
-      const saved = (await res.json().catch(() => ({}))) as { version?: number; updated_at?: string };
-      const prev = cache.detailOf(detail.id) ?? detail;
-      cache.setDetail(detail.id, {
-        ...prev,
-        content_md: lines.join("\n"),
-        version: typeof saved.version === "number" ? saved.version : prev.version,
-        updated_at: saved.updated_at ?? new Date().toISOString(),
+    const nextContent = lines.join("\n");
+    taskBusyRef.current = true;
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(targetId)}`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body: JSON.stringify({ expected_version: detail.version, content_md: nextContent }),
       });
-      await openDetail(detail.id);
-      await loadList(search);
-    } else if (res.status === 409) {
-      showToast(t("note.editConflict"));
-    } else {
+      if (res.ok) {
+        const saved = (await res.json().catch(() => ({}))) as { version?: number; updated_at?: string };
+        cache.patchDetail(targetId, (prev) => ({
+          ...prev,
+          content_md: nextContent,
+          version: typeof saved.version === "number" ? saved.version : prev.version,
+          updated_at: saved.updated_at ?? new Date().toISOString(),
+        }));
+        if (openNoteIdRef.current === targetId) await openDetail(targetId);
+        await loadList(search);
+      } else if (res.status === 409) {
+        showToast(t("note.editConflict"));
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } catch {
       showToast(t("error.actionFailed"));
+    } finally {
+      taskBusyRef.current = false;
     }
   };
 
@@ -1351,7 +1450,7 @@ export function useWorkspace() {
       return false;
     }
     if (!blobEnabled) {
-      showToast(t("attach.disabledNoBlob"));
+      showToast(t("attach.unavailable"));
       return false;
     }
     setUploading(true);
@@ -1451,15 +1550,20 @@ export function useWorkspace() {
 
   const handleInsight = async () => {
     if (!detail || insightLoading || detailBodyPending) return;
+    const targetId = detail.id;
+    const source = detail.content_md;
     setInsightLoading(true);
     try {
       const res = await fetch("/api/v1/app/insights", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ content: detail.content_md }),
+        body: JSON.stringify({ content: source }),
       });
       if (res.ok) {
         const j = await res.json();
+        // The reader may have opened another note while the model was thinking; its insight
+        // must not appear under this one.
+        if (openNoteIdRef.current !== targetId) return;
         setInsightMd(j.summary || "");
       } else {
         showToast(t("error.insightFailed"));
@@ -1482,22 +1586,42 @@ export function useWorkspace() {
     });
   };
 
-  const handleImportFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  /**
+   * Import the chosen markdown files.
+   *
+   * Returns whether anything was imported, so the dialog can say what happened instead of
+   * closing on a failure. The list is accepted as Files too: the dialog holds the picked files in
+   * its own state (so it can show what is about to be sent) rather than posting on `change`.
+   */
+  const handleImportFiles = async (fileList: FileList | File[] | null): Promise<boolean> => {
+    const picked = Array.from(fileList ?? []);
+    if (picked.length === 0) return false;
     const files: Array<{ path: string; content: string }> = [];
-    for (const f of Array.from(fileList)) {
+    for (const f of picked) {
       if (f.name.endsWith(".md") || f.name.endsWith(".txt")) {
         files.push({ path: f.name, content: await f.text() });
       }
     }
-    const res = await fetch("/api/v1/import", {
-      method: "POST",
-      headers: authHeaders(),
-      body: JSON.stringify({ files }),
-    });
-    if (res.ok) {
-      setImportOpen(false);
-      await loadList(search);
+    if (files.length === 0) {
+      showToast(t("import.none"));
+      return false;
+    }
+    try {
+      const res = await fetch("/api/v1/import", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ files }),
+      });
+      if (res.ok) {
+        setImportOpen(false);
+        await loadList(search);
+        return true;
+      }
+      showToast(t("error.importFailed"));
+      return false;
+    } catch {
+      showToast(t("error.importFailed"));
+      return false;
     }
   };
 
@@ -1693,7 +1817,10 @@ export function useWorkspace() {
       if (res.ok) {
         setTrashRows((prev) => prev.filter((row) => row.id !== id));
         showToast(t("trash.restored"));
+        // A restored note's body may have changed in the trash, and comments cached before it
+        // was deleted do not describe it any more.
         cache.forgetDetail(id);
+        cache.forgetComments(id);
         await loadList(search);
       } else {
         showToast(t("error.actionFailed"));
@@ -1765,7 +1892,7 @@ export function useWorkspace() {
         showToast(t("history.restored"));
         // Restoring a version rewrites the body behind our back: drop the cached copy.
         cache.forgetDetail(detail.id);
-        await openDetail(detail.id);
+        if (openNoteIdRef.current === detail.id) await openDetail(detail.id);
         await loadList(search);
       } else if (res.status === 409) {
         showToast(t("note.editConflict"));
@@ -1781,24 +1908,33 @@ export function useWorkspace() {
   // --- Comments ---
   const postComment = async () => {
     if (!detail || demoMode || commentBusy || !commentDraft.trim()) return;
+    // The request, the cache and the cleared draft all belong to the note the writer was on;
+    // a reply that lands after they moved on is cached under *its* id and nowhere else.
+    const targetId = detail.id;
+    const text = commentDraft.trim();
     setCommentBusy(true);
     try {
-      const res = await fetch(`/api/v1/pages/${detail.id}/comments`, {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(targetId)}/comments`, {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ content: commentDraft.trim() }),
+        body: JSON.stringify({ content: text }),
       });
       if (res.ok) {
         const data = (await res.json()) as { comment: CommentRow };
         // What we just wrote is the note's discussion now: keep the cache honest so reopening the
         // note paints this comment at 0ms instead of flashing it in again.
-        const next = [...(cache.commentsOf(detail.id) ?? comments), data.comment];
-        rememberComments(detail.id, next);
-        setComments(next);
-        setCommentDraft("");
+        const base = cache.commentsOf(targetId) ?? (openNoteIdRef.current === targetId ? comments : []);
+        const next = [...base, data.comment];
+        rememberComments(targetId, next);
+        if (openNoteIdRef.current === targetId) {
+          setComments(next);
+          setCommentDraft("");
+        }
       } else {
         showToast(t("error.actionFailed"));
       }
+    } catch {
+      showToast(t("error.actionFailed"));
     } finally {
       setCommentBusy(false);
     }
@@ -1848,7 +1984,7 @@ export function useWorkspace() {
       return;
     }
     if (!blobEnabled) {
-      showToast(t("attach.disabledNoBlob"));
+      showToast(t("attach.unavailable"));
       return;
     }
     setToolbarTarget(kind);

@@ -123,9 +123,48 @@ export async function createLibsqlAdapter(opts: {
 }
 
 /**
+ * Split a migration script into statements, keeping a `CREATE TRIGGER ... BEGIN ... END;` body
+ * whole.
+ *
+ * Splitting on `;` cut `0002_fts5.sql` inside its triggers: the FTS rows then never followed an
+ * insert (and the leftover fragments failed). Trigger bodies are the one place a semicolon is not
+ * a statement end, so the splitter tracks `BEGIN`/`END` while a trigger is being defined.
+ */
+export function splitSqlScript(script: string): string[] {
+  const out: string[] = [];
+  let buffer = "";
+  let inTrigger = false;
+  for (const char of script) {
+    buffer += char;
+    if (!inTrigger) {
+      if (/^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i.test(buffer) && /\bBEGIN\b/i.test(buffer)) {
+        inTrigger = true;
+        continue;
+      }
+      if (char === ";") {
+        const statement = buffer.trim().replace(/;+$/, "").trim();
+        if (statement) out.push(statement);
+        buffer = "";
+      }
+      continue;
+    }
+    // Inside a trigger: only the semicolon that closes `END` ends the statement.
+    if (char === ";" && /\bEND\s*;?$/i.test(buffer.trimEnd())) {
+      const statement = buffer.trim().replace(/;+$/, "").trim();
+      if (statement) out.push(statement);
+      buffer = "";
+      inTrigger = false;
+    }
+  }
+  const last = buffer.trim().replace(/;+$/, "").trim();
+  if (last) out.push(last);
+  return out;
+}
+
+/**
  * Apply plain SQL (the `migrations/*.sql` files) to a brand-new libsql database. Multi-statement
- * scripts are split on `;` at the end of a line so a fresh Turso database gets the same schema as
- * a D1 migration.
+ * scripts are split by `splitSqlScript` so a fresh Turso database gets the same schema as a D1
+ * migration, triggers included.
  */
 export async function applyLibsqlSchema(adapter: LibsqlStorageAdapter, ...scripts: string[]): Promise<void> {
   for (const script of scripts) {
@@ -135,8 +174,8 @@ export async function applyLibsqlSchema(adapter: LibsqlStorageAdapter, ...script
       .split(/\r?\n/)
       .filter((line) => !line.trim().startsWith("--"))
       .join("\n");
-    for (const chunk of cleaned.split(";")) {
-      const sql = chunk.trim();
+    for (const statement of splitSqlScript(cleaned)) {
+      const sql = statement.replace(/;+$/, "").trim();
       if (sql) await adapter.execute(sql);
     }
   }

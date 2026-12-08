@@ -41,6 +41,9 @@ const app = createSupernoteApp({
   buildSha: process.env.BUILD_SHA ?? "node-local",
   readOnlyDemo,
   humanActors: process.env.HUMAN_ACTORS,
+  // The Node server is normally reached through its own proxy/load balancer, so the forwarded
+  // client address may be trusted here; a bare Worker deployment leaves this off.
+  trustProxy: process.env.TRUST_PROXY === "true",
 });
 
 // Serve the built web client (dist-web) when it exists, so `npm run dev:demo`

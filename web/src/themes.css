@@ -85,7 +85,8 @@
   --muted: #65594A;
   --accent: #B45309;
   --accent-soft: rgba(180, 83, 9, 0.12);
-  --accent-soft-text: #92400E;
+  /* #92400E read 4.45:1 on this soft surface; one step deeper clears AA on every light screen. */
+  --accent-soft-text: #78350F;
   --badge: #D97706;
 }
 
@@ -101,7 +102,8 @@
   --muted: #475569;
   --accent: #0F766E;
   --accent-soft: rgba(15, 118, 110, 0.12);
-  --accent-soft-text: #0F766E;
+  /* The accent itself was 3.81:1 on the selected tab; the darker tone keeps the teal and AA. */
+  --accent-soft-text: #115E59;
   --badge: #0EA5E9;
 }
 

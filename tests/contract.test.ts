@@ -5000,3 +5000,272 @@ describe("Public share links", () => {
     expect((await app.request(`/api/v1/public/pages/${share.token}`)).status).toBe(404);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 2026-12-09 audit patch: SSRF through IPv6-mapped forms, session revocation, the reserved
+// login slot, honest graph edges, and a libsql schema whose triggers actually apply.
+// ---------------------------------------------------------------------------
+
+import { ChangeFeed, isAllowedWebhookUrl } from "../src/lib/change-feed.js";
+import { splitSqlScript } from "../src/storage/libsql-adapter.js";
+
+describe("2026-12-09 patch: SSRF, sessions, graph edges and libsql triggers", () => {
+  const ADMIN = { Authorization: "Bearer tok-admin", "Content-Type": "application/json" };
+  const WRITE = { Authorization: "Bearer tok-write", "Content-Type": "application/json" };
+  const READ = { Authorization: "Bearer tok-read" };
+
+  function setup() {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      buildSha: "audit-patch",
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner", role: "admin" },
+        "tok-write": { agentId: "rina-audit", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    return { app, storage };
+  }
+
+  const create = async (app: ReturnType<typeof setup>["app"], content: string) =>
+    (await asJson(
+      await app.request("/api/v1/ingest", { method: "POST", headers: WRITE, body: JSON.stringify({ content }) }),
+    )) as { id: string; version: number };
+
+  it("139. a webhook can no longer reach loopback through an IPv4-mapped IPv6 literal", () => {
+    // The old guard only compared the text with `::1`, so every one of these got through.
+    for (const host of [
+      "[::ffff:127.0.0.1]",
+      "[::ffff:7f00:1]",
+      "[0:0:0:0:0:ffff:7f00:1]",
+      "[::ffff:169.254.169.254]",
+      "[64:ff9b::a9fe:a9fe]",
+      "[::ffff:10.0.0.1]",
+      "[::ffff:c0a8:101]",
+    ]) {
+      expect(isAllowedWebhookUrl(`http://${host}/hook`), host).toBe(false);
+    }
+    // Ordinary IPv6 and IPv4 hosts are still allowed.
+    expect(isAllowedWebhookUrl("https://[2606:4700::1111]/hook")).toBe(true);
+    expect(isAllowedWebhookUrl("https://example.com/hook")).toBe(true);
+    expect(isAllowedWebhookUrl("http://127.0.0.1/hook", true)).toBe(true);
+  });
+
+  it("140. registration and the test route both refuse a mapped-loopback webhook", async () => {
+    const { app, storage } = setup();
+    const created = await app.request("/api/v1/webhooks", {
+      method: "POST",
+      headers: ADMIN,
+      body: JSON.stringify({ url: "http://[::ffff:127.0.0.1]:9/hook" }),
+    });
+    expect(created.status).toBe(400);
+    expect(await created.text()).toBe("ERR|invalid_webhook_url");
+
+    // A row written before the guard existed is re-checked when a test delivery asks for it, so an
+    // older hook cannot be used as an SSRF probe either.
+    const good = (await asJson(
+      await app.request("/api/v1/webhooks", {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ url: "https://example.com/hook" }),
+      }),
+    )) as { id: string };
+    await storage.execute("UPDATE webhooks SET url = ? WHERE id = ?", ["http://[::ffff:127.0.0.1]:9/hook", good.id]);
+    const tested = await app.request(`/api/v1/webhooks/${good.id}/test`, { method: "POST", headers: ADMIN });
+    expect(tested.status).toBe(400);
+    expect(await tested.text()).toBe("ERR|invalid_webhook_url");
+  });
+
+  it("141. the login answer is no-store, an unreadable session expiry is refused, an unknown role is 400", async () => {
+    const { app, storage } = setup();
+    await app.request("/api/v1/auth/users", {
+      method: "POST",
+      headers: ADMIN,
+      body: JSON.stringify({ username: "auditor", password: "temporary-pass-1" }),
+    });
+    const login = await app.request("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "auditor", password: "temporary-pass-1" }),
+    });
+    expect(login.status).toBe(200);
+    expect(login.headers.get("cache-control")).toBe("no-store");
+    const session = (await asJson(login)) as { token: string };
+    const H = { Authorization: `Bearer ${session.token}` };
+    expect((await app.request("/api/v1/auth/me", { headers: H })).status).toBe(200);
+
+    // A session whose expiry cannot be read is not "valid forever".
+    await storage.execute("UPDATE human_sessions SET expires_at = NULL WHERE username = ?", ["auditor"]);
+    expect((await app.request("/api/v1/auth/me", { headers: H })).status).toBe(401);
+    await storage.execute("UPDATE human_sessions SET expires_at = 'not-a-date' WHERE username = ?", ["auditor"]);
+    expect((await app.request("/api/v1/auth/me", { headers: H })).status).toBe(401);
+
+    const badRole = await app.request("/api/v1/auth/users", {
+      method: "POST",
+      headers: ADMIN,
+      body: JSON.stringify({ username: "typoed", password: "temporary-pass-1", role: "supruser" }),
+    });
+    expect(badRole.status).toBe(400);
+    expect(await badRole.text()).toBe("ERR|invalid_role");
+  });
+
+  it("142. a block patch over 1 MiB is refused before the note changes", async () => {
+    const { app, storage } = setup();
+    const note = await create(app, "# Patch Cap\n\nbody");
+    const huge = "y".repeat(1_200_000);
+    const res = await app.request(`/api/v1/pages/${note.id}/blocks`, {
+      method: "PATCH",
+      headers: WRITE,
+      body: JSON.stringify({ expected_version: 1, ops: [{ op: "replace", target: "b1", text: huge }] }),
+    });
+    expect(res.status).toBe(413);
+    expect(await res.text()).toBe("ERR|payload_too_large");
+    const row = await storage.first<{ version: number; content: string }>(
+      "SELECT version, content FROM memos WHERE id = ?",
+      [note.id],
+    );
+    expect(row?.version).toBe(1);
+    expect(row?.content).toContain("body");
+  });
+
+  it("143. PUT answers with updated_at so the pane can paint the saved note exactly", async () => {
+    const { app } = setup();
+    const note = await create(app, "# Stamp\n\none");
+    const put = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: WRITE,
+      body: JSON.stringify({ expected_version: 1, content_md: "# Stamp\n\ntwo" }),
+    });
+    expect(put.status).toBe(200);
+    const body = (await asJson(put)) as { updated_at?: string };
+    expect(typeof body.updated_at).toBe("string");
+    expect(Number.isFinite(Date.parse(String(body.updated_at)))).toBe(true);
+  });
+
+  it("144. purging a note takes its share link and wikilink reference with it", async () => {
+    const { app, storage } = setup();
+    const note = await create(app, "# Purge Target\n\nbody");
+    const source = await create(app, "# Purge Source\n\n[[Purge Target]]");
+    const share = (await asJson(
+      await app.request(`/api/v1/pages/${note.id}/share`, { method: "POST", headers: ADMIN }),
+    )) as { token: string };
+    expect(share.token).toBeTruthy();
+
+    const purge = await app.request(`/api/v1/pages/${note.id}?hard=true`, { method: "DELETE", headers: ADMIN });
+    expect(purge.status).toBe(200);
+
+    const shares = await storage.query("SELECT memo_id FROM public_shares WHERE memo_id = ?", [note.id]);
+    expect(shares.length).toBe(0);
+    // The source note is untouched, but it is no longer an inbound reference of the purged id.
+    const refs = await storage.query("SELECT src_id FROM wikilink_refs WHERE src_id = ?", [source.id]);
+    expect(refs.length).toBe(1); // its own [[Purge Target]] mention is still recorded
+    const edges = await storage.query("SELECT id FROM edges WHERE dst_id = ? OR src_id = ?", [note.id, note.id]);
+    expect(edges.length).toBe(0);
+  });
+
+  it("145. a burst of wrong passwords is stopped by a slot reserved before hashing", async () => {
+    const { app } = setup();
+    const attempt = () =>
+      app.request("/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "burst-audit", password: "wrong-every-time" }),
+      });
+    const statuses: number[] = [];
+    for (let i = 0; i < 9; i++) statuses.push((await attempt()).status);
+    expect(statuses.slice(0, 7).every((status) => status === 401)).toBe(true);
+    expect(statuses[7]).toBe(429);
+    expect(statuses[8]).toBe(429);
+  });
+
+  it("146. the graph keeps no edge whose endpoint is trashed or archived", async () => {
+    const { app } = setup();
+    const target = await create(app, "# Edge Target\n\nbody");
+    const source = await create(app, "# Edge Source\n\n[[Edge Target]]");
+    const trashed = await create(app, "# Edge Trashed\n\n[[Edge Source]]");
+
+    const before = (await asJson(await app.request("/api/v1/graph?limit=50", { headers: READ }))) as {
+      edges: Array<{ src_id: string; dst_id: string }>;
+    };
+    expect(before.edges.some((edge) => edge.src_id === source.id && edge.dst_id === target.id)).toBe(true);
+    expect(before.edges.some((edge) => edge.src_id === trashed.id)).toBe(true);
+
+    await app.request(`/api/v1/pages/${target.id}/archive`, { method: "POST", headers: WRITE });
+    await app.request(`/api/v1/pages/${trashed.id}`, { method: "DELETE", headers: WRITE });
+
+    const after = (await asJson(await app.request("/api/v1/graph?limit=50", { headers: READ }))) as {
+      edges: Array<{ src_id: string; dst_id: string }>;
+    };
+    expect(after.edges.some((edge) => edge.src_id === source.id && edge.dst_id === target.id)).toBe(false);
+    expect(after.edges.some((edge) => edge.src_id === trashed.id || edge.dst_id === trashed.id)).toBe(false);
+
+    const one = (await asJson(await app.request(`/api/v1/graph/${source.id}`, { headers: READ }))) as {
+      edges: Array<{ dst_id: string }>;
+    };
+    expect(one.edges.some((edge) => edge.dst_id === target.id)).toBe(false);
+  });
+
+  it("147. splitSqlScript keeps a trigger body whole", () => {
+    const statements = splitSqlScript(ftsSql);
+    expect(statements).toHaveLength(4); // the virtual table and three triggers
+    const trigger = statements.find((sql) => sql.includes("memos_ai")) ?? "";
+    expect(trigger).toContain("INSERT INTO memos_fts");
+    expect(trigger.trimEnd().endsWith("END")).toBe(true);
+  });
+
+  it("148. the libsql schema applies 0002 and its triggers follow insert, update and delete", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "braidlog-fts-"));
+    const adapter = await createLibsqlAdapter({ url: `file:${join(dir, "fts.db")}` });
+    await applyLibsqlSchema(adapter, initSql, ftsSql);
+    const { app } = setup();
+    expect(app).toBeTruthy();
+
+    await adapter.execute(
+      "INSERT INTO memos (id, content, title, summary_l0, headings_json, tags_json, version, last_actor, status, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', '[]', 1, 'audit', 'normal', ?, ?)",
+      ["fts-1", "# Alpha Note\n\nunique-token-alpha", "Alpha Note", "body", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"],
+    );
+    const afterInsert = await adapter.query<{ memo_id: string }>("SELECT memo_id FROM memos_fts WHERE memo_id = ?", ["fts-1"]);
+    expect(afterInsert).toHaveLength(1);
+
+    await adapter.execute("UPDATE memos SET content = ?, title = ? WHERE id = ?", [
+      "# Beta Note\n\nunique-token-beta",
+      "Beta Note",
+      "fts-1",
+    ]);
+    const afterUpdate = await adapter.query<{ memo_id: string }>("SELECT memo_id FROM memos_fts WHERE memo_id = ?", ["fts-1"]);
+    expect(afterUpdate).toHaveLength(1);
+    const hit = await adapter.query<{ memo_id: string }>(
+      // FTS5 reads a bare `a-b` as `a NOT b`, so the phrase is quoted as one token.
+      "SELECT memo_id FROM memos_fts WHERE memos_fts MATCH ?",
+      ['"unique-token-beta"'],
+    );
+    expect(hit.map((row) => row.memo_id)).toEqual(["fts-1"]);
+
+    await adapter.execute("DELETE FROM memos WHERE id = ?", ["fts-1"]);
+    const afterDelete = await adapter.query<{ memo_id: string }>("SELECT memo_id FROM memos_fts WHERE memo_id = ?", ["fts-1"]);
+    expect(afterDelete).toHaveLength(0);
+    adapter.close();
+  });
+
+  it("149. revoking a credential closes exactly the streams it opened", async () => {
+    const feed = new ChangeFeed();
+    const owned = feed.subscribe({}, undefined, { sessionId: "s-1" });
+    const other = feed.subscribe({}, undefined, { sessionId: "s-2" });
+    const ownedReader = owned.stream.getReader();
+    const otherReader = other.stream.getReader();
+    await ownedReader.read(); // hello
+    await otherReader.read();
+    expect(feed.subscriberCount).toBe(2);
+
+    expect(feed.closeForCredentials({ sessionIds: ["someone-else"] })).toBe(0);
+    expect(feed.subscriberCount).toBe(2);
+    expect(feed.closeForCredentials({ sessionIds: ["s-1"] })).toBe(1);
+    expect(feed.subscriberCount).toBe(1);
+    expect((await ownedReader.read()).done).toBe(true);
+    await otherReader.cancel();
+    owned.close();
+    other.close();
+    expect(feed.subscriberCount).toBe(0);
+  });
+});

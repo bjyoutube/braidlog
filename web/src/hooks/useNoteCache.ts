@@ -7,6 +7,12 @@
  * - a cached body is re-verified with `If-None-Match` and costs a 304 when nobody touched it;
  * - at most two warm requests in flight, so prefetching never starves the open it serves;
  * - a different credential is a different reader: every cache is dropped when the token changes.
+ *
+ * Two more rules were added after the 2026-12 audit:
+ * - a reply that belongs to an older credential generation is thrown away instead of being
+ *   written into the new session's cache (signing out mid-fetch used to leak the old reader's
+ *   notes into the next one);
+ * - the caches are LRU-bounded, so a long session on a phone cannot grow them without limit.
  */
 
 import { useEffect, useRef } from "react";
@@ -30,6 +36,21 @@ export interface NoteCache {
   commentsAge: (id: string) => number;
   forgetDetail: (id: string) => void;
   forgetComments: (id: string) => void;
+  /** Drop everything (a command hook, and what a credential change does on its own). */
+  clear: () => void;
+}
+
+/** Bodies and discussions kept per session: enough for the list a thumb walks, bounded. */
+export const NOTE_CACHE_LIMIT = 50;
+
+function remember<T>(map: Map<string, T>, key: string, value: T): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > NOTE_CACHE_LIMIT) {
+    const oldest = map.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
 }
 
 export function useNoteCache(token: string): NoteCache {
@@ -48,6 +69,14 @@ export function useNoteCache(token: string): NoteCache {
   const commentsAtRef = useRef<Map<string, number>>(new Map());
   const commentsInflightRef = useRef<Map<string, Promise<CommentsFetch>>>(new Map());
   const warmTimersRef = useRef<number[]>([]);
+  // Bumped whenever the credential changes (or `clear()` runs). A reply that started under an
+  // older generation must not be written into the cache the *new* reader will see.
+  const generationRef = useRef(0);
+
+  const clearWarmTimers = () => {
+    for (const timer of warmTimersRef.current) window.clearTimeout(timer);
+    warmTimersRef.current = [];
+  };
 
   // --- Note bodies: one memory cache, one shared request per note ---------------------------------
   // The staging D1 lives in the US, so `/api/v1/pages/:id` costs a few hundred ms on a Korean
@@ -61,9 +90,15 @@ export function useNoteCache(token: string): NoteCache {
     // The server's ETag is `"v<version>-<updated_at>"`, which the cached copy can rebuild exactly.
     // A note nobody touched then costs a 304 instead of its whole body.
     if (cached) headers["If-None-Match"] = `"v${cached.version}-${cached.updated_at}"`;
-    const request = (async (): Promise<DetailFetch> => {
+    const generation = generationRef.current;
+    const stillCurrent = () => generationRef.current === generation;
+    // A holder, not the variable itself: the request's `finally` compares its own promise with
+    // whatever the map holds *now*, and a newer request for the same note must keep its slot.
+    const holder: { promise?: Promise<DetailFetch> } = {};
+    const request: Promise<DetailFetch> = (async (): Promise<DetailFetch> => {
       try {
         const res = await fetch(`/api/v1/pages/${encodeURIComponent(id)}`, { headers });
+        if (!stillCurrent()) return { detail: null, status: "error" };
         if (res.status === 304) return { detail: cached ?? null, status: "unchanged" };
         if (res.status === 404) {
           detailCacheRef.current.delete(id);
@@ -71,14 +106,18 @@ export function useNoteCache(token: string): NoteCache {
         }
         if (!res.ok) return { detail: null, status: "error" };
         const loaded = (await res.json()) as MemoDetail;
-        detailCacheRef.current.set(id, loaded);
+        if (!stillCurrent()) return { detail: null, status: "error" };
+        remember(detailCacheRef.current, id, loaded);
         return { detail: loaded, status: "ok" };
       } catch {
         return { detail: null, status: "error" };
       } finally {
-        detailInflightRef.current.delete(id);
+        // Only this request may clear its own slot: a newer request for the same note (issued
+        // after `clear()`) must keep its in-flight entry.
+        if (holder.promise && detailInflightRef.current.get(id) === holder.promise) detailInflightRef.current.delete(id);
       }
     })();
+    holder.promise = request;
     detailInflightRef.current.set(id, request);
     return request;
   };
@@ -87,21 +126,26 @@ export function useNoteCache(token: string): NoteCache {
   const readComments = (id: string): Promise<CommentsFetch> => {
     const inflight = commentsInflightRef.current.get(id);
     if (inflight) return inflight;
-    const request = (async (): Promise<CommentsFetch> => {
+    const generation = generationRef.current;
+    const holder: { promise?: Promise<CommentsFetch> } = {};
+    const request: Promise<CommentsFetch> = (async (): Promise<CommentsFetch> => {
       try {
         const res = await fetch(`/api/v1/pages/${encodeURIComponent(id)}/comments`, { headers: authHeaders() });
+        if (generationRef.current !== generation) return { rows: null, status: "error" };
         if (!res.ok) return { rows: null, status: "error" };
         const data = (await res.json()) as { items?: CommentRow[] };
         const rows = data.items ?? [];
-        commentsCacheRef.current.set(id, rows);
+        if (generationRef.current !== generation) return { rows: null, status: "error" };
+        remember(commentsCacheRef.current, id, rows);
         commentsAtRef.current.set(id, Date.now());
         return { rows, status: "ok" };
       } catch {
         return { rows: null, status: "error" };
       } finally {
-        commentsInflightRef.current.delete(id);
+        if (holder.promise && commentsInflightRef.current.get(id) === holder.promise) commentsInflightRef.current.delete(id);
       }
     })();
+    holder.promise = request;
     commentsInflightRef.current.set(id, request);
     return request;
   };
@@ -116,7 +160,7 @@ export function useNoteCache(token: string): NoteCache {
 
   /** Keep the cache honest after a write, so the next open does not fetch what we just made. */
   const rememberComments = (id: string, rows: CommentRow[]) => {
-    commentsCacheRef.current.set(id, rows);
+    remember(commentsCacheRef.current, id, rows);
     commentsAtRef.current.set(id, Date.now());
   };
 
@@ -133,21 +177,35 @@ export function useNoteCache(token: string): NoteCache {
   /**
    * Prefetch the notes at the top of a freshly loaded list, staggered so the first paint and the
    * readable list keep the bandwidth they need.
+   *
+   * The old cleanup captured `warmTimersRef.current` once and cleared that array later, while
+   * `warmTopNotes` kept pushing new timers into a *new* array — so every list reload left the
+   * previous batch of timers running into a cached, replaced screen.
    */
   const warmTopNotes = (list: MemoSummary[]) => {
-    for (const timer of warmTimersRef.current) window.clearTimeout(timer);
+    clearWarmTimers();
     warmTimersRef.current = list.slice(0, 5).map((row, i) =>
       window.setTimeout(() => prefetchDetail(row.id), 140 + i * 160),
     );
   };
 
+  const clear = () => {
+    generationRef.current += 1;
+    detailCacheRef.current.clear();
+    detailInflightRef.current.clear();
+    commentsCacheRef.current.clear();
+    commentsAtRef.current.clear();
+    commentsInflightRef.current.clear();
+    clearWarmTimers();
+  };
+
   const detailOf = (id: string) => detailCacheRef.current.get(id);
   const setDetail = (id: string, next: MemoDetail) => {
-    detailCacheRef.current.set(id, next);
+    remember(detailCacheRef.current, id, next);
   };
   const patchDetail = (id: string, patch: (prev: MemoDetail) => MemoDetail) => {
     const prev = detailCacheRef.current.get(id);
-    if (prev) detailCacheRef.current.set(id, patch(prev));
+    if (prev) remember(detailCacheRef.current, id, patch(prev));
   };
   const commentsOf = (id: string) => commentsCacheRef.current.get(id);
   const commentsAge = (id: string) => commentsAtRef.current.get(id) ?? 0;
@@ -162,20 +220,13 @@ export function useNoteCache(token: string): NoteCache {
   // A different credential is a different reader: nothing cached under the old one may be shown
   // to the next person who signs in on this tab.
   useEffect(() => {
-    detailCacheRef.current.clear();
-    detailInflightRef.current.clear();
-    commentsCacheRef.current.clear();
-    commentsAtRef.current.clear();
-    commentsInflightRef.current.clear();
+    clear();
+    // `clear` only touches refs; it is stable enough for this effect's purpose.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
   // Sweep the prefetch timers when the app unmounts (they only warm a cache; nothing to flush).
-  useEffect(() => {
-    const timers = warmTimersRef.current;
-    return () => {
-      for (const timer of timers) window.clearTimeout(timer);
-    };
-  }, []);
+  useEffect(() => () => clearWarmTimers(), []);
 
   return {
     readDetail,
@@ -191,5 +242,6 @@ export function useNoteCache(token: string): NoteCache {
     commentsAge,
     forgetDetail,
     forgetComments,
+    clear,
   };
 }

@@ -33,7 +33,7 @@ export function MarkdownToolbar({
   onPickFile,
 }: MarkdownToolbarProps) {
     const fileBlocked = demoMode || !blobEnabled;
-    const fileTitle = demoMode ? t("attach.disabledDemo") : !blobEnabled ? t("attach.disabledNoBlob") : t("editor.file");
+    const fileTitle = demoMode ? t("attach.disabledDemo") : !blobEnabled ? t("attach.unavailable") : t("editor.file");
     const btn =
       "stitch-btn h-8 w-8 min-w-0 justify-center p-0 hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent";
     return (

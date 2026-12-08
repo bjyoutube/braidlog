@@ -7,6 +7,7 @@
  * here decides to open anything on its own.
  */
 
+import { useEffect, useRef, useState } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { Copy, Globe, Lock, RotateCcw, Share2, Sparkles, Trash2, UserPlus, X } from "lucide-react";
 import type { createTranslator, Locale } from "../i18n";
@@ -105,7 +106,7 @@ export interface ModalsProps {
 
   importOpen: boolean;
   setImportOpen: Dispatch<SetStateAction<boolean>>;
-  handleImportFiles: (files: FileList | null) => void;
+  handleImportFiles: (files: FileList | File[] | null) => Promise<boolean> | void;
 
   toast: string;
   toastRef: RefObject<HTMLDivElement>;
@@ -201,6 +202,26 @@ export function Modals({
   statsRows,
 }: ModalsProps) {
   const roleLabelOf = (role: Role) => roleOf(role);
+  // The import dialog keeps what was picked until the person presses the button — a browser file
+  // picker that posted on `change` gave no chance to see (or drop) what was about to be imported.
+  const [importFiles, setImportFiles] = useState<File[]>([]);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importDropHot, setImportDropHot] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (importOpen) return;
+    setImportFiles([]);
+    setImportBusy(false);
+    setImportDropHot(false);
+  }, [importOpen]);
+
+  const numberFormat = new Intl.NumberFormat(locale);
+  const formatTransfer = (bytes: number): string => {
+    const value = Number(bytes) || 0;
+    if (value < 1024) return `${numberFormat.format(value)} B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  };
   return (
     <>
       {lightbox && (
@@ -285,7 +306,7 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setWikiPreview(null)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
@@ -322,7 +343,7 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setShareOpen(false)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
@@ -429,7 +450,7 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setPwOpen(false)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
@@ -506,7 +527,7 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setInviteOpen(false)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
@@ -751,7 +772,7 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setTrashOpen(false)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
@@ -839,7 +860,7 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setHistoryOpen(false)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
@@ -975,18 +996,93 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setImportOpen(false)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
             </div>
-            <input
-              type="file"
-              multiple
-              accept=".md,.txt"
-              onChange={(e) => void handleImportFiles(e.target.files)}
-              className="w-full text-xs"
-            />
+            <p className="mb-2 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+              {t("import.hint")}
+            </p>
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setImportDropHot(true);
+              }}
+              onDragLeave={() => setImportDropHot(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setImportDropHot(false);
+                const dropped = Array.from(e.dataTransfer.files ?? []);
+                if (dropped.length > 0) setImportFiles(dropped);
+              }}
+              className="flex flex-col items-center gap-2 rounded-xl border border-dashed p-4 text-center"
+              style={{
+                borderColor: importDropHot ? "var(--accent)" : "var(--border)",
+                backgroundColor: "var(--surface-2)",
+              }}
+            >
+              <input
+                ref={importInputRef}
+                type="file"
+                multiple
+                accept=".md,.txt"
+                className="sr-only"
+                onChange={(e) => {
+                  setImportFiles(Array.from(e.target.files ?? []));
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => importInputRef.current?.click()}
+                className="stitch-btn h-9 px-3 text-xs font-medium"
+                style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                {t("import.pick")}
+              </button>
+              <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                {importFiles.length > 0 ? t("import.chosen").replace("{n}", String(importFiles.length)) : t("import.none")}
+              </span>
+            </div>
+            {importFiles.length > 0 && (
+              <ul className="mt-2 flex max-h-28 flex-col gap-1 overflow-y-auto text-[11px]">
+                {importFiles.slice(0, 20).map((file) => (
+                  <li key={`${file.name}-${file.size}`} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate">{file.name}</span>
+                    <span className="shrink-0 stitch-tabular" style={{ color: "var(--muted)" }}>
+                      {formatTransfer(file.size)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setImportOpen(false)}
+                className="stitch-btn h-9 px-3 text-xs"
+                style={{ backgroundColor: "var(--surface-2)" }}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={importBusy || importFiles.length === 0}
+                onClick={async () => {
+                  setImportBusy(true);
+                  try {
+                    await handleImportFiles(importFiles);
+                  } finally {
+                    setImportBusy(false);
+                  }
+                }}
+                className="stitch-btn h-9 px-3 text-xs font-semibold text-white disabled:opacity-45"
+                style={{ backgroundColor: "var(--accent)" }}
+              >
+                {importBusy ? t("import.running") : t("import.run")}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1026,7 +1122,7 @@ export function Modals({
                 type="button"
                 aria-label="Close"
                 onClick={() => setStatsOpen(false)}
-                className="stitch-btn h-7 w-7 shrink-0 hover:opacity-80"
+                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
@@ -1040,7 +1136,7 @@ export function Modals({
                 >
                   <span>🤖 {r.agent_id}</span>
                   <span className="stitch-tabular">
-                    {r.calls} calls · {r.res_bytes} B
+                    {numberFormat.format(Number(r.calls) || 0)} {t("stats.calls")} · {formatTransfer(Number(r.res_bytes) || 0)} {t("stats.bytes")}
                   </span>
                 </div>
               ))}

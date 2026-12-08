@@ -296,7 +296,19 @@ export function App() {
                 >
                   <LayoutGrid className="size-[18px]" />
                 </span>
-                <span className="truncate text-[15px] font-semibold">{t("title.notes")}</span>
+                {/* The header names the screen that is actually open — a graph or activity view
+                    titled "Notes" left the reader without a position indicator. */}
+                <span className="truncate text-[15px] font-semibold">
+                  {scope === "graph"
+                    ? t("graph.title")
+                    : scope === "activity"
+                      ? t("nav.activity")
+                      : scope === "archived"
+                        ? t("nav.archived")
+                        : scope === "pinned"
+                          ? t("nav.pinned")
+                          : t("title.notes")}
+                </span>
               </>
             )}
           </div>

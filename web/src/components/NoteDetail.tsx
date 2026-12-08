@@ -229,7 +229,7 @@ export function NoteDetail({
                       </button>
                     ) : null}
                   </div>
-                  <div className="flex shrink-0 flex-nowrap items-center justify-start gap-1.5">
+                  <div className="flex shrink-0 flex-nowrap items-center justify-start gap-1">
                     {/* 사람이 가장 자주 쓰는 다섯 개를 왼쪽부터: 고정 → 복사 → 수정 → 삭제 → 공유 */}
                     <button
                       type="button"
@@ -238,7 +238,7 @@ export function NoteDetail({
                       aria-pressed={detail.pinned}
                       aria-label={detail.pinned ? t("note.unpin") : t("note.pin")}
                       title={detail.pinned ? t("note.unpin") : t("note.pin")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                       style={
                         detail.pinned
                           ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
@@ -257,7 +257,7 @@ export function NoteDetail({
                       disabled={detailBodyPending}
                       aria-label={copied ? t("note.copied") : t("note.copy")}
                       title={copied ? t("note.copied") : t("note.copy")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-progress disabled:opacity-45"
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-progress disabled:opacity-45"
                       style={{ color: "var(--muted)" }}
                     >
                       {copied ? <Check className="size-4 text-emerald-400" /> : <Copy className="size-4" />}
@@ -282,27 +282,17 @@ export function NoteDetail({
                       aria-pressed={editing}
                       aria-label={t("note.edit")}
                       title={demoMode ? t("note.editDemoNote") : t("note.edit")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                       style={editing ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" } : { color: "var(--muted)" }}
                     >
                       <Pencil className="size-4" />
                     </button>
                     <button
                       type="button"
-                      onClick={() => setDeleteOpen(true)}
-                      disabled={demoMode}
-                      aria-label={t("note.delete")}
-                      title={demoMode ? t("note.deleteDemoNote") : t("note.delete")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 text-red-500 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
-                    >
-                      <Trash2 className="size-4" />
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => void openShare()}
                       aria-label={t("share.button")}
                       title={t("share.button")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
                       style={{ color: "var(--muted)" }}
                     >
                       <Share2 className="size-4" />
@@ -316,7 +306,7 @@ export function NoteDetail({
                       aria-pressed={detail.status === "archived"}
                       aria-label={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
                       title={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                       style={
                         detail.status === "archived"
                           ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
@@ -330,7 +320,7 @@ export function NoteDetail({
                       onClick={() => void openHistory()}
                       aria-label={t("history.title")}
                       title={t("history.title")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
                       style={{ color: "var(--muted)" }}
                     >
                       <History className="size-4" />
@@ -341,10 +331,22 @@ export function NoteDetail({
                       disabled={demoMode || insightLoading || detailBodyPending}
                       aria-label={t("note.insightRun")}
                       title={demoMode ? t("note.insightDemoNote") : t("note.insightRun")}
-                      className="stitch-btn h-8 w-8 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--accent-soft)] disabled:opacity-50 disabled:hover:bg-transparent"
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--accent-soft)] disabled:opacity-50 disabled:hover:bg-transparent"
                       style={{ color: "var(--accent-soft-text)" }}
                     >
                       <Sparkles className="size-4" />
+                    </button>
+                    <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border)]" />
+                    {/* 삭제는 파괴 동작이라 편집 옆이 아니라 행 끝에 따로 둔다(오탭 방지). */}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteOpen(true)}
+                      disabled={demoMode}
+                      aria-label={t("note.delete")}
+                      title={demoMode ? t("note.deleteDemoNote") : t("note.delete")}
+                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 text-red-500 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                    >
+                      <Trash2 className="size-4" />
                     </button>
                   </div>
                 </div>
@@ -512,7 +514,7 @@ export function NoteDetail({
                         onChange={(e) => setEditFolder(e.target.value)}
                         placeholder={t("note.folderPlaceholder")}
                         aria-label={t("note.folderPlaceholder")}
-                        className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
+                        className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
                         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                       />
                       <label
@@ -537,7 +539,7 @@ export function NoteDetail({
                         onChange={(e) => setEditDraft(e.target.value)}
                         onPaste={(e) => void handleEditorPaste("edit", e)}
                         onDrop={(e) => void handleEditorDrop("edit", e)}
-                        className={`w-full rounded-xl border p-3 font-mono text-[13px] leading-relaxed outline-none ${
+                        className={`w-full rounded-xl border p-3 font-mono text-[13px] leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                           editorFull ? "min-h-0 flex-1" : ""
                         }`}
                         style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
@@ -660,12 +662,16 @@ export function NoteDetail({
                   e.preventDefault();
                   const startX = e.clientX;
                   const startW = outlineWidth;
+                  // The closure captured `outlineWidth` from the render that started the drag; the
+                  // saved width must be the one the drag actually reached.
+                  let latest = startW;
                   const onMove = (mv: MouseEvent) => {
                     const next = Math.min(420, Math.max(160, startW - (mv.clientX - startX)));
+                    latest = next;
                     setOutlineWidth(next);
                   };
                   const onUp = () => {
-                    localStorage.setItem("sn2.outlineW", String(outlineWidth));
+                    localStorage.setItem("sn2.outlineW", String(latest));
                     window.removeEventListener("mousemove", onMove);
                     window.removeEventListener("mouseup", onUp);
                   };

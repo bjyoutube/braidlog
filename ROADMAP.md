@@ -93,6 +93,61 @@ order they pay off:
    stop the two `@import` font stylesheets (jsdelivr Pretendard, Google Fonts) from blocking first
    paint — `preconnect` + `font-display: swap`, or self-host the subsets.
 
+## Security & Reliability Audit Backlog (2026-12-09, `fd3e0e8`) — resolved
+
+Consolidated from four independent code audits plus the human-mode UI/UX audit. Every item below
+is done and covered by the contract suite (149 checks; #139–#149 are this batch's regressions).
+
+1. **Tag filter clearing & frontend race guards (`web/src`)** — ✅
+   - `tagFilter` now leaves the *request* in `Sidebar` ("All tags" / "All notes"), the `NoteFeed`
+     tag chip `×`, and the `useWorkspace` search debounce (`{tag: null}`).
+   - `useNoteCache`: credential generation + `Promise` identity guard on every write and on
+     `finally`; per-session LRU cap (50 bodies / 50 discussions); `warmTimersRef` cleanup now
+     clears the timers it actually holds, on every list reload and on `clear()`.
+   - `loadList`/`loadMore` carry a request sequence (a stale page never overwrites a newer
+     filter), and a filtered page no longer overwrites `allItems`/`workspaceTotal`.
+   - `postComment`, image-attachment conversion, `insightMd`, save/pin/checklist/restore and
+     `GraphView` all pin the note (or the request) they belong to before touching the screen.
+   - `signIn`/`signOut` drop every reader-scoped surface and leave `/memo/<id>`; `PUT` answers
+     with `updated_at`; `doc-viewer` drops a failed load so the next open retries.
+2. **SSRF, auth & SSE session hardening (`src/`)** — ✅
+   - Webhook SSRF: IPv4-mapped/compatible and NAT64 IPv6 literals are decoded to IPv4 and vetted;
+     delivery and `POST /webhooks/:id/test` use `redirect: "manual"`, and the test route re-vets
+     the stored URL before sending. (DNS-rebinding — a name that resolves to a private address —
+     still needs a resolver hook and remains open.)
+   - SSE streams are bound to `sessionId`/`tokenHash` and closed by `/auth/logout` and by a
+     password change; a per-isolate subscriber cap (100) answers `503 ERR|subscriber_limit`.
+     Replay is still sent to the caller's own filter only (no cross-scope replay by design).
+   - `/auth/login` answers `Cache-Control: no-store`; the throttle is one process-wide map and
+     reserves its slot *before* PBKDF2; `X-Forwarded-For` is read only with `TRUST_PROXY`;
+     a NULL/unparseable session expiry is refused; an unknown human `role` is `400
+     ERR|invalid_role`; `authenticate()` no longer mutates an actor set — `human_users` is the
+     source (cached per storage for 60s).
+3. **libsql FTS5, wikilink & Markdown safety** — ✅
+   - `applyLibsqlSchema` splits scripts with a `BEGIN…END`-aware splitter, so `0002_fts5.sql`'s
+     triggers apply and follow insert/update/delete on libsql (test #148).
+   - `syncWikilinkEdges` failures are isolated on every write route; hard delete removes
+     `public_shares` and `wikilink_refs` rows; `POST /graph/sync` commits its whole batch at once;
+     `GET /graph` and `GET /graph/:id` drop edges whose endpoint is trashed or archived.
+   - `markdown.tsx` checks `isSafeUrl` before `isPreviewableDocument`.
+4. **Human-mode UI/UX (blockers + majors)** — ✅
+   - `common.cancel` in all five locales (the password dialog's blank button), 2-column gallery
+     footer stacked with `min-w-14` chips and a real `truncate`, focus-visible rings on every
+     text field, `--accent-soft-text` for the card link (AA in dark and light themes).
+   - Header names the open screen (graph/activity/archive/pinned), stats format as
+     `1,223 호출 · 7.5 MB`, no infra wording in the composer, per-scope empty copy, modal close
+     targets at 36px+, a real import dialog (drop zone, file list, cancel/import), Esc closes
+     every overlay, light-theme `--accent-soft-text` darkened for AA, and the support address now
+     comes from `VITE_SUPPORT_EMAIL` instead of the source.
+
+## Security automation (2026-12-09)
+
+- `.github/workflows/codeql.yml` — CodeQL `security-extended` for JavaScript/TypeScript on push,
+  PR and a weekly schedule.
+- `.github/workflows/gitleaks.yml` — gitleaks 8.30.1 (pinned by version and SHA-256) over the
+  full history on push and PR.
+- `.github/workflows/ci.yml` — every action pinned to its release commit SHA.
+
 ## Next
 
 - Owner-approved cutover of `<v1-worker>` → Braidlog (DNS/custom domain,

@@ -131,6 +131,15 @@ export function passwordProblem(password: string): "too_short" | "too_long" | nu
 export interface LoginThrottle {
   /** Milliseconds the caller must wait, or 0 when it may try. */
   check(key: string): number;
+  /**
+   * Count an attempt *before* the password is hashed.
+   *
+   * `check()` followed by `fail()` only counted a wrong password after PBKDF2 had already run, so
+   * a burst of parallel guesses all passed the check first and each paid (and got) its own hash.
+   * Reserving the slot first makes the burst cost the attacker the same wall clock as a queue.
+   * Returns the lock window in ms (0 while the caller may go ahead).
+   */
+  reserve(key: string): number;
   /** Record a failure; returns the lock window in seconds once the limit is reached. */
   fail(key: string): number;
   reset(key: string): void;
@@ -146,6 +155,17 @@ export function createLoginThrottle(opts?: { limit?: number; windowMs?: number; 
   const windowMs = opts?.windowMs ?? 10 * 60_000;
   const maxKeys = opts?.maxKeys ?? 2_000;
   const hits = new Map<string, { count: number; first: number; lockedUntil: number }>();
+  const prune = (now: number) => {
+    if (hits.size < maxKeys) return;
+    for (const [k, v] of hits) {
+      if (v.lockedUntil < now && now - v.first > windowMs) hits.delete(k);
+    }
+    while (hits.size >= maxKeys) {
+      const oldest = hits.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      hits.delete(oldest);
+    }
+  };
   return {
     check(key) {
       const entry = hits.get(key);
@@ -155,6 +175,26 @@ export function createLoginThrottle(opts?: { limit?: number; windowMs?: number; 
       if (now - entry.first > windowMs) {
         hits.delete(key);
         return 0;
+      }
+      return 0;
+    },
+    reserve(key) {
+      const now = Date.now();
+      let entry = hits.get(key);
+      if (entry && now - entry.first > windowMs && entry.lockedUntil <= now) {
+        hits.delete(key);
+        entry = undefined;
+      }
+      if (entry?.lockedUntil && entry.lockedUntil > now) return entry.lockedUntil - now;
+      if (!entry) {
+        prune(now);
+        hits.set(key, { count: 1, first: now, lockedUntil: 0 });
+        return 0;
+      }
+      entry.count += 1;
+      if (entry.count >= limit) {
+        entry.lockedUntil = now + windowMs;
+        return windowMs;
       }
       return 0;
     },

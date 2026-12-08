@@ -29,6 +29,7 @@ import {
   CHANGE_EVENT_TYPES,
   changeFeed,
   isAllowedWebhookUrl,
+  SubscriberLimitError,
   webhookSignature,
   type ChangeEvent,
   type ChangeEventType,
@@ -44,6 +45,7 @@ import {
   passwordProblem,
   randomHex as humanRandomHex,
   verifyPassword,
+  type LoginThrottle,
   type PasswordRecord,
 } from "./lib/human-auth.js";
 
@@ -78,6 +80,19 @@ export interface AppDeps {
    * in is added at runtime, so this is only for pre-seeding a deployment.
    */
   humanActors?: string | readonly string[];
+  /**
+   * Trust `X-Forwarded-For` / `X-Real-IP` when there is no `CF-Connecting-IP`.
+   *
+   * Only a deployment behind its own proxy (the Node server, a self-hosted edge) may set this:
+   * otherwise any caller can pick the address the login throttle counts against itself.
+   */
+  trustProxy?: boolean;
+  /**
+   * The login-guessing guard, shared by every request. The default is one process-wide instance:
+   * building it inside `createSupernoteApp()` gave every Worker request (and every test app) its
+   * own empty map, which is no guard at all against a burst.
+   */
+  loginThrottle?: LoginThrottle;
 }
 
 interface MemoRow {
@@ -407,6 +422,19 @@ async function readJsonBody(
 
 const MEMO_STATUSES = new Set(["normal", "archived"]);
 
+/** Process-wide password-guessing guard (see `AppDeps.loginThrottle`). */
+const sharedLoginThrottle = createLoginThrottle();
+
+/**
+ * People known to `human_users`, cached per storage instance for a minute.
+ *
+ * Kept here (not on a mutable set inside the app) so a signed-in person's agent id is read from
+ * the database that owns the account: adding it at sign-in made every later agent token with the
+ * same agent id read as human on a long-lived Node server.
+ */
+const HUMAN_ACTOR_CACHE_MS = 60_000;
+const humanActorIdsByStorage = new WeakMap<object, { ids: Set<string>; at: number }>();
+
 /** A note id restored from `_braidlog/manifest.json` must be URL- and SQL-safe. */
 const NOTE_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
 
@@ -582,8 +610,33 @@ export function createSupernoteApp(deps: AppDeps) {
   const app = new OpenAPIHono<{ Variables: Variables }>();
 
   // C3: whose voice a note or comment is. The generic owner words plus this deployment's own
-  // `HUMAN_ACTORS`; a signed-in person is added below, so personal handles stay out of the code.
-  const humanActors = humanActorSet(deps.humanActors);
+  // `HUMAN_ACTORS`; people with a `human_users` row are read from the database, per storage.
+  const baseHumanActors = humanActorSet(deps.humanActors);
+  const forgetHumanActorCache = () => {
+    humanActorIdsByStorage.delete(deps.storage);
+  };
+  async function humanActorIds(): Promise<Set<string>> {
+    const now = Date.now();
+    const cached = humanActorIdsByStorage.get(deps.storage);
+    if (cached && now - cached.at < HUMAN_ACTOR_CACHE_MS) return cached.ids;
+    try {
+      const rows = await deps.storage.query<{ agent_id: string }>("SELECT agent_id FROM human_users");
+      const ids = new Set(
+        rows.map((row) => String(row.agent_id ?? "").trim().toLowerCase()).filter(Boolean),
+      );
+      humanActorIdsByStorage.set(deps.storage, { ids, at: now });
+      return ids;
+    } catch {
+      // pre-0005 schema: only the configured names count as people.
+      const ids = cached?.ids ?? new Set<string>();
+      humanActorIdsByStorage.set(deps.storage, { ids, at: now });
+      return ids;
+    }
+  }
+  /** The actor set for one classification: configured people plus everyone with a human login. */
+  async function actorSet(): Promise<Set<string>> {
+    return new Set([...baseHumanActors, ...(await humanActorIds())]);
+  }
 
   // Every response (API, SPA fallback, static files served by the Node adapter) carries the
   // policy and the no-referrer header. Worker assets are wrapped in `worker.ts`.
@@ -663,6 +716,18 @@ export function createSupernoteApp(deps: AppDeps) {
   }
 
   /**
+   * The graph is derived data: a failure to re-resolve `[[links]]` must never fail the write that
+   * changed a note. Every write route goes through this one wrapper so they all behave alike.
+   */
+  async function safeSyncWikilinkEdges(memoId: string, markdown: string): Promise<{ added: number; removed: number }> {
+    try {
+      return await syncWikilinkEdges(memoId, markdown);
+    } catch {
+      return { added: 0, removed: 0 };
+    }
+  }
+
+  /**
    * Inbound half of the wikilink graph: notes written before their target existed hold a
    * `[[Later]]` link that resolved to nothing. When that target is created (or restored),
    * re-sync each source note so the missing inbound edge appears.
@@ -700,7 +765,7 @@ export function createSupernoteApp(deps: AppDeps) {
         [srcId],
       );
       if (!src) continue;
-      added += (await syncWikilinkEdges(src.id, src.content)).added;
+      added += (await safeSyncWikilinkEdges(src.id, src.content)).added;
     }
     return added;
   }
@@ -720,7 +785,7 @@ export function createSupernoteApp(deps: AppDeps) {
         "SELECT id, content FROM memos WHERE id = ? AND status = 'normal'",
         [edge.src_id],
       );
-      if (src) await syncWikilinkEdges(src.id, src.content);
+      if (src) await safeSyncWikilinkEdges(src.id, src.content);
     }
     await syncInboundWikilinks(newTitle, memoId);
   }
@@ -869,7 +934,9 @@ export function createSupernoteApp(deps: AppDeps) {
   });
 
   // --- Human sign-in (username + password), alongside the agent token model ------------------
-  const loginThrottle = createLoginThrottle();
+  // One guard for the whole process, so a Worker's per-request app instance cannot start each
+  // request with an empty map (see `AppDeps.loginThrottle`).
+  const loginThrottle = deps.loginThrottle ?? sharedLoginThrottle;
 
   interface HumanUserRow extends PasswordRecord {
     username: string;
@@ -916,10 +983,11 @@ export function createSupernoteApp(deps: AppDeps) {
       return null; // no human tables yet
     }
     if (!row) return null;
-    if (row.expires_at) {
-      const expiresAt = Date.parse(row.expires_at);
-      if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return { expired: true };
-    }
+    // A session must carry a real expiry: a NULL or unreadable `expires_at` is not "never
+    // expires", it is a row we cannot judge, and it is refused rather than trusted.
+    const expiresAt = row.expires_at ? Date.parse(row.expires_at) : Number.NaN;
+    if (!Number.isFinite(expiresAt)) return { expired: true };
+    if (expiresAt <= Date.now()) return { expired: true };
     return {
       auth: { agentId: row.agent_id, role: row.role, username: row.username, kind: "human", sessionId: row.id },
     };
@@ -934,6 +1002,8 @@ export function createSupernoteApp(deps: AppDeps) {
       "INSERT INTO human_sessions (id, username, token_hash, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
       [id, username, await sha256Hex(token), now.toISOString(), expiresAt, now.toISOString()],
     );
+    // A person just signed in: their agent id is a person's voice from now on.
+    forgetHumanActorCache();
     return { token, id, expires_at: expiresAt };
   }
 
@@ -999,8 +1069,8 @@ export function createSupernoteApp(deps: AppDeps) {
           return new Response("ERR|agent_id_mismatch", { status: 403 });
         }
         c.set("auth", human.auth);
-        // A person who just proved their identity: their notes and comments are theirs.
-        humanActors.add(human.auth.agentId.trim().toLowerCase());
+        // Whose voice this is comes from `human_users` (see `actorSet`), never from a mutable
+        // set that a request can add to: an agent token with the same agent id must stay an agent.
         return null;
       }
       return new Response("ERR|unauthorized", { status: 401 });
@@ -1107,6 +1177,9 @@ export function createSupernoteApp(deps: AppDeps) {
               "X-Braidlog-Signature": `sha256=${signature}`,
             },
             body,
+            // A redirect could point anywhere (including `127.0.0.1`): the URL was vetted, so a
+            // 3xx is reported as a failed delivery instead of being followed somewhere else.
+            redirect: "manual",
             signal: AbortSignal.timeout(5_000),
           });
           status = res.status;
@@ -1205,6 +1278,8 @@ export function createSupernoteApp(deps: AppDeps) {
     // path (they are invited with an admin-minted token), so the workspace can keep one door for
     // people and one for machines.
     app.post(`${prefix}/auth/login`, async (c) => {
+      // The answer carries a live session token: no browser, proxy or CDN may keep a copy.
+      c.header("Cache-Control", "no-store");
       if (deps.readOnlyDemo) return c.text(errText("demo_read_only", 403).body, 403);
       const readyErr = await ensureExtraTables();
       if (readyErr) return readyErr;
@@ -1214,10 +1289,15 @@ export function createSupernoteApp(deps: AppDeps) {
       if (!username || !password || username.length > 64 || password.length > 200) {
         return c.text(errText("invalid_credentials", 401).body, 401);
       }
-      const ip =
-        c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for") ?? c.req.header("x-real-ip") ?? "local";
+      // `CF-Connecting-IP` is set by the edge and cannot be spoofed by the caller. The forwarded
+      // headers are only read when the deployment says a trusted proxy sits in front of it.
+      const ip = deps.trustProxy
+        ? c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ?? c.req.header("x-real-ip") ?? "local"
+        : c.req.header("cf-connecting-ip") ?? "local";
       const throttleKey = `${ip}|${username}`;
-      const waitMs = loginThrottle.check(throttleKey);
+      // Reserve the slot before hashing: a burst of parallel guesses all waiting on PBKDF2 used
+      // to pass the old check-then-fail test before any of them counted as a failure.
+      const waitMs = loginThrottle.reserve(throttleKey);
       if (waitMs > 0) {
         return c.text(errText("too_many_attempts", 429).body, 429);
       }
@@ -1231,8 +1311,7 @@ export function createSupernoteApp(deps: AppDeps) {
       // not tell an attacker which account exists.
       const okPassword = await verifyPassword(password, user ?? DUMMY_PASSWORD_RECORD);
       if (!user || !okPassword) {
-        const lockedFor = loginThrottle.fail(throttleKey);
-        if (lockedFor > 0) return c.text(errText("too_many_attempts", 429).body, 429);
+        // The attempt is already counted; failing again would spend two slots on one guess.
         return c.text(errText("invalid_credentials", 401).body, 401);
       }
       loginThrottle.reset(throttleKey);
@@ -1255,7 +1334,10 @@ export function createSupernoteApp(deps: AppDeps) {
       const auth = c.get("auth");
       if (!auth.sessionId) return c.json({ ok: true, revoked: 0 });
       const res = await deps.storage.execute("DELETE FROM human_sessions WHERE id = ?", [auth.sessionId]);
-      return c.json({ ok: true, revoked: res.changes ?? 0 });
+      // The row is gone, but a stream that token opened would keep receiving events; close it
+      // in the same request that revoked the credential.
+      const streams = changeFeed.closeForCredentials({ sessionIds: [auth.sessionId] });
+      return c.json({ ok: true, revoked: res.changes ?? 0, streams_closed: streams });
     });
 
     // 2a.4 Change password — the current password is required even though the caller is already
@@ -1288,10 +1370,20 @@ export function createSupernoteApp(deps: AppDeps) {
         "UPDATE human_users SET algo = ?, iterations = ?, salt = ?, password_hash = ?, updated_at = ?, password_changed_at = ? WHERE username = ?",
         [hashed.algo, hashed.iterations, hashed.salt, hashed.password_hash, now, now, user.username],
       );
+      const revokedRows = await deps.storage
+        .query<{ id: string }>("SELECT id FROM human_sessions WHERE username = ? AND id <> ?", [user.username, auth.sessionId ?? ""])
+        .catch(() => [] as Array<{ id: string }>);
       const revoked = await deps.storage
         .execute("DELETE FROM human_sessions WHERE username = ? AND id <> ?", [user.username, auth.sessionId ?? ""])
         .catch(() => ({ changes: 0 }));
-      return c.json({ ok: true, username: user.username, sessions_revoked: revoked.changes ?? 0 });
+      // Those devices are signed out; their open event streams end with them.
+      const streams = changeFeed.closeForCredentials({ sessionIds: revokedRows.map((row) => row.id) });
+      return c.json({
+        ok: true,
+        username: user.username,
+        sessions_revoked: revoked.changes ?? 0,
+        streams_closed: streams,
+      });
     });
 
     // 2a.5 Human accounts (admin only). There is normally exactly one person here; the route
@@ -1331,7 +1423,12 @@ export function createSupernoteApp(deps: AppDeps) {
       }
       const agentId = typeof body?.agent_id === "string" && body.agent_id.trim() ? body.agent_id.trim() : username;
       if (!AGENT_ID_RE.test(agentId)) return c.text(errText("invalid_agent_id", 400).body, 400);
-      const role = typeof body?.role === "string" && TOKEN_ROLES.has(body.role) ? body.role : "admin";
+      // An unknown role used to fall back to `admin`: a typo became the widest permission there
+      // is. Only an absent role defaults (to admin, the single-person case); a wrong one is 400.
+      if (body?.role !== undefined && (typeof body.role !== "string" || !TOKEN_ROLES.has(body.role))) {
+        return c.text(errText("invalid_role", 400).body, 400);
+      }
+      const role = typeof body?.role === "string" ? (body.role as "read" | "write" | "admin") : "admin";
       const existing = await findHumanUser(username).catch(() => null);
       const hashed = await hashPassword(password);
       const now = new Date().toISOString();
@@ -1342,12 +1439,14 @@ export function createSupernoteApp(deps: AppDeps) {
         );
         // A reset invalidates every open session for that person.
         await deps.storage.execute("DELETE FROM human_sessions WHERE username = ?", [username]).catch(() => ({ changes: 0 }));
+        forgetHumanActorCache();
         return c.json({ ok: true, username, agent_id: agentId, role, created: false });
       }
       await deps.storage.execute(
         "INSERT INTO human_users (username, agent_id, role, algo, iterations, salt, password_hash, created_at, updated_at, password_changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [username, agentId, role, hashed.algo, hashed.iterations, hashed.salt, hashed.password_hash, now, now, now],
       );
+      forgetHumanActorCache();
       return c.json({ ok: true, username, agent_id: agentId, role, created: true }, 201);
     });
 
@@ -1602,11 +1701,12 @@ export function createSupernoteApp(deps: AppDeps) {
           ORDER BY c.created_at DESC, c.id DESC LIMIT ?`,
         [...params, limit],
       );
+      const humans = await actorSet();
       const timeline = [
         ...snapshots.map((row) => ({
           id: row.id,
           actor: row.actor,
-          actor_kind: classifyActor(row.actor, humanActors),
+          actor_kind: classifyActor(row.actor, humans),
           action: row.reason,
           memo_id: row.memo_id,
           title: row.title,
@@ -1616,7 +1716,7 @@ export function createSupernoteApp(deps: AppDeps) {
         ...comments.map((row) => ({
           id: row.id,
           actor: row.actor,
-          actor_kind: classifyActor(row.actor, humanActors),
+          actor_kind: classifyActor(row.actor, humans),
           action: "comment",
           memo_id: row.memo_id,
           title: row.title,
@@ -1654,17 +1754,18 @@ export function createSupernoteApp(deps: AppDeps) {
           params: [id, limit],
         },
       ])) as [Array<{ c: number }>, Array<Record<string, unknown>>];
+      const humans = await actorSet();
       const rows = redact
         ? items.map((item) => ({
             id: item.id,
             version: item.version,
             reason: item.reason,
             actor: item.actor,
-            actor_kind: classifyActor(item.actor, humanActors),
+            actor_kind: classifyActor(item.actor, humans),
             created_at: item.created_at,
             redacted: true,
           }))
-        : items.map((item) => ({ ...item, actor_kind: classifyActor(item.actor, humanActors) }));
+        : items.map((item) => ({ ...item, actor_kind: classifyActor(item.actor, humans) }));
       return c.json({
         ok: true,
         id,
@@ -1693,11 +1794,12 @@ export function createSupernoteApp(deps: AppDeps) {
         "SELECT id, content, author, created_at, updated_at FROM comments WHERE memo_id = ? ORDER BY created_at ASC, id ASC",
         [id],
       );
+      const humans = await actorSet();
       return c.json({
         ok: true,
         id,
         total: items.length,
-        items: items.map((row) => ({ ...row, actor_kind: classifyActor(row.author, humanActors) })),
+        items: items.map((row) => ({ ...row, actor_kind: classifyActor(row.author, humans) })),
       });
     });
 
@@ -2012,7 +2114,7 @@ export function createSupernoteApp(deps: AppDeps) {
             "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
             [actor, new Date().toISOString(), existing.id],
           );
-          await syncWikilinkEdges(existing.id, existing.content).catch(() => ({ added: 0, removed: 0 }));
+          await safeSyncWikilinkEdges(existing.id, existing.content);
           await syncInboundWikilinks(extractTitle(existing.content), existing.id).catch(() => 0);
           await emitChange(c, "note.restored", { id: existing.id, title: extractTitle(existing.content), version: existing.version }, actor, {
             via: "ingest_dedup_restore",
@@ -2020,7 +2122,7 @@ export function createSupernoteApp(deps: AppDeps) {
           return c.json({ ok: true, id: existing.id, version: existing.version, dedup: 1, restored: 1, ...tagPatch });
         }
         // Keep the graph honest even when dedup short-circuits the insert.
-        await syncWikilinkEdges(existing.id, existing.content).catch(() => ({ added: 0, removed: 0 }));
+        await safeSyncWikilinkEdges(existing.id, existing.content);
         return c.json({ ok: true, id: existing.id, version: existing.version, dedup: 1, ...tagPatch });
       }
 
@@ -2066,7 +2168,7 @@ export function createSupernoteApp(deps: AppDeps) {
       if (deps.vector) {
         await deps.vector.upsert(id, `${title}\n${summaryL0}\n${cleanContent.slice(0, 2000)}`, { title }).catch(() => {});
       }
-      await syncWikilinkEdges(id, cleanContent);
+      await safeSyncWikilinkEdges(id, cleanContent);
       // A source written before this note existed gains its inbound edge now.
       await syncInboundWikilinks(title, id).catch(() => 0);
       await emitChange(c, "note.created", { id, title, version: 1 }, actor, { folder: meta.folder ?? "", tags });
@@ -2134,9 +2236,10 @@ export function createSupernoteApp(deps: AppDeps) {
       const cleanCell = (v: unknown) => String(v ?? "").replace(/[\r\n|]+/g, " ").trim();
       // C3: every listed note carries whose voice it is (`human` or `agent`) so the web UI can
       // show a `🤖 muse` / `👤 owner` badge without re-implementing the naming rule.
+      const humanActorsForRequest = await actorSet();
       const withActorKind = (row: Record<string, unknown>): Record<string, unknown> => ({
         ...row,
-        actor_kind: classifyActor(row.last_actor, humanActors),
+        actor_kind: classifyActor(row.last_actor, humanActorsForRequest),
       });
       const toToon = (mode: string, total: number, echoOffset: number, rows: Array<Record<string, unknown>>) => {
         const header = `OK|mode=${mode}|total=${total}|limit=${limit}|offset=${echoOffset}`;
@@ -2410,7 +2513,7 @@ export function createSupernoteApp(deps: AppDeps) {
         title: row.title,
         version: row.version,
         last_actor: row.last_actor,
-        actor_kind: classifyActor(row.last_actor, humanActors),
+        actor_kind: classifyActor(row.last_actor, await actorSet()),
         status: row.status,
         folder: row.folder ?? "",
         pinned: Boolean(row.pinned),
@@ -2433,7 +2536,11 @@ export function createSupernoteApp(deps: AppDeps) {
       const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
       if (!row) return c.text(errText("page_not_found", 404).body, 404);
 
-      const body = (await c.req.json().catch(() => null)) as {
+      // A block patch replaces body text, so it gets the same 1 MiB ceiling as PUT/ingest
+      // instead of reading whatever the caller sent into memory first.
+      const read = await readJsonBody(c, MAX_INGEST_BYTES);
+      if (read.tooLarge) return c.text("ERR|payload_too_large", 413);
+      const body = read.value as {
         expected_version?: number;
         ops?: Array<{ op: "replace" | "insert" | "delete"; target: string; position?: "before" | "after"; text?: string }>;
         tags?: unknown;
@@ -2557,7 +2664,7 @@ export function createSupernoteApp(deps: AppDeps) {
       if (batchChanges(patchRes[0]) !== 1 && !(await memoWriteApplied(id, nextVersion, nextContent))) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
-      await syncWikilinkEdges(id, nextContent);
+      await safeSyncWikilinkEdges(id, nextContent);
       if (nextTitle !== row.title) await syncRenamedWikilinks(id, nextTitle);
       if (deps.vector) {
         await deps.vector.upsert(id, `${extractTitle(nextContent)}\n${nextContent}`, { status: "normal" }).catch(() => {});
@@ -2668,7 +2775,7 @@ export function createSupernoteApp(deps: AppDeps) {
       if (batchChanges(putRes[0]) !== 1 && !(await memoWriteApplied(id, nextVersion, nextContent))) {
         return c.text(errText("version_conflict", 409).body, 409);
       }
-      await syncWikilinkEdges(id, nextContent);
+      await safeSyncWikilinkEdges(id, nextContent);
       if (nextTitle !== row.title) await syncRenamedWikilinks(id, nextTitle);
       if (deps.vector) {
         await deps.vector.upsert(id, `${extractTitle(nextContent)}\n${nextContent}`, { status: "normal" }).catch(() => {});
@@ -2679,7 +2786,7 @@ export function createSupernoteApp(deps: AppDeps) {
         folder: nextFolder,
         tags: nextTags,
       });
-      return c.json({ ok: true, id, version: nextVersion, folder: nextFolder, pinned: Boolean(nextPinned), status: nextStatus, tags: nextTags });
+      return c.json({ ok: true, id, version: nextVersion, folder: nextFolder, pinned: Boolean(nextPinned), status: nextStatus, tags: nextTags, updated_at: now });
     });
 
     // 6c. Organise a note without editing its body: folder, pin, archive.
@@ -2886,6 +2993,9 @@ export function createSupernoteApp(deps: AppDeps) {
           { sql: "DELETE FROM memo_snapshots WHERE memo_id = ?", params: [id] },
           { sql: "DELETE FROM comments WHERE memo_id = ?", params: [id] },
           { sql: "DELETE FROM edges WHERE memo_id = ? OR src_id = ? OR dst_id = ?", params: [id, id, id] },
+          // A purged note must not keep a public share link alive or stay a wikilink target.
+          { sql: "DELETE FROM public_shares WHERE memo_id = ?", params: [id] },
+          { sql: "DELETE FROM wikilink_refs WHERE src_id = ?", params: [id] },
           { sql: "DELETE FROM memos WHERE id = ?", params: [id] },
         ]);
         if (deps.vector) await deps.vector.delete(id).catch(() => {});
@@ -2942,7 +3052,7 @@ export function createSupernoteApp(deps: AppDeps) {
         "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
         [auth.agentId, now, id],
       );
-      await syncWikilinkEdges(id, row.content);
+      await safeSyncWikilinkEdges(id, row.content);
       await syncInboundWikilinks(row.title, id).catch(() => 0);
       await emitChange(c, "note.restored", { id, title: row.title, version: row.version }, auth.agentId, { via: "restore" });
       return c.json({ ok: true, id, status: "normal" });
@@ -2998,24 +3108,26 @@ export function createSupernoteApp(deps: AppDeps) {
       if (!validEdges) return c.text(errText("invalid_graph_payload", 400).body, 400);
 
       const now = new Date().toISOString();
-      let inserted = 0;
+      // One transaction for the whole batch: a `single` edge closes its predecessor and opens
+      // its successor together, so a failure half way cannot leave a subject with no live edge.
+      const statements: StatementSpec[] = [];
       for (const e of body.edges) {
         const card = e.cardinality ?? "single";
         const newId = crypto.randomUUID();
         if (card === "single") {
-          await deps.storage.execute(
-            "UPDATE edges SET valid_until = ?, superseded_by = ? WHERE src_id = ? AND rel = ? AND valid_until IS NULL AND superseded_by IS NULL",
-            [now, newId, e.src, e.rel],
-          );
+          statements.push({
+            sql: "UPDATE edges SET valid_until = ?, superseded_by = ? WHERE src_id = ? AND rel = ? AND valid_until IS NULL AND superseded_by IS NULL",
+            params: [now, newId, e.src, e.rel],
+          });
         }
-        await deps.storage.execute(
-          `INSERT INTO edges (id, src_id, rel, dst_id, cardinality, valid_from, valid_until, superseded_by, memo_id, created_at)
+        statements.push({
+          sql: `INSERT INTO edges (id, src_id, rel, dst_id, cardinality, valid_from, valid_until, superseded_by, memo_id, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-          [newId, e.src, e.rel, e.dst, card, e.valid_from ?? now, e.valid_until ?? null, e.memo_id ?? null, now],
-        );
-        inserted++;
+          params: [newId, e.src, e.rel, e.dst, card, e.valid_from ?? now, e.valid_until ?? null, e.memo_id ?? null, now],
+        });
       }
-      return c.json({ ok: true, inserted });
+      await deps.storage.batch(statements);
+      return c.json({ ok: true, inserted: body.edges.length });
     });
 
     // 9b. Whole-workspace graph (Roadmap B2: the web graph view needs the edges between notes,
@@ -3037,10 +3149,14 @@ export function createSupernoteApp(deps: AppDeps) {
       );
       const truncated = nodes.length > limit;
       if (truncated) nodes.length = limit;
+      // An edge whose endpoint is trashed or archived would draw a line to a node that is not
+      // on screen. The subqueries drop those here instead of leaving the client to hide them.
+      const liveEnds = `NOT EXISTS (SELECT 1 FROM memos ms WHERE ms.id = edges.src_id AND ms.status != 'normal')
+                AND NOT EXISTS (SELECT 1 FROM memos md WHERE md.id = edges.dst_id AND md.status != 'normal')`;
       const edges = includeHistory
         ? await deps.storage.query<Record<string, unknown>>(
             `SELECT id, src_id, rel, dst_id, cardinality, valid_from, valid_until, superseded_by, memo_id, created_at
-               FROM edges ORDER BY created_at DESC LIMIT ?`,
+               FROM edges WHERE ${liveEnds} ORDER BY created_at DESC LIMIT ?`,
             [edgeLimit],
           )
         : asOf
@@ -3048,20 +3164,22 @@ export function createSupernoteApp(deps: AppDeps) {
             `SELECT id, src_id, rel, dst_id, cardinality, valid_from, valid_until, superseded_by, memo_id, created_at
                FROM edges
               WHERE (valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)
+                AND ${liveEnds}
               ORDER BY created_at DESC LIMIT ?`,
             [asOf, asOf, edgeLimit],
           )
         : await deps.storage.query<Record<string, unknown>>(
             `SELECT id, src_id, rel, dst_id, cardinality, valid_from, valid_until, superseded_by, memo_id, created_at
-               FROM edges WHERE valid_until IS NULL AND superseded_by IS NULL
+               FROM edges WHERE valid_until IS NULL AND superseded_by IS NULL AND ${liveEnds}
               ORDER BY created_at DESC LIMIT ?`,
             [edgeLimit],
           );
+      const humans = await actorSet();
       return c.json({
         ok: true,
         as_of: asOf || null,
         history: includeHistory,
-        nodes: nodes.map((row) => ({ ...row, actor_kind: classifyActor(row.last_actor, humanActors) })),
+        nodes: nodes.map((row) => ({ ...row, actor_kind: classifyActor(row.last_actor, humans) })),
         edges,
         truncated,
         node_limit: limit,
@@ -3086,7 +3204,25 @@ export function createSupernoteApp(deps: AppDeps) {
       const memoId = (c.req.query("memo_id") ?? "").trim() || undefined;
       const lastId = c.req.header("last-event-id")?.trim() || c.req.query("since")?.trim() || undefined;
       // The heartbeat interval keeps the stream open; `cancel` (client disconnect) clears it.
-      const { stream } = changeFeed.subscribe({ types: types.size > 0 ? types : undefined, memoId }, lastId);
+      // The stream is bound to the credential that opened it, so a sign-out or password change
+      // can close it instead of letting a revoked token keep receiving events.
+      let subscription: { stream: ReadableStream<Uint8Array>; close: () => void };
+      const bearer = (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+      try {
+        subscription = changeFeed.subscribe(
+          { types: types.size > 0 ? types : undefined, memoId },
+          lastId,
+          {
+            ...(c.get("auth").sessionId ? { sessionId: c.get("auth").sessionId } : {}),
+            // The hash (never the token) lets a revocation close this stream by credential.
+            ...(bearer ? { tokenHash: await sha256Hex(bearer) } : {}),
+          },
+        );
+      } catch (err) {
+        if (err instanceof SubscriberLimitError) return c.text(errText("subscriber_limit", 503).body, 503);
+        throw err;
+      }
+      const { stream } = subscription;
       return new Response(stream, {
         status: 200,
         headers: {
@@ -3185,6 +3321,11 @@ export function createSupernoteApp(deps: AppDeps) {
         [id],
       );
       if (!hook) return c.text(errText("webhook_not_found", 404).body, 404);
+      // The URL was checked at registration; the test path re-checks it so a hook stored before
+      // the IPv4-mapped IPv6 guard (or by a different build) cannot probe the host now.
+      if (!isAllowedWebhookUrl(hook.url, deps.allowPrivateWebhookTargets)) {
+        return c.text(errText("invalid_webhook_url", 400).body, 400);
+      }
       const event: ChangeEvent = {
         id: crypto.randomUUID(),
         type: "webhook.test",
@@ -3208,6 +3349,7 @@ export function createSupernoteApp(deps: AppDeps) {
             "X-Braidlog-Signature": `sha256=${await webhookSignature(hook.secret, body)}`,
           },
           body,
+          redirect: "manual",
           signal: AbortSignal.timeout(5_000),
         });
         status = res.status;
@@ -3228,17 +3370,23 @@ export function createSupernoteApp(deps: AppDeps) {
       if (authErr) return authErr;
       const id = c.req.param("id");
       const asOf = c.req.query("as_of");
+      // Both ends matter: a link from a trashed or archived note (or to one) is not a live edge.
+      const liveEnds = `AND (ms.id IS NULL OR ms.status = 'normal') AND (md.id IS NULL OR md.status = 'normal')`;
       const edges = asOf
         ? await deps.storage.query(
-            `SELECT e.* FROM edges e LEFT JOIN memos m ON m.id = e.dst_id
+            `SELECT e.* FROM edges e
+               LEFT JOIN memos ms ON ms.id = e.src_id
+               LEFT JOIN memos md ON md.id = e.dst_id
              WHERE (e.src_id = ? OR e.dst_id = ?) AND (e.valid_from IS NULL OR e.valid_from <= ?) AND (e.valid_until IS NULL OR e.valid_until > ?)
-               AND (m.id IS NULL OR m.status != 'trashed')`,
+               ${liveEnds}`,
             [id, id, asOf, asOf],
           )
         : await deps.storage.query(
-            `SELECT e.* FROM edges e LEFT JOIN memos m ON m.id = e.dst_id
+            `SELECT e.* FROM edges e
+               LEFT JOIN memos ms ON ms.id = e.src_id
+               LEFT JOIN memos md ON md.id = e.dst_id
              WHERE (e.src_id = ? OR e.dst_id = ?) AND e.valid_until IS NULL AND e.superseded_by IS NULL
-               AND (m.id IS NULL OR m.status != 'trashed')`,
+               ${liveEnds}`,
             [id, id],
           );
       // Remy's test report: an unknown id used to answer `200 {edges: []}`. Custom entity ids
@@ -3677,7 +3825,7 @@ export function createSupernoteApp(deps: AppDeps) {
       let wikilinksMatched = 0;
       try {
         for (const src of wikilinkSources) {
-          const synced = await syncWikilinkEdges(src.id, src.markdown);
+          const synced = await safeSyncWikilinkEdges(src.id, src.markdown);
           wikilinksMatched += synced.added;
         }
         // Notes that already said [[Title]] before this import get their inbound edge.
@@ -4108,14 +4256,14 @@ export function createSupernoteApp(deps: AppDeps) {
                   "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
                   [auth.agentId, new Date().toISOString(), existing.id],
                 );
-                await syncWikilinkEdges(existing.id, content).catch(() => ({ added: 0, removed: 0 }));
+                await safeSyncWikilinkEdges(existing.id, content);
                 await syncInboundWikilinks(extractTitle(content), existing.id).catch(() => 0);
                 await emitChange(c, "note.restored", { id: existing.id, title: extractTitle(content), version: existing.version }, auth.agentId, {
                   via: "mcp_dedup_restore",
                 });
                 return text({ ok: true, id: existing.id, version: existing.version, dedup: 1, restored: 1 });
               }
-              await syncWikilinkEdges(existing.id, content).catch(() => ({ added: 0, removed: 0 }));
+              await safeSyncWikilinkEdges(existing.id, content);
               return text({ ok: true, id: existing.id, version: existing.version, dedup: 1 });
             }
             const id = crypto.randomUUID();
@@ -4137,7 +4285,7 @@ export function createSupernoteApp(deps: AppDeps) {
             if (deps.vector) {
               await deps.vector.upsert(id, `${title}\n${extractSummaryL0(content)}\n${content.slice(0, 2000)}`, { title }).catch(() => {});
             }
-            await syncWikilinkEdges(id, content).catch(() => ({ added: 0, removed: 0 }));
+            await safeSyncWikilinkEdges(id, content);
             await syncInboundWikilinks(title, id).catch(() => 0);
             await emitChange(c, "note.created", { id, title, version: 1 }, auth.agentId, { via: "mcp" });
             return c.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, id, version: 1, dedup: 0, actor: auth.agentId }) }] } });

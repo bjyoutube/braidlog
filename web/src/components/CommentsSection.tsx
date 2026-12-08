@@ -172,7 +172,7 @@ export function CommentsSection({
                         onChange={(e) => setCommentDraft(e.target.value)}
                         placeholder={commentDropHot ? t("comments.dropHere") : t("comments.placeholder")}
                         aria-label={t("comments.placeholder")}
-                        className="min-w-0 flex-1 resize-none rounded-xl border p-2.5 text-[13px] leading-relaxed outline-none"
+                        className="min-w-0 flex-1 resize-none rounded-xl border p-2.5 text-[13px] leading-relaxed outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
                         style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
                       />
                       <button

@@ -94,7 +94,11 @@ export function GraphView({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number; moved: boolean } | null>(null);
 
+  // Every load carries a generation: a slow answer for "history off" must not replace the
+  // payload the reader asked for a moment later ("history on"), and an unmount stops the writes.
+  const loadReqRef = useRef(0);
   const load = useCallback(async () => {
+    const reqId = ++loadReqRef.current;
     setLoading(true);
     setError(false);
     try {
@@ -103,16 +107,18 @@ export function GraphView({
       const res = await fetch(`/api/v1/graph?${params.toString()}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
+      if (loadReqRef.current !== reqId) return;
       if (!res.ok) {
         setError(true);
         return;
       }
       const payload = (await res.json()) as GraphPayload;
+      if (loadReqRef.current !== reqId) return;
       setData(payload);
     } catch {
-      setError(true);
+      if (loadReqRef.current === reqId) setError(true);
     } finally {
-      setLoading(false);
+      if (loadReqRef.current === reqId) setLoading(false);
     }
   }, [history, token]);
 
@@ -134,32 +140,67 @@ export function GraphView({
   }, []);
 
   const nodes = data?.nodes ?? [];
-  const edges = data?.edges ?? [];
+  const present = useMemo(() => new Set(nodes.map((node) => node.id)), [nodes]);
+  // An edge counts only when it can actually be drawn: both of its notes are in the payload and
+  // it is not a note linking to itself. The header used to count hidden/missing ends and every
+  // historical edge, so "73 nodes · 7 links" disagreed with the picture.
+  const visibleEdges = useMemo(
+    () =>
+      (data?.edges ?? []).filter((edge) => {
+        if (filter === "wikilink" && edge.rel !== "wikilink") return false;
+        if (filter === "temporal" && edge.rel === "wikilink") return false;
+        if (edge.src_id === edge.dst_id) return false;
+        return present.has(edge.src_id) && present.has(edge.dst_id);
+      }),
+    [data, filter, present],
+  );
   const degree = useMemo(() => {
     const map = new Map<string, number>();
-    for (const edge of edges) {
+    for (const edge of visibleEdges) {
       map.set(edge.src_id, (map.get(edge.src_id) ?? 0) + 1);
       map.set(edge.dst_id, (map.get(edge.dst_id) ?? 0) + 1);
     }
     return map;
-  }, [edges]);
+  }, [visibleEdges]);
 
-  const visibleEdges = useMemo(
-    () =>
-      edges.filter((edge) => {
-        if (filter === "wikilink" && edge.rel !== "wikilink") return false;
-        if (filter === "temporal" && edge.rel === "wikilink") return false;
-        return true;
-      }),
-    [edges, filter],
+  // The layout is O(n²) per relaxation pass; recomputing it for every pixel a resize reports made
+  // a phone drop frames. Bucketing the canvas to ~160px keeps it stable while the pane moves.
+  const layoutBucket = `${Math.round(size.width / 160)}x${Math.round(size.height / 160)}`;
+  const layoutSizeRef = useRef({ width: size.width, height: size.height });
+  layoutSizeRef.current = { width: size.width, height: size.height };
+  const positions = useMemo(
+    () => layoutGraph(nodes, visibleEdges, layoutSizeRef.current.width, layoutSizeRef.current.height, 150),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [nodes, visibleEdges, layoutBucket],
   );
 
-  const positions = useMemo(() => {
-    // Only edges whose both ends are in the node set can place anything.
-    const present = new Set(nodes.map((node) => node.id));
-    const usable = visibleEdges.filter((edge) => present.has(edge.src_id) && present.has(edge.dst_id));
-    return layoutGraph(nodes, usable, size.width, size.height, 150);
-  }, [nodes, visibleEdges, size.width, size.height]);
+  // Open on the content, not on a mostly empty canvas: fit once per payload/filter change.
+  const fitKeyRef = useRef("");
+  useEffect(() => {
+    if (positions.size === 0) return;
+    const key = `${nodes.length}:${visibleEdges.length}:${filter}:${layoutBucket}`;
+    if (fitKeyRef.current === key) return;
+    fitKeyRef.current = key;
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const point of positions.values()) {
+      minX = Math.min(minX, point.x);
+      minY = Math.min(minY, point.y);
+      maxX = Math.max(maxX, point.x);
+      maxY = Math.max(maxY, point.y);
+    }
+    const width = Math.max(1, maxX - minX);
+    const height = Math.max(1, maxY - minY);
+    const pad = 24;
+    const k = Math.max(0.35, Math.min(2.2, Math.min((size.width - pad * 2) / width, (size.height - pad * 2) / height)));
+    setView({
+      k,
+      x: (size.width - width * k) / 2 - minX * k,
+      y: (size.height - height * k) / 2 - minY * k,
+    });
+  }, [positions, nodes.length, visibleEdges.length, filter, layoutBucket, size.width, size.height]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -217,13 +258,13 @@ export function GraphView({
       const deg = degree.get(node.id) ?? 0;
       // A note with no link is context, not a stop: keep it small and quiet so the linked
       // clusters read first.
-      const radius = deg === 0 ? 2.6 : 4.5 + Math.min(7, Math.sqrt(deg) * 2.4);
+      const radius = deg === 0 ? 4 : 4.5 + Math.min(7, Math.sqrt(deg) * 2.4);
       const isAgent = actorKind(node.last_actor, node.actor_kind) === "agent";
       const isActive = node.id === selected || node.id === hover;
       ctx.beginPath();
       ctx.arc(point.x, point.y, isActive ? radius + 2 : radius, 0, Math.PI * 2);
       ctx.fillStyle = isAgent ? agentColor : accent;
-      ctx.globalAlpha = deg === 0 && !isActive ? 0.32 : 1;
+      ctx.globalAlpha = deg === 0 && !isActive ? 0.5 : 1;
       ctx.fill();
       ctx.globalAlpha = 1;
       if (isActive) {
@@ -231,7 +272,9 @@ export function GraphView({
         ctx.strokeStyle = surface;
         ctx.stroke();
       }
-      if (isActive || deg >= 2 || node.pinned) {
+      // A dot with no label reads as decoration; at this zoom every note is named, so an
+      // unlinked note is recognisably a note rather than a speck in a grid.
+      if (isActive || deg >= 2 || node.pinned || view.k >= 0.9) {
         const label = node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title;
         ctx.font = "600 11px 'Pretendard Variable', Pretendard, sans-serif";
         ctx.textBaseline = "middle";
@@ -287,7 +330,9 @@ export function GraphView({
             {labels.subtitle} · {nodes.length} {counts.node} · {visibleEdges.length} {counts.edge}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Four filter chips plus refresh used to wrap onto three lines on a phone; one
+            scrollable row keeps the canvas where the reader expects it. */}
+        <div className="flex w-full flex-nowrap items-center gap-1.5 overflow-x-auto sm:w-auto sm:flex-wrap sm:overflow-visible">
           {(["all", "wikilink", "temporal"] as const).map((id) => (
             <button
               key={id}
@@ -414,17 +459,25 @@ export function GraphView({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ color: "var(--muted)" }}>
-        <span className="flex flex-wrap items-center gap-3">
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block size-2 rounded-full" style={{ backgroundColor: "var(--accent)" }} /> 👤 human
+      <div className="flex w-full flex-col gap-1 text-[11px]" style={{ color: "var(--muted)" }}>
+        <span className="flex flex-wrap items-center justify-between gap-2">
+          <span className="flex flex-wrap items-center gap-3">
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block size-2 rounded-full" style={{ backgroundColor: "var(--accent)" }} /> 👤 human
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block size-2 rounded-full" style={{ backgroundColor: "#0ea5e9" }} /> 🤖 agent
+            </span>
           </span>
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block size-2 rounded-full" style={{ backgroundColor: "#0ea5e9" }} /> 🤖 agent
-          </span>
-          <span>{labels.hint}</span>
+          {data?.truncated && (
+            <span className="shrink-0" style={{ color: "var(--accent)" }}>
+              {labels.truncated}
+            </span>
+          )}
         </span>
-        {data?.truncated && <span style={{ color: "var(--accent)" }}>{labels.truncated}</span>}
+        {/* The hint is a sentence: give it the whole width and let it wrap by word, instead of a
+            flex item clipped at the viewport edge. */}
+        <span className="w-full whitespace-normal break-keep leading-relaxed">{labels.hint}</span>
       </div>
     </div>
   );

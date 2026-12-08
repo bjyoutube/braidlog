@@ -88,7 +88,7 @@ export function LoginPanel({
           inputMode="text"
           onChange={(e) => setUsername(e.target.value)}
           placeholder={t("login.username")}
-          className="h-10 w-full rounded-lg border px-3 text-sm outline-none"
+          className="h-10 w-full rounded-lg border px-3 text-sm outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)", color: "var(--fg)" }}
         />
 
@@ -102,7 +102,7 @@ export function LoginPanel({
           autoComplete="current-password"
           onChange={(e) => setPassword(e.target.value)}
           placeholder={t("login.password")}
-          className="h-10 w-full rounded-lg border px-3 text-sm outline-none"
+          className="h-10 w-full rounded-lg border px-3 text-sm outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)", color: "var(--fg)" }}
         />
 
