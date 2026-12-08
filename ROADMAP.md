@@ -66,13 +66,32 @@
 
 ## Near-term Product Roadmap — next
 
-1. **`React.lazy` code splitting for the rest of the app shell** — the document viewer and
-   `/viewer-test` are already lazy chunks (`DocViewerDialog`, `ViewerTest`), but `Modals`,
-   `GraphView`, `NoteDetail` and `LoginPanel` are still imported eagerly and build into the
-   entry chunk. Put the four behind `React.lazy` + `Suspense` (one chunk per module, a small
-   fallback that keeps the layout still), so someone who only skims the feed never downloads
-   the composer, the graph layout or the sign-in panel, and record the entry-chunk drop from
-   `vite build` in this file.
+### Loading speed, end to end (four tiers)
+
+A first paint is only half of it: a return visit should show the list before the network answers,
+and a Korean reader should not pay a trans-Pacific round trip per request. Four tiers, in the
+order they pay off:
+
+1. **Entry bundle & chunks** — `DocViewerDialog` and `/viewer-test` are already lazy chunks, but
+   `Modals`, `GraphView`, `NoteDetail` and `LoginPanel` are still imported eagerly and build into
+   the entry chunk. Put the four behind `React.lazy` + `Suspense` (one chunk per module, a small
+   layout-stable fallback), split vendor code with Vite `manualChunks` (`react`, `lucide-react`,
+   the markdown/mermaid stack), and warm the next chunk in idle time (`requestIdleCallback`) or
+   on first touch (`touchstart`), so opening a note or the composer never waits for a download.
+2. **List and sidebar 0ms SWR cache** — a note opens at 0ms from the in-memory cache today;
+   extend the same stale-while-revalidate rule to the first paint of the list (`/api/v1/query`),
+   folders, tags and the activity feed: keep the last snapshot in `localStorage`/IndexedDB,
+   render it immediately, then revalidate in the background with the stored `ETag` (a 304 keeps
+   the revalidation free).
+3. **Instant folder/tag/search filtering** — filtering by folder, tag or text runs on the list
+   the client already has: filter locally first and let the server answer confirm or extend it,
+   so a keystroke or a tag tap never shows a spinner.
+4. **Closer region & static assets (Korea RTT)** — place the Worker and the D1 database near
+   Korean readers (Cloudflare `apac` location hint, D1 read replication where the plan allows)
+   instead of a trans-Pacific round trip per request; serve the hashed `/assets` and `/viewer`
+   files with `Cache-Control: public, max-age=31536000, immutable` in `web/public/_headers`; and
+   stop the two `@import` font stylesheets (jsdelivr Pretendard, Google Fonts) from blocking first
+   paint — `preconnect` + `font-display: swap`, or self-host the subsets.
 
 ## Next
 
