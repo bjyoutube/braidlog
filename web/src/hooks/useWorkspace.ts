@@ -1,0 +1,1958 @@
+/**
+ * The workspace controller: every piece of state, every effect and every handler the shell needs,
+ * in one hook. `App` keeps the layout and the routing decision; this keeps the session.
+ *
+ * Extracted verbatim from `App.tsx` (no behaviour change): the 0ms cache paint, the comment
+ * prefetch, the WAAPI motion, drag & drop, the Escape shortcut, sign-in/invite handling and the
+ * per-note request guards all moved as they were.
+ */
+
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent } from "react";
+import { createTranslator, type Locale } from "../i18n";
+import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection, type EditorKind } from "../lib/editor";
+import { compressImage, formatBytes } from "../lib/image-compress";
+import { animateDetailIn, animateFade, animateIn } from "../lib/motion";
+import { agentOnboardingPrompt, blobToDataUrl, headingsOf, previewSummary, readInviteToken, tagsOf } from "../lib/note-utils";
+import { useNoteCache } from "./useNoteCache";
+import type {
+  ActivityRow,
+  CommentsFetch,
+  CommentRow,
+  FolderRow,
+  HistoryRow,
+  MemoDetail,
+  MemoSummary,
+  Role,
+  TokenRow,
+  TrashRow,
+  ViewScope,
+} from "../types";
+
+export function useWorkspace() {
+  const [locale, setLocale] = useState<Locale>(() => (localStorage.getItem("sn2.locale") as Locale) || "ko");
+  const t = createTranslator(locale);
+
+  const [theme, setTheme] = useState<string>(() => localStorage.getItem("sn2.theme") || "midnight-indigo");
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountSub, setAccountSub] = useState<"none" | "lang" | "theme">("none");
+
+  const [token, setToken] = useState<string>(() => localStorage.getItem("sn2.token") || "");
+  // Password change dialog (the only credential a person manages from inside the app).
+  const [pwOpen, setPwOpen] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState("");
+  const [pwNext, setPwNext] = useState("");
+  const [pwConfirm, setPwConfirm] = useState("");
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwMsg, setPwMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  // Drag & drop: a note card carried onto a sidebar folder, or onto the trash.
+  const [dragMemoId, setDragMemoId] = useState<string | null>(null);
+  const [dropFolder, setDropFolder] = useState<string | null>(null);
+  const [dropTrash, setDropTrash] = useState(false);
+  // Share link dialog for the open note.
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareInfo, setShareInfo] = useState<{ shared: boolean; token?: string; path?: string } | null>(null);
+  // Comment attachments (small photos live inline as data URIs — no bucket needed).
+  const [commentAttachBusy, setCommentAttachBusy] = useState(false);
+  const [commentDropHot, setCommentDropHot] = useState(false);
+  // Motion targets and the share link's "copied" flag.
+  const [shareCopied, setShareCopied] = useState(false);
+  const sharePanelRef = useRef<HTMLDivElement | null>(null);
+  const pwPanelRef = useRef<HTMLDivElement | null>(null);
+  const detailPaneRef = useRef<HTMLDivElement | null>(null);
+  const drawerOverlayRef = useRef<HTMLDivElement | null>(null);
+  const toastRef = useRef<HTMLDivElement | null>(null);
+  const [viewMode, setViewMode] = useState<"list" | "gallery">(
+    () => (localStorage.getItem("sn2.view") as "list" | "gallery") || "list",
+  );
+
+  const [items, setItems] = useState<MemoSummary[]>([]);
+  const [allItems, setAllItems] = useState<MemoSummary[]>([]);
+  const [workspaceTotal, setWorkspaceTotal] = useState<number | null>(null);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState<"auth" | "error" | null>(null);
+  const [totalNotes, setTotalNotes] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [search, setSearch] = useState("");
+  const [searchText, setSearchText] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  // #12: tags come from the whole workspace, not from the one page of notes the list has loaded.
+  const [globalTags, setGlobalTags] = useState<Array<{ tag: string; count: number }>>([]);
+  // Organisation: folder tree, pinned/archived/activity views, actor filter.
+  const [scope, setScope] = useState<ViewScope>("all");
+  const [folders, setFolders] = useState<FolderRow[]>([]);
+  const [folderPaths, setFolderPaths] = useState<string[]>([]);
+  const [folderFilter, setFolderFilter] = useState<string | null>(null);
+  const [collapsedFolders, setCollapsedFolders] = useState<string[]>([]);
+  const [actorFilter, setActorFilter] = useState<string | null>(null);
+  const [activityRows, setActivityRows] = useState<ActivityRow[]>([]);
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [activityError, setActivityError] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
+  // C1: the document the reader asked to preview (note attachment or the viewer-test page).
+  const [docPreview, setDocPreview] = useState<{ url: string; name: string } | null>(null);
+  const viewerTestRoute = typeof window !== "undefined" && window.location.pathname.replace(/\/+$/, "") === "/viewer-test";
+  const [historyDiff, setHistoryDiff] = useState(false);
+  const [inviteExpiry, setInviteExpiry] = useState<number>(0);
+  const [keepOriginal, setKeepOriginal] = useState(false);
+  const [composerFolder, setComposerFolder] = useState("");
+  const [composerTab, setComposerTab] = useState<"write" | "preview">("write");
+  const [editFolder, setEditFolder] = useState("");
+  // The folder as it was when editing started, so a reload knows whether the user typed their own
+  // value (keep it) or never touched it (adopt whatever the newest version says).
+  const [editFolderBase, setEditFolderBase] = useState("");
+  const [editorTab, setEditorTab] = useState<"write" | "preview">("write");
+  const [uploading, setUploading] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<MemoDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<"notfound" | "error" | null>(null);
+  const [draft, setDraft] = useState(() => {
+    const p = new URLSearchParams(window.location.search);
+    return [p.get("title"), p.get("text"), p.get("url")].filter(Boolean).join("\n");
+  });
+  const [submitting, setSubmitting] = useState(false);
+  const [demoMode, setDemoMode] = useState(false);
+  const [blobEnabled, setBlobEnabled] = useState(false);
+
+  // Mobile drawer swipe state (zero flash on close)
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [dragX, setDragX] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const swipeRef = useRef<{ x: number; y: number; active: boolean | null }>({ x: 0, y: 0, active: null });
+  const detailReqRef = useRef(0);
+  // #16: which note the pane is actually showing. An async answer (history, reload-latest) that
+  // comes back after the user moved to another note is discarded instead of repainting that note.
+  const openNoteIdRef = useRef<string | null>(null);
+  // The session's note cache (bodies, discussion, prefetch, 304 revalidation). It also drops
+  // everything when the credential changes, because a different reader is a different session.
+  const cache = useNoteCache(token);
+  const { readDetail, readComments, prefetchDetail, rememberComments, warmTopNotes } = cache;
+
+  // True while the pane shows a note whose body has not arrived yet (title/actor from the list).
+  const [detailBodyPending, setDetailBodyPending] = useState(false);
+  // The list row behind a pending pane: its L0 summary fills the body area until the text lands.
+  const [detailPreview, setDetailPreview] = useState<{ title: string; summary: string } | null>(null);
+  const detailContentRef = useRef<HTMLDivElement | null>(null);
+  // Comments: the list container is faded as one piece when (and only when) it lands late.
+  const commentsFadeRef = useRef<HTMLDivElement | null>(null);
+  const commentsInstantRef = useRef(true);
+  const commentsFadedRef = useRef(false);
+
+  // Outline resizer on desktop
+  const [outlineWidth, setOutlineWidth] = useState<number>(() => Number(localStorage.getItem("sn2.outlineW")) || 240);
+  const mainRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  // AI Insight, Wikilink preview, Delete confirm, Stats & Import modals
+  const [insightMd, setInsightMd] = useState("");
+  const [insightLoading, setInsightLoading] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  // R1/#14: what the user had typed when a 409 arrived, kept next to the version that won.
+  const [editConflict, setEditConflict] = useState<{
+    draft: string;
+    latest: string;
+    folderMine: string;
+    folderTheirs: string;
+  } | null>(null);
+  const [wikiPreview, setWikiPreview] = useState<{ title: string; summary: string } | null>(null);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [statsRows, setStatsRows] = useState<Array<{ agent_id: string; calls: number; res_bytes: number }>>([]);
+  const [importOpen, setImportOpen] = useState(false);
+
+  // Collaboration & admin surfaces: who am I, invites, trash, history, comments.
+  const [myRole, setMyRole] = useState<Role | null>(null);
+  // The signed-in person's username (null for an agent token, which has no username).
+  const [myName, setMyName] = useState<string | null>(null);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteKind] = useState<"human" | "agent">("agent");
+  const [inviteName, setInviteName] = useState("");
+  const [inviteRole, setInviteRole] = useState<Role>("write");
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteMsg, setInviteMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [inviteOutput, setInviteOutput] = useState("");
+  const [inviteShare, setInviteShare] = useState<{ url: string; text: string } | null>(null);
+  const [tokens, setTokens] = useState<TokenRow[]>([]);
+  const [tokensLoading, setTokensLoading] = useState(false);
+  const [tokensError, setTokensError] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashRows, setTrashRows] = useState<TrashRow[]>([]);
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRows, setHistoryRows] = useState<HistoryRow[]>([]);
+  const [historyCurrent, setHistoryCurrent] = useState<number | null>(null);
+  const [historyPick, setHistoryPick] = useState<string | null>(null);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [comments, setComments] = useState<CommentRow[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState(false);
+  const [commentsError, setCommentsError] = useState(false);
+  const [commentDraft, setCommentDraft] = useState("");
+  const [commentBusy, setCommentBusy] = useState(false);
+  const commentFileRef = useRef<HTMLInputElement | null>(null);
+  const [toast, setToast] = useState("");
+
+  // Markdown toolbar (composer + inline editor): cursors, uploads and fullscreen.
+  const draftRef = useRef<HTMLTextAreaElement>(null);
+  const editRef = useRef<HTMLTextAreaElement>(null);
+  const toolbarFileRef = useRef<HTMLInputElement>(null);
+  const [toolbarTarget, setToolbarTarget] = useState<EditorKind>("draft");
+  const [composerFull, setComposerFull] = useState(false);
+  const [editorFull, setEditorFull] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("sn2.theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+    localStorage.setItem("sn2.locale", locale);
+  }, [locale]);
+
+  const showToast = (message: string) => {
+    setToast(message);
+    window.setTimeout(() => setToast(""), 4000);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setDeleteOpen(false);
+      setWikiPreview(null);
+      setImportOpen(false);
+      setStatsOpen(false);
+      setThemeMenuOpen(false);
+      setInviteOpen(false);
+      setTrashOpen(false);
+      setHistoryOpen(false);
+      setComposerFull(false);
+      setEditorFull(false);
+      setLightbox(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const authHeaders = () => ({
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    "Content-Type": "application/json",
+  });
+
+  /** The list row (or activity row) as a detail shape: title, folder, actor and version at 0ms. */
+  const shellFor = (id: string): MemoDetail | null => {
+    const row = items.find((i) => i.id === id) ?? allItems.find((i) => i.id === id);
+    if (row) {
+      return {
+        id: row.id,
+        title: row.title,
+        content_md: "",
+        version: row.version,
+        last_actor: row.last_actor,
+        actor_kind: row.actor_kind,
+        updated_at: row.updated_at,
+        folder: row.folder ?? "",
+        pinned: Boolean(row.pinned),
+        status: row.status,
+      };
+    }
+    const act = activityRows.find((r) => r.memo_id === id);
+    if (act) {
+      return {
+        id: act.memo_id,
+        title: act.title,
+        content_md: "",
+        version: act.version ?? 0,
+        last_actor: act.actor,
+        actor_kind: act.actor_kind,
+        updated_at: act.created_at,
+        folder: "",
+        pinned: false,
+        status: "normal",
+      };
+    }
+    return null;
+  };
+
+  /** The L0 summary under a pending title, without the title repeated at its head. */
+  const summaryOf = (id: string): string => {
+    const row = items.find((i) => i.id === id) ?? allItems.find((i) => i.id === id);
+    if (!row) return "";
+    const raw = (row.summary_l0 ?? "").trim();
+    return previewSummary(raw, row.title ?? "");
+  };
+
+  /** Two reads of the same note: does the screen already show this? */
+  const sameDetail = (a: MemoDetail, b: MemoDetail): boolean =>
+    a.id === b.id &&
+    a.version === b.version &&
+    a.content_md === b.content_md &&
+    a.title === b.title &&
+    a.folder === b.folder &&
+    a.pinned === b.pinned &&
+    a.status === b.status &&
+    a.updated_at === b.updated_at &&
+    a.last_actor === b.last_actor;
+
+  const loadList = async (
+    q = search,
+    opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null; tag?: string | null },
+  ) => {
+    const wantedScope = opts?.scope ?? scope;
+    const wantedFolder = opts?.folder !== undefined ? opts.folder : folderFilter;
+    const wantedActor = opts?.actor !== undefined ? opts.actor : actorFilter;
+    if (wantedScope === "activity") {
+      await loadActivity();
+      return;
+    }
+    if (wantedScope === "graph") return;
+    setListLoading(true);
+    try {
+      const params = new URLSearchParams({ limit: "40" });
+      if (q.trim()) params.set("q", q.trim());
+      if (wantedScope === "archived") params.set("status", "archived");
+      if (wantedFolder !== null) params.set("folder", wantedFolder);
+      if (wantedActor) params.set("actor", wantedActor);
+      // #12: the tag filter is a server-side scope, so it reaches notes past the first page.
+      const wantedTag = opts?.tag !== undefined ? opts.tag : tagFilter;
+      if (wantedTag) params.set("tag", wantedTag);
+      const res = await fetch(`/api/v1/query?${params.toString()}`, { headers: authHeaders() });
+      if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
+        // A stale token in storage must not hide the public demo notes.
+        setToken("demo-public-readonly");
+        localStorage.setItem("sn2.token", "demo-public-readonly");
+        return;
+      }
+      if (res.status === 401) {
+        // Distinguish "no/expired token" from "no notes yet" so the user is not sent
+        // hunting for an empty workspace they cannot see.
+        setListError("auth");
+        return;
+      }
+      if (!res.ok) {
+        setListError("error");
+        return;
+      }
+      const data = await res.json();
+      const list = (data.items ?? []) as MemoSummary[];
+      const tot = Number(data.total ?? list.length);
+      // A row that moved on (another writer, another device) makes its cached body stale: drop it
+      // so the next open paints the list row and fetches instead of showing yesterday's text.
+      for (const row of list) {
+        const cached = cache.detailOf(row.id);
+        if (cached && cached.version !== row.version) cache.forgetDetail(row.id);
+      }
+      setItems(list);
+      setTotalNotes(tot);
+      // Keyset cursor from `/api/v1/query` (list mode): a workspace bigger than one page
+      // keeps the rest one press away instead of silently ending at 40 notes.
+      setNextCursor((data.next_cursor as string | null | undefined) ?? null);
+      setListError(null);
+      if (!q.trim()) {
+        setAllItems(list);
+        setWorkspaceTotal(tot);
+      }
+      // Fresh folder counts and tag counts keep the sidebar in step with edits made elsewhere.
+      void loadFolders();
+      void loadTags();
+      // The five notes a thumb is most likely to hit next, fetched while the reader scans the list.
+      if (!q.trim() && !wantedTag) warmTopNotes(list);
+    } catch {
+      setListError("error");
+    } finally {
+      setListLoading(false);
+    }
+  };
+
+  const loadActivity = async () => {
+    setActivityLoading(true);
+    setActivityError(false);
+    try {
+      const res = await fetch("/api/v1/activity?limit=80", { headers: authHeaders() });
+      if (!res.ok) {
+        setActivityError(true);
+        return;
+      }
+      const data = await res.json();
+      setActivityRows((data.items ?? []) as ActivityRow[]);
+    } catch {
+      // #17: a failure is a state of its own — not the same as "no activity yet".
+      setActivityError(true);
+    } finally {
+      setActivityLoading(false);
+    }
+  };
+
+  const loadFolders = async () => {
+    try {
+      const res = await fetch("/api/v1/folders", { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      setFolders((data.items ?? []) as FolderRow[]);
+      setFolderPaths((data.paths ?? []) as string[]);
+    } catch {
+      // navigation chrome only
+    }
+  };
+
+  const loadTags = async () => {
+    try {
+      const res = await fetch("/api/v1/tags", { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      setGlobalTags(((data.items ?? []) as Array<{ tag: string; count: number }>).filter((row) => row && typeof row.tag === "string"));
+    } catch {
+      // the tag list is navigation chrome; the local counts still render
+    }
+  };
+
+  const loadMore = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const params = new URLSearchParams({ limit: "40", cursor: nextCursor });
+      // Search results page with their own `off|<n>` cursor: keep `q` so page 2 is the same query.
+      if (search.trim()) params.set("q", search.trim());
+      if (scope === "archived") params.set("status", "archived");
+      if (folderFilter !== null) params.set("folder", folderFilter);
+      if (actorFilter) params.set("actor", actorFilter);
+      if (tagFilter) params.set("tag", tagFilter);
+      const res = await fetch(`/api/v1/query?${params.toString()}`, {
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        setListError("error");
+        return;
+      }
+      const data = await res.json();
+      const page = (data.items ?? []) as MemoSummary[];
+      // Compute the merge outside the state updater: calling `setAllItems` inside it made React
+      // run a second state update during render (N5).
+      const seen = new Set(items.map((i) => i.id));
+      const merged = [...items, ...page.filter((i) => !seen.has(i.id))];
+      setItems(merged);
+      if (!search.trim()) setAllItems(merged);
+      setTotalNotes(Number(data.total ?? totalNotes));
+      setNextCursor((data.next_cursor as string | null | undefined) ?? null);
+      setListError(null);
+    } catch {
+      setListError("error");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  // --- Person-level auth: sign in with a password, sign out, change the password -------------
+  const signIn = (nextToken: string) => {
+    localStorage.setItem("sn2.token", nextToken);
+    setListError(null);
+    if (nextToken === token) {
+      void loadList("");
+      return;
+    }
+    setToken(nextToken);
+  };
+
+  const signOut = async () => {
+    // Tell the server first so the session row goes away with the token; a failed call must not
+    // trap the user in a workspace they asked to leave.
+    try {
+      await fetch("/api/v1/auth/logout", { method: "POST", headers: authHeaders() });
+    } catch {
+      // offline: the local token is still dropped below
+    }
+    localStorage.removeItem("sn2.token");
+    setAccountMenuOpen(false);
+    setAccountSub("none");
+    setDetail(null);
+    setItems([]);
+    setAllItems([]);
+    setMyRole(null);
+    setMyName(null);
+    setToken("");
+    setListError("auth");
+  };
+
+  const changePassword = async () => {
+    if (pwBusy) return;
+    if (pwNext.length < 8) {
+      setPwMsg({ kind: "err", text: t("pw.tooShort") });
+      return;
+    }
+    if (pwNext !== pwConfirm) {
+      setPwMsg({ kind: "err", text: t("pw.mismatch") });
+      return;
+    }
+    setPwBusy(true);
+    setPwMsg(null);
+    try {
+      const res = await fetch("/api/v1/auth/change-password", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ current_password: pwCurrent, new_password: pwNext }),
+      });
+      if (res.status === 401) {
+        setPwMsg({ kind: "err", text: t("pw.wrongCurrent") });
+        return;
+      }
+      if (!res.ok) {
+        setPwMsg({ kind: "err", text: t("pw.failed") });
+        return;
+      }
+      setPwMsg({ kind: "ok", text: t("pw.done") });
+      setPwCurrent("");
+      setPwNext("");
+      setPwConfirm("");
+    } catch {
+      setPwMsg({ kind: "err", text: t("pw.failed") });
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  // --- Organising by drag: a card dropped on a folder moves there, dropped on the trash goes ---
+  const moveMemoToFolder = async (id: string, folder: string) => {
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: authHeaders(),
+        body: JSON.stringify({ folder }),
+      });
+      if (!res.ok) {
+        showToast(t("drag.failed"));
+        return;
+      }
+      const saved = (await res.json().catch(() => ({}))) as {
+        version?: number;
+        folder?: string;
+        pinned?: boolean;
+        status?: string;
+        updated_at?: string;
+      };
+      cache.patchDetail(id, (prev) => ({
+        ...prev,
+        folder: saved.folder ?? folder,
+        version: typeof saved.version === "number" ? saved.version : prev.version,
+        pinned: saved.pinned ?? prev.pinned,
+        status: saved.status ?? prev.status,
+        updated_at: saved.updated_at ?? prev.updated_at,
+      }));
+      showToast(folder ? t("drag.moved") : t("drag.movedRoot"));
+      if (detail?.id === id) await openDetail(id);
+      await loadList(search);
+      void loadFolders();
+    } catch {
+      showToast(t("drag.failed"));
+    }
+  };
+
+  const trashMemoById = async (id: string) => {
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(id)}`, { method: "DELETE", headers: authHeaders() });
+      if (!res.ok) {
+        showToast(t("drag.failed"));
+        return;
+      }
+      showToast(t("drag.trashed"));
+      cache.forgetDetail(id);
+      cache.forgetComments(id);
+      if (detail?.id === id) closeDetail();
+      await loadList(search);
+      void loadFolders();
+    } catch {
+      showToast(t("drag.failed"));
+    }
+  };
+
+  const dropTargetProps = (folder: string | null) => ({
+    onDragOver: (e: ReactDragEvent) => {
+      if (!dragMemoId) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setDropFolder(folder);
+    },
+    onDragLeave: () => setDropFolder((current) => (current === folder ? null : current)),
+    onDrop: (e: ReactDragEvent) => {
+      e.preventDefault();
+      const id = dragMemoId ?? e.dataTransfer.getData("text/plain");
+      setDropFolder(null);
+      setDragMemoId(null);
+      if (id) void moveMemoToFolder(id, folder ?? "");
+    },
+  });
+
+  const trashDropProps = {
+    onDragOver: (e: ReactDragEvent) => {
+      if (!dragMemoId) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setDropTrash(true);
+    },
+    onDragLeave: () => setDropTrash(false),
+    onDrop: (e: ReactDragEvent) => {
+      e.preventDefault();
+      const id = dragMemoId ?? e.dataTransfer.getData("text/plain");
+      setDropTrash(false);
+      setDragMemoId(null);
+      if (id) void trashMemoById(id);
+    },
+  };
+
+  // --- Share link ------------------------------------------------------------------------
+  const openShare = async () => {
+    if (!detail) return;
+    setShareOpen(true);
+    setShareInfo(null);
+    setShareBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(detail.id)}/share`, { headers: authHeaders() });
+      const data = res.ok ? ((await res.json()) as { shared?: boolean; token?: string; path?: string }) : null;
+      setShareInfo({ shared: Boolean(data?.shared), token: data?.token, path: data?.path });
+    } catch {
+      setShareInfo({ shared: false });
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const setShareEnabled = async (enabled: boolean) => {
+    if (!detail || shareBusy) return;
+    setShareBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(detail.id)}/share`, {
+        method: enabled ? "POST" : "DELETE",
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        showToast(t("share.failed"));
+        return;
+      }
+      const data = (await res.json()) as { shared?: boolean; token?: string; path?: string };
+      setShareInfo({ shared: Boolean(data.shared), token: data.token, path: data.path });
+    } catch {
+      showToast(t("share.failed"));
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const shareUrl = shareInfo?.path ? `${window.location.origin}${shareInfo.path}` : "";
+
+  // --- Comment photos: compress on the device, then keep the small WebP inline ----------------
+  const attachCommentFiles = async (files: FileList | File[] | null | undefined) => {
+    const list = Array.from(files ?? []);
+    const image = list.find((file) => file.type.startsWith("image/"));
+    if (!image) {
+      if (list.length > 0) showToast(t("comments.imageOnly"));
+      return;
+    }
+    setCommentAttachBusy(true);
+    try {
+      const compressed = await compressImage(image, { maxEdge: 1400, quality: 0.7 });
+      if (compressed.bytes > 280_000) {
+        showToast(t("comments.imageTooLarge"));
+        return;
+      }
+      const dataUrl = await blobToDataUrl(compressed.blob);
+      if (!/^data:image\//.test(dataUrl)) {
+        showToast(t("comments.imageOnly"));
+        return;
+      }
+      setCommentDraft((draft) => {
+        const sep = draft && !draft.endsWith("\n") ? "\n" : "";
+        return `${draft}${sep}![사진](${dataUrl})`;
+      });
+    } catch {
+      showToast(t("comments.imageFailed"));
+    } finally {
+      setCommentAttachBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    // `#invite=<token>` must leave the address bar as soon as we know whether this
+    const invite = readInviteToken();
+    const clearInviteHash = () =>
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    fetch("/api/v1/health")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((h: { read_only_demo?: boolean; blob_enabled?: boolean } | null) => {
+        if (!h) return;
+        setDemoMode(Boolean(h.read_only_demo));
+        setBlobEnabled(Boolean(h.blob_enabled));
+        if (h.read_only_demo) {
+          // The read-only demo exposes exactly one public read token; use it
+          // even when an older token is still sitting in localStorage.
+          setToken("demo-public-readonly");
+          localStorage.setItem("sn2.token", "demo-public-readonly");
+          if (invite) {
+            clearInviteHash();
+            showToast(t("invite.inviteDemoIgnored"));
+          }
+          return;
+        }
+        if (invite) {
+          localStorage.setItem("sn2.token", invite);
+          clearInviteHash();
+          showToast(t("invite.inviteApplied"));
+          // Same token as before still needs a workspace reload; a new one refetches via the [token] effect.
+          if (invite === token) void loadList("");
+          else setToken(invite);
+        }
+      })
+      .catch(() => {});
+    // Runs once: the hash is consumed here, and the locale of this first paint is fine for toast text.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The current token's role decides whether admin-only controls (manage access, purge) show.
+  useEffect(() => {
+    if (!token) {
+      setMyRole(null);
+      setMyName(null);
+      return;
+    }
+    let alive = true;
+    fetch("/api/v1/auth/me", { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((me: { role?: Role; username?: string } | null) => {
+        if (!alive) return;
+        setMyRole(me?.role ?? null);
+        setMyName(me?.username ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  // Comments follow the open note (by id, so a version reload does not refetch needlessly).
+  const detailId = detail?.id ?? null;
+  // The retry button asks for this note's discussion again, on purpose.
+  const loadComments = async (memoId: string) => {
+    setCommentsLoading(cache.commentsOf(memoId) === undefined);
+    setCommentsError(false);
+    const fetched = await readComments(memoId);
+    if (openNoteIdRef.current !== memoId) return;
+    if (fetched.status === "ok") {
+      setComments(fetched.rows ?? []);
+      setCommentsError(false);
+    } else {
+      setCommentsError(true);
+    }
+    setCommentsLoading(false);
+  };
+  useEffect(() => {
+    if (!detailId) {
+      setComments([]);
+      setCommentDraft("");
+      setCommentsError(false);
+      setCommentsLoading(false);
+      return;
+    }
+    let alive = true;
+    const cached = cache.commentsOf(detailId);
+    if (cached) {
+      // `openDetail` already painted these in the note's own frame. Nothing flips to "loading";
+      // only a stale copy is re-verified behind the drawn list, so new comments appear quietly.
+      if (Date.now() - cache.commentsAge(detailId) < 20_000) return;
+      void readComments(detailId).then((fetched) => {
+        if (!alive || openNoteIdRef.current !== detailId || fetched.status !== "ok") return;
+        setComments(fetched.rows ?? []);
+      });
+      return () => {
+        alive = false;
+      };
+    }
+    setComments([]);
+    setCommentsLoading(true);
+    setCommentsError(false);
+    void readComments(detailId).then((fetched) => {
+      if (!alive || openNoteIdRef.current !== detailId) return;
+      if (fetched.status === "ok") setComments(fetched.rows ?? []);
+      else setCommentsError(true);
+      setCommentsLoading(false);
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailId, token]);
+
+  useEffect(() => {
+    if (!token) {
+      // No credential: stop the skeleton instead of spinning forever.
+      setListLoading(false);
+      return;
+    }
+    void loadList("");
+    void loadFolders();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  // Motion. Each appearance animates once; the end state is committed so nothing snaps or
+  // flickers when the animation is torn down, and `prefers-reduced-motion` skips it entirely.
+  //
+  // The pane is keyed by the note being opened (not by `detail`), so it slides in the moment the
+  // tap paints — not when the body lands a round trip later.
+  const paneAnimatedForRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!selectedId || !detail) {
+      if (!selectedId) paneAnimatedForRef.current = null;
+      return;
+    }
+    if (paneAnimatedForRef.current === selectedId) return;
+    paneAnimatedForRef.current = selectedId;
+    animateDetailIn(detailPaneRef.current);
+  }, [selectedId, detail]);
+
+  // The body replaces the skeleton/gray summary with a short fade, so the arrival reads as the
+  // note filling in rather than the text snapping over the preview.
+  const bodyAnimatedForRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!detail || detailBodyPending) return;
+    if (bodyAnimatedForRef.current === detail.id) return;
+    bodyAnimatedForRef.current = detail.id;
+    animateIn(detailContentRef.current, { from: { opacity: 0 }, duration: 200 });
+  }, [detail, detailBodyPending]);
+
+  // Comments get no motion when they came with the note (the usual case now); the rare arrival
+  // after the note is already up fades in as one block, opacity only, so nothing steps or jerks.
+  useLayoutEffect(() => {
+    if (commentsLoading || commentsFadedRef.current) return;
+    commentsFadedRef.current = true;
+    if (commentsInstantRef.current) return;
+    animateFade(commentsFadeRef.current, 180);
+  }, [comments, commentsLoading]);
+
+  // Drawer: the panel slides in from the left and the backdrop fades under it.
+  const drawerPanelRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (!drawerOpen) return;
+    animateFade(drawerOverlayRef.current, 200);
+    animateIn(drawerPanelRef.current, {
+      from: { opacity: 0, transform: "translateX(-24px) scale(0.99)" },
+      duration: 240,
+    });
+  }, [drawerOpen]);
+
+  // Any surface that mounts on demand can opt into motion with `data-pop` (panel) or `data-fade`
+  // (backdrop). The marker attribute keeps a re-render from replaying the entrance, and the layout
+  // effect runs before the first paint so the panel never shows up fully drawn for one frame.
+  useLayoutEffect(() => {
+    for (const el of document.querySelectorAll<HTMLElement>("[data-pop]:not([data-popped])")) {
+      el.dataset.popped = "1";
+      animateIn(el, { from: { opacity: 0, transform: "translateY(12px) scale(0.97)" }, duration: 230 });
+    }
+    for (const el of document.querySelectorAll<HTMLElement>("[data-fade]:not([data-faded])")) {
+      el.dataset.faded = "1";
+      animateFade(el, 200);
+    }
+  }, [shareOpen, pwOpen, inviteOpen, trashOpen, historyOpen, importOpen, statsOpen, deleteOpen, wikiPreview, lightbox, drawerOpen, docPreview]);
+  useEffect(() => {
+    if (toast) {
+      animateIn(toastRef.current, { from: { opacity: 0, transform: "translateY(8px) scale(0.98)" }, duration: 200 });
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const trimmed = searchText.trim();
+    if (trimmed === search) return;
+    const timer = window.setTimeout(() => {
+      setSearch(trimmed);
+      setTagFilter(null);
+      void loadList(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchText, searchOpen]);
+
+  useLayoutEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    if (selectedId) {
+      el.scrollTop = 0;
+      return;
+    }
+    const saved = Number(sessionStorage.getItem("sn2.scrollTop") || 0);
+    if (saved <= 0) return;
+
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
+    };
+    el.addEventListener("wheel", cancel, { passive: true, once: true });
+    el.addEventListener("touchstart", cancel, { passive: true, once: true });
+
+    const restore = () => {
+      if (!cancelled && mainRef.current) mainRef.current.scrollTop = saved;
+    };
+    const raf = requestAnimationFrame(restore);
+    const t1 = window.setTimeout(restore, 50);
+    const t2 = window.setTimeout(restore, 140);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      el.removeEventListener("wheel", cancel);
+      el.removeEventListener("touchstart", cancel);
+    };
+  }, [selectedId, items.length]);
+
+  useEffect(() => {
+    const onPopState = async () => {
+      const m = window.location.pathname.match(/^\/memo\/([^/]+)$/);
+      if (m) {
+        const id = decodeURIComponent(m[1]);
+        // Back/forward lands on the same 0ms path as a tap: cache and list row first.
+        await openDetail(id);
+      } else {
+        openNoteIdRef.current = null;
+        setSelectedId(null);
+        setDetail(null);
+        setDetailBodyPending(false);
+        setDetailPreview(null);
+        setDetailError(null);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    if (token) void onPopState();
+    return () => window.removeEventListener("popstate", onPopState);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  // Editing straight from the list: open the note, then flip the editor on with its content
+  // already in the draft (the detail arrives after the click, so this runs on the loaded note).
+  const editAfterLoadRef = useRef<string | null>(null);
+  const openDetailForEdit = (id: string) => {
+    editAfterLoadRef.current = id;
+    if (detail?.id === id && !detailBodyPending) {
+      setEditDraft(detail.content_md);
+      setEditFolder(detail.folder ?? "");
+      setEditFolderBase(detail.folder ?? "");
+      setEditorTab("write");
+      setEditError(null);
+      setEditConflict(null);
+      setEditing(true);
+      editAfterLoadRef.current = null;
+      return;
+    }
+    // otherwise openDetail opens the editor: at once from the cache, otherwise when the text lands.
+    void openDetail(id);
+  };
+
+  const openDetail = async (id: string) => {
+    if (mainRef.current && !selectedId) {
+      sessionStorage.setItem("sn2.scrollTop", String(Math.round(mainRef.current.scrollTop)));
+    }
+    if (window.location.pathname !== `/memo/${encodeURIComponent(id)}`) {
+      window.history.pushState({ memoId: id }, "", `/memo/${encodeURIComponent(id)}`);
+    }
+    const reqId = ++detailReqRef.current;
+    openNoteIdRef.current = id;
+    setSelectedId(id);
+    setEditing(false);
+    setEditConflict(null);
+    setEditFolderBase("");
+    setInsightMd("");
+    setDetailError(null);
+
+    // 0ms: paint what we already know — the cached body, or the list row's title/actor/folder —
+    // before the network is asked anything. Only a note we have never seen waits for a fetch.
+    const cached = cache.detailOf(id);
+    const shell = cached ?? shellFor(id);
+    // The discussion rides along in the same frame: a cached list is painted with the body (0ms),
+    // and a note we have never opened fetches body and comments in parallel, so the section never
+    // shows up a beat after the note and shoves the page down.
+    const cachedComments = cache.commentsOf(id);
+    commentsInstantRef.current = Boolean(cachedComments);
+    commentsFadedRef.current = false;
+    setComments(cachedComments ?? []);
+    setCommentsError(false);
+    setCommentsLoading(!cachedComments);
+    const commentsRequest = cachedComments ? null : readComments(id);
+    const applyComments = (fetched: CommentsFetch) => {
+      if (fetched.status === "ok") {
+        setComments(fetched.rows ?? []);
+        setCommentsError(false);
+      } else {
+        setCommentsError(true);
+      }
+      setCommentsLoading(false);
+    };
+    if (shell) {
+      setDetail(shell);
+      setDetailBodyPending(!cached);
+      setDetailPreview(cached ? null : { title: shell.title, summary: summaryOf(id) });
+      setDetailLoading(false);
+    } else {
+      setDetail(null);
+      setDetailBodyPending(true);
+      setDetailPreview(null);
+      setDetailLoading(true);
+    }
+    if (cached && editAfterLoadRef.current === id) {
+      // "Edit" on a note whose body is already cached: the editor opens in the same frame.
+      editAfterLoadRef.current = null;
+      setEditDraft(cached.content_md);
+      setEditFolder(cached.folder ?? "");
+      setEditFolderBase(cached.folder ?? "");
+      setEditorTab("write");
+      setEditError(null);
+      setEditConflict(null);
+      setEditing(true);
+    }
+
+    // The body and the discussion are asked for at the same time and painted in one commit, so a
+    // fresh note never grows a section after it is already readable. The comments get a short
+    // grace only: a slow comments endpoint may not hold the note itself back.
+    const commentsSettled = commentsRequest
+      ? Promise.race([
+          commentsRequest,
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 250)),
+        ])
+      : Promise.resolve<CommentsFetch | null>(null);
+    const [result, maybeComments] = await Promise.all([readDetail(id), commentsSettled]);
+    if (detailReqRef.current !== reqId) return;
+    if (maybeComments) {
+      applyComments(maybeComments);
+    } else if (commentsRequest) {
+      // Still on the wire: it lands behind the drawn note and fades in as one block.
+      void commentsRequest.then((fetched) => {
+        if (detailReqRef.current === reqId) applyComments(fetched);
+      });
+    }
+    if (result.status === "ok" && result.detail) {
+      const loaded = result.detail;
+      // Repaint only when the answer differs from what is already on screen.
+      setDetail((cur) => (cur && sameDetail(cur, loaded) ? cur : loaded));
+      setDetailError(null);
+      setDetailBodyPending(false);
+      setDetailPreview(null);
+      if (editAfterLoadRef.current === id) {
+        editAfterLoadRef.current = null;
+        setEditDraft(loaded.content_md);
+        setEditFolder(loaded.folder ?? "");
+        setEditFolderBase(loaded.folder ?? "");
+        setEditorTab("write");
+        setEditError(null);
+        setEditConflict(null);
+        setEditing(true);
+      }
+    } else if (result.status === "unchanged") {
+      setDetailError(null);
+      setDetailBodyPending(false);
+      setDetailPreview(null);
+      // A 304 still means "this note is here": an edit asked for on the way in opens now.
+      if (editAfterLoadRef.current === id) {
+        const shown = cached ?? cache.detailOf(id);
+        editAfterLoadRef.current = null;
+        if (shown) {
+          setEditDraft(shown.content_md);
+          setEditFolder(shown.folder ?? "");
+          setEditFolderBase(shown.folder ?? "");
+          setEditorTab("write");
+          setEditError(null);
+          setEditConflict(null);
+          setEditing(true);
+        }
+      }
+    } else if (result.status === "notfound") {
+      editAfterLoadRef.current = null;
+      setDetail(null);
+      setDetailError("notfound");
+      setDetailBodyPending(false);
+      setDetailPreview(null);
+    } else {
+      // A failed fetch must never leave a blank pane behind, but a cached body stays readable.
+      editAfterLoadRef.current = null;
+      if (!cached) {
+        setDetail(null);
+        setDetailPreview(null);
+      }
+      setDetailError("error");
+      setDetailBodyPending(false);
+    }
+    if (detailReqRef.current === reqId) setDetailLoading(false);
+  };
+
+  // Home: the whole list, no filter, no open note — one press from anywhere in a note.
+  const goHome = () => {
+    setSearch("");
+    setSearchText("");
+    setSearchOpen(false);
+    setTagFilter(null);
+    setFolderFilter(null);
+    setActorFilter(null);
+    setScope("all");
+    setEditing(false);
+    closeDetail();
+    void loadList("", { scope: "all", folder: null, actor: null, tag: null });
+  };
+
+  const closeDetail = () => {
+    detailReqRef.current++;
+    openNoteIdRef.current = null;
+    setEditorFull(false);
+    if (window.history.state?.memoId) {
+      window.history.back();
+    } else {
+      window.history.replaceState(null, "", "/");
+      setSelectedId(null);
+      setDetail(null);
+      setDetailBodyPending(false);
+      setDetailPreview(null);
+      setEditing(false);
+    }
+  };
+
+  const handleSaveEdit = async () => {
+    if (!detail || !editDraft.trim() || demoMode) return;
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body: JSON.stringify({ expected_version: detail.version, content_md: editDraft, folder: editFolder }),
+      });
+      if (res.ok) {
+        // What we just wrote is what this note now is: keep the cache honest so the pane re-opens
+        // instantly and the background revalidation (304) has nothing to correct.
+        const saved = (await res.json().catch(() => ({}))) as {
+          version?: number;
+          folder?: string;
+          pinned?: boolean;
+          status?: string;
+          updated_at?: string;
+        };
+        const prev = cache.detailOf(detail.id) ?? detail;
+        cache.setDetail(detail.id, {
+          ...prev,
+          content_md: editDraft,
+          folder: saved.folder ?? editFolder,
+          version: typeof saved.version === "number" ? saved.version : prev.version,
+          pinned: saved.pinned ?? prev.pinned,
+          status: saved.status ?? prev.status,
+          updated_at: saved.updated_at ?? new Date().toISOString(),
+        });
+        setEditing(false);
+        await openDetail(detail.id);
+        await loadList(search);
+      } else if (res.status === 409) {
+        // Optimistic lock lost: someone edited (or moved) this note first. Keep the draft and say so.
+        setEditError(t("note.editConflict"));
+      } else if (res.status === 400) {
+        // A body that is only frontmatter is refused as empty — say that instead of "try again".
+        const code = (await res.text()).trim();
+        setEditError(code === "ERR|empty_content" ? t("note.editEmpty") : t("note.editFailed"));
+      } else {
+        setEditError(t("note.editFailed"));
+      }
+    } catch {
+      setEditError(t("note.editFailed"));
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const reloadLatestEdit = async () => {
+    if (!detail) return;
+    // #16: this response belongs to the note that was open when the reload started. If the user
+    // switches to another note meanwhile, a late answer must not replace that note's editor.
+    const targetId = detail.id;
+    try {
+      const res = await fetch(`/api/v1/pages/${targetId}`, { headers: authHeaders() });
+      // M3: only clear the conflict state when the reload actually succeeded — otherwise the
+      // user would keep the stale draft with no warning and silently overwrite the newer note.
+      if (!res.ok) return;
+      const fresh = (await res.json()) as MemoDetail;
+      if (openNoteIdRef.current !== targetId) return;
+      // R1/#14: keep what the user typed instead of replacing it, and show the two side by side.
+      const myDraft = editDraft;
+      const myFolder = editFolder;
+      // #15: only adopt the newest folder when the user never typed their own — otherwise their
+      // intentional move would be silently undone by someone else's older change.
+      const folderUntouched = myFolder.trim() === editFolderBase.trim();
+      setDetail(fresh);
+      setEditDraft(fresh.content_md ?? "");
+      if (folderUntouched) {
+        setEditFolder(fresh.folder ?? "");
+        setEditFolderBase(fresh.folder ?? "");
+      }
+      setEditError(null);
+      setEditing(true);
+      if (myDraft.trim() && myDraft !== (fresh.content_md ?? "")) {
+        setEditConflict({
+          draft: myDraft,
+          latest: fresh.content_md ?? "",
+          folderMine: myFolder,
+          folderTheirs: fresh.folder ?? "",
+        });
+      }
+    } catch {
+      // Network failure: leave the banner and the draft untouched.
+    }
+  };
+
+  const applySearch = (q: string) => {
+    setSearch(q);
+    setTagFilter(null);
+    void loadList(q, { tag: null });
+  };
+
+  const clearSearch = () => {
+    setSearch("");
+    setSearchText("");
+    setTagFilter(null);
+    void loadList("", { tag: null });
+  };
+
+  const toggleSearch = () => {
+    if (searchOpen) {
+      setSearchOpen(false);
+      if (searchText || search) clearSearch();
+      return;
+    }
+    setSearchOpen(true);
+    setSearchText(search);
+    window.setTimeout(() => searchRef.current?.focus(), 30);
+  };
+
+  const toggleTag = (tag: string) => {
+    const next = tagFilter === tag ? null : tag;
+    setTagFilter(next);
+    // The filter is re-run on the server, so it applies to every matching note, not just this page.
+    void loadList(search, { tag: next });
+  };
+
+  // --- Organisation views: every switch reloads the list with its own scope -------------
+  const applyScope = (next: ViewScope) => {
+    setScope(next);
+    setTagFilter(null);
+    if (next === "activity") {
+      void loadActivity();
+      return;
+    }
+    if (next === "graph") {
+      // The graph screen fetches the whole workspace itself; the note list stays as it was.
+      return;
+    }
+    void loadList(search, { scope: next, tag: null });
+  };
+
+  const selectFolder = (folder: string | null) => {
+    setFolderFilter(folder);
+    setScope("all");
+    setTagFilter(null);
+    void loadList(search, { scope: "all", folder, tag: null });
+  };
+
+  const selectActor = (actor: string | null) => {
+    setActorFilter(actor);
+    void loadList(search, { actor });
+  };
+
+  const toggleFolderCollapse = (path: string) => {
+    setCollapsedFolders((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]));
+  };
+
+  const setMemoFlag = async (field: "pinned" | "status") => {
+    if (!detail || demoMode) return;
+    const action =
+      field === "pinned"
+        ? detail.pinned
+          ? "unpin"
+          : "pin"
+        : detail.status === "archived"
+          ? "unarchive"
+          : "archive";
+    const res = await fetch(`/api/v1/pages/${detail.id}/${action}`, { method: "POST", headers: authHeaders() });
+    if (!res.ok) {
+      showToast(t("error.actionFailed"));
+      return;
+    }
+    // The flag routes answer with the note's new version/flags — fold them into the cache so the
+    // pane never flickers back to the state it had before the press.
+    const saved = (await res.json().catch(() => ({}))) as {
+      version?: number;
+      pinned?: boolean;
+      status?: string;
+      updated_at?: string;
+    };
+    const prev = cache.detailOf(detail.id) ?? detail;
+    cache.setDetail(detail.id, {
+      ...prev,
+      version: typeof saved.version === "number" ? saved.version : prev.version,
+      pinned: saved.pinned ?? prev.pinned,
+      status: saved.status ?? prev.status,
+      updated_at: saved.updated_at ?? prev.updated_at,
+    });
+    await openDetail(detail.id);
+    await loadList(search);
+  };
+
+  // --- Checklist toggle from the rendered note (indexes task items in reading order) ---
+  const toggleTaskAt = async (taskIndex: number) => {
+    if (!detail || demoMode) return;
+    const lines = detail.content_md.split("\n");
+    let seen = -1;
+    let target = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(lines[i])) {
+        seen++;
+        if (seen === taskIndex) {
+          target = i;
+          break;
+        }
+      }
+    }
+    if (target < 0) return;
+    lines[target] = lines[target].replace(/^(\s*[-*+]\s+\[)([ xX])(\])/, (_m, a: string, b: string, c: string) =>
+      `${a}${b.trim() ? " " : "x"}${c}`,
+    );
+    const res = await fetch(`/api/v1/pages/${detail.id}`, {
+      method: "PUT",
+      headers: authHeaders(),
+      body: JSON.stringify({ expected_version: detail.version, content_md: lines.join("\n") }),
+    });
+    if (res.ok) {
+      const saved = (await res.json().catch(() => ({}))) as { version?: number; updated_at?: string };
+      const prev = cache.detailOf(detail.id) ?? detail;
+      cache.setDetail(detail.id, {
+        ...prev,
+        content_md: lines.join("\n"),
+        version: typeof saved.version === "number" ? saved.version : prev.version,
+        updated_at: saved.updated_at ?? new Date().toISOString(),
+      });
+      await openDetail(detail.id);
+      await loadList(search);
+    } else if (res.status === 409) {
+      showToast(t("note.editConflict"));
+    } else {
+      showToast(t("error.actionFailed"));
+    }
+  };
+
+  // --- Image paste / drop with client-side WebP compression -----------------------------
+  const uploadImageFile = async (kind: EditorKind, file: File): Promise<boolean> => {
+    if (demoMode) {
+      showToast(t("attach.disabledDemo"));
+      return false;
+    }
+    if (!blobEnabled) {
+      showToast(t("attach.disabledNoBlob"));
+      return false;
+    }
+    setUploading(true);
+    try {
+      const result = await compressImage(file, { keepOriginal });
+      const upload = new File([result.blob], result.name || file.name, { type: result.type || file.type });
+      const form = new FormData();
+      form.set("file", upload);
+      const res = await fetch("/api/v1/files", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const uploaded = (await res.json()) as { url: string; content_type: string };
+      const safeName = (result.name || file.name).replace(/[[\]]/g, "");
+      const markdown = /^image\//.test(uploaded.content_type)
+        ? `![${safeName}](${uploaded.url})`
+        : `[${safeName}](${uploaded.url})`;
+      const value = editorValue(kind);
+      const el = editorEl(kind);
+      const start = el?.selectionStart ?? value.length;
+      const end = el?.selectionEnd ?? value.length;
+      applyEditorResult(kind, insertText(value, start, end, markdown));
+      if (result.compressed) {
+        showToast(
+          `${t("img.compressed")} · ${formatBytes(result.originalBytes)} → ${formatBytes(result.bytes)} WebP`,
+        );
+      } else {
+        showToast(t("attach.done"));
+      }
+      return true;
+    } catch {
+      showToast(t("attach.failed"));
+      return false;
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleEditorPaste = async (kind: EditorKind, event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? []).filter((file) => file.type.startsWith("image/"));
+    if (files.length === 0) return;
+    event.preventDefault();
+    for (const file of files) await uploadImageFile(kind, file);
+  };
+
+  const handleEditorDrop = async (kind: EditorKind, event: ReactDragEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    for (const file of files) {
+      if (file.type.startsWith("image/")) await uploadImageFile(kind, file);
+    }
+  };
+
+  const handleCreate = async () => {
+    if (submitting || !draft.trim()) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/v1/ingest", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ content: draft, ...(composerFolder.trim() ? { folder: composerFolder.trim() } : {}) }),
+      });
+      if (res.ok) {
+        setDraft("");
+        await loadList(search);
+      } else {
+        // A silent failure left the draft looking saved-but-lost; say what happened (M9).
+        showToast(t("error.createFailed"));
+      }
+    } catch {
+      showToast(t("error.createFailed"));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!detail) return;
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}`, { method: "DELETE", headers: authHeaders() });
+      if (res.ok) {
+        cache.forgetDetail(detail.id);
+        cache.forgetComments(detail.id);
+        setDeleteOpen(false);
+        closeDetail();
+        await loadList(search);
+      } else {
+        showToast(t("error.deleteFailed"));
+      }
+    } catch {
+      showToast(t("error.deleteFailed"));
+    }
+  };
+
+  const handleInsight = async () => {
+    if (!detail || insightLoading || detailBodyPending) return;
+    setInsightLoading(true);
+    try {
+      const res = await fetch("/api/v1/app/insights", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ content: detail.content_md }),
+      });
+      if (res.ok) {
+        const j = await res.json();
+        setInsightMd(j.summary || "");
+      } else {
+        showToast(t("error.insightFailed"));
+      }
+    } catch {
+      showToast(t("error.insightFailed"));
+    } finally {
+      setInsightLoading(false);
+    }
+  };
+
+  const handleWikiClick = async (title: string) => {
+    const res = await fetch(`/api/v1/query?q=${encodeURIComponent(title)}&limit=1`, { headers: authHeaders() });
+    if (!res.ok) return;
+    const j = await res.json();
+    const hit = j.items?.[0];
+    setWikiPreview({
+      title,
+      summary: hit ? hit.summary_l0 : "No matching note yet.",
+    });
+  };
+
+  const handleImportFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files: Array<{ path: string; content: string }> = [];
+    for (const f of Array.from(fileList)) {
+      if (f.name.endsWith(".md") || f.name.endsWith(".txt")) {
+        files.push({ path: f.name, content: await f.text() });
+      }
+    }
+    const res = await fetch("/api/v1/import", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ files }),
+    });
+    if (res.ok) {
+      setImportOpen(false);
+      await loadList(search);
+    }
+  };
+
+  const exportObsidian = async () => {
+    const res = await fetch("/api/v1/export/obsidian", {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "braidlog-obsidian.zip";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const openStats = async () => {
+    const r = await fetch("/api/v1/agent/stats", { headers: authHeaders() });
+    if (r.ok) setStatsRows((await r.json()).agents ?? []);
+    setStatsOpen(true);
+  };
+
+  // --- Copy helper: clipboard API first, hidden textarea fallback for older webviews ---
+  const copyText = async (text: string): Promise<boolean> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  // --- Invite / access management ---
+  const loadTokens = async () => {
+    setTokensLoading(true);
+    setTokensError(false);
+    try {
+      const r = await fetch("/api/v1/tokens", { headers: authHeaders() });
+      if (!r.ok) {
+        setTokensError(true);
+        return;
+      }
+      setTokens(((await r.json()).items ?? []) as TokenRow[]);
+    } catch {
+      // #17: "could not load" must look different from "there are no tokens".
+      setTokensError(true);
+    } finally {
+      setTokensLoading(false);
+    }
+  };
+
+  const openInvite = () => {
+    setInviteOpen(true);
+    setInviteMsg(null);
+    setInviteOutput("");
+    setInviteShare(null);
+    if (myRole === "admin") void loadTokens();
+  };
+
+  const createInvite = async () => {
+    if (inviteBusy) return;
+    if (demoMode) {
+      setInviteMsg({ kind: "err", text: t("invite.demoDisabled") });
+      return;
+    }
+    const name = inviteName.trim();
+    if (!name) {
+      setInviteMsg({ kind: "err", text: t("invite.nameLabel") });
+      return;
+    }
+    setInviteBusy(true);
+    setInviteMsg(null);
+    setInviteOutput("");
+    setInviteShare(null);
+    try {
+      const res = await fetch("/api/v1/tokens", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ agent_id: name, role: inviteRole, expires_in_days: inviteExpiry }),
+      });
+      if (!res.ok) {
+        const code = (await res.text()).trim();
+        const text =
+          code === "ERR|agent_exists"
+            ? t("invite.agentExists")
+            : code === "ERR|last_admin_protected"
+              ? t("invite.lastAdmin")
+              : t("invite.createFailed");
+        setInviteMsg({ kind: "err", text });
+        return;
+      }
+      const data = (await res.json()) as { token: string };
+      const origin = window.location.origin;
+      if (inviteKind === "human") {
+        const link = `${origin}/#invite=${data.token}`;
+        setInviteOutput(link);
+        setInviteShare({ url: link, text: `${t("invite.title")} · Braidlog` });
+        const ok = await copyText(link);
+        // The token exists either way; if the clipboard is blocked, point at the box below
+        // instead of reporting a failed creation the user would retry into `agent_exists`.
+        setInviteMsg({ kind: "ok", text: ok ? t("invite.humanLinkCopied") : t("invite.copyManual") });
+      } else {
+        const prompt = agentOnboardingPrompt(origin, data.token);
+        setInviteOutput(prompt);
+        setInviteShare(null);
+        const ok = await copyText(prompt);
+        setInviteMsg({ kind: "ok", text: ok ? t("invite.agentPromptCopied") : t("invite.copyManual") });
+      }
+      setInviteName("");
+      if (myRole === "admin") await loadTokens();
+    } catch {
+      setInviteMsg({ kind: "err", text: t("invite.createFailed") });
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
+  const shareInvite = async () => {
+    if (!inviteShare || !navigator.share) return;
+    try {
+      await navigator.share({ title: "Braidlog", text: inviteShare.text, url: inviteShare.url });
+    } catch {
+      // the user dismissed the share sheet
+    }
+  };
+
+  const changeTokenRole = async (id: string, role: Role) => {
+    try {
+      const res = await fetch(`/api/v1/tokens/${id}`, {
+        method: "PATCH",
+        headers: authHeaders(),
+        body: JSON.stringify({ role }),
+      });
+      if (res.ok) {
+        setTokens((prev) => prev.map((tk) => (tk.id === id ? { ...tk, role } : tk)));
+        return;
+      }
+      const code = (await res.text()).trim();
+      showToast(code === "ERR|last_admin_protected" ? t("invite.lastAdmin") : t("error.actionFailed"));
+      await loadTokens();
+    } catch {
+      showToast(t("error.actionFailed"));
+    }
+  };
+
+  const revokeToken = async (row: TokenRow) => {
+    if (!window.confirm(t("invite.revokeConfirm"))) return;
+    try {
+      const res = await fetch(`/api/v1/tokens/${row.id}`, { method: "DELETE", headers: authHeaders() });
+      if (res.ok) {
+        setTokens((prev) => prev.filter((tk) => tk.id !== row.id));
+        return;
+      }
+      const code = (await res.text()).trim();
+      showToast(code === "ERR|last_admin_protected" ? t("invite.lastAdmin") : t("error.actionFailed"));
+    } catch {
+      showToast(t("error.actionFailed"));
+    }
+  };
+
+  // --- Trash ---
+  const openTrash = async () => {
+    setTrashOpen(true);
+    setTrashBusy(true);
+    setTrashRows([]);
+    try {
+      const r = await fetch("/api/v1/trash", { headers: authHeaders() });
+      if (r.ok) setTrashRows(((await r.json()).items ?? []) as TrashRow[]);
+      else showToast(t("error.actionFailed"));
+    } catch {
+      showToast(t("error.actionFailed"));
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
+  const restoreTrashed = async (id: string) => {
+    setTrashBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${id}/restore`, { method: "POST", headers: authHeaders() });
+      if (res.ok) {
+        setTrashRows((prev) => prev.filter((row) => row.id !== id));
+        showToast(t("trash.restored"));
+        cache.forgetDetail(id);
+        await loadList(search);
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
+  const purgeTrashed = async (id: string) => {
+    if (!window.confirm(t("trash.purgeConfirm"))) return;
+    setTrashBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${id}?hard=true`, { method: "DELETE", headers: authHeaders() });
+      if (res.ok) {
+        setTrashRows((prev) => prev.filter((row) => row.id !== id));
+        cache.forgetDetail(id);
+        cache.forgetComments(id);
+        await loadList(search);
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
+  // --- Version history ---
+  const openHistory = async () => {
+    if (!detail) return;
+    // #16: note A's history must never land in note B's dialog.
+    const targetId = detail.id;
+    setHistoryOpen(true);
+    setHistoryBusy(true);
+    setHistoryRows([]);
+    setHistoryPick(null);
+    setHistoryCurrent(detail.version);
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(targetId)}/history`, { headers: authHeaders() });
+      if (openNoteIdRef.current !== targetId) return;
+      if (res.ok) {
+        const data = await res.json();
+        setHistoryRows((data.items ?? []) as HistoryRow[]);
+        setHistoryCurrent(Number(data.current?.version ?? detail.version));
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } catch {
+      if (openNoteIdRef.current === targetId) showToast(t("error.actionFailed"));
+    } finally {
+      setHistoryBusy(false);
+    }
+  };
+
+  const restoreVersion = async () => {
+    if (!detail || !historyPick || demoMode) return;
+    const snap = historyRows.find((row) => row.id === historyPick);
+    if (!snap || snap.content == null) return;
+    if (!window.confirm(t("history.restoreConfirm"))) return;
+    setHistoryBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body: JSON.stringify({ expected_version: detail.version, content_md: snap.content }),
+      });
+      if (res.ok) {
+        setHistoryOpen(false);
+        showToast(t("history.restored"));
+        // Restoring a version rewrites the body behind our back: drop the cached copy.
+        cache.forgetDetail(detail.id);
+        await openDetail(detail.id);
+        await loadList(search);
+      } else if (res.status === 409) {
+        showToast(t("note.editConflict"));
+        await openHistory();
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setHistoryBusy(false);
+    }
+  };
+
+  // --- Comments ---
+  const postComment = async () => {
+    if (!detail || demoMode || commentBusy || !commentDraft.trim()) return;
+    setCommentBusy(true);
+    try {
+      const res = await fetch(`/api/v1/pages/${detail.id}/comments`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ content: commentDraft.trim() }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { comment: CommentRow };
+        // What we just wrote is the note's discussion now: keep the cache honest so reopening the
+        // note paints this comment at 0ms instead of flashing it in again.
+        const next = [...(cache.commentsOf(detail.id) ?? comments), data.comment];
+        rememberComments(detail.id, next);
+        setComments(next);
+        setCommentDraft("");
+      } else {
+        showToast(t("error.actionFailed"));
+      }
+    } finally {
+      setCommentBusy(false);
+    }
+  };
+
+  // --- Markdown toolbar (composer + inline editor) ---
+  const editorValue = (kind: EditorKind) => (kind === "draft" ? draft : editDraft);
+  const setEditorValue = (kind: EditorKind, next: string) => {
+    if (kind === "draft") setDraft(next);
+    else setEditDraft(next);
+  };
+  const editorEl = (kind: EditorKind) => (kind === "draft" ? draftRef.current : editRef.current);
+
+  const applyEditorResult = (kind: EditorKind, result: { text: string; selStart: number; selEnd: number }) => {
+    setEditorValue(kind, result.text);
+    const el = editorEl(kind);
+    if (!el) return;
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(result.selStart, result.selEnd);
+    });
+  };
+
+  const runToolbarAction = (kind: EditorKind, action: "heading" | "bold" | "bullet" | "numbered" | "check" | "stamp") => {
+    const el = editorEl(kind);
+    const value = editorValue(kind);
+    const start = el?.selectionStart ?? value.length;
+    const end = el?.selectionEnd ?? value.length;
+    const result =
+      action === "heading"
+        ? toggleHeading(value, start, end)
+        : action === "bold"
+          ? wrapSelection(value, start, end, "**", "**", t("editor.bold"))
+          : action === "bullet"
+            ? prefixLines(value, start, end, () => "- ")
+            : action === "numbered"
+              ? prefixLines(value, start, end, (i) => `${i + 1}. `)
+              : action === "check"
+                ? prefixLines(value, start, end, () => "- [ ] ")
+                : insertText(value, start, end, localStamp());
+    applyEditorResult(kind, result);
+  };
+
+  const pickEditorFile = (kind: EditorKind) => {
+    if (demoMode) {
+      showToast(t("attach.disabledDemo"));
+      return;
+    }
+    if (!blobEnabled) {
+      showToast(t("attach.disabledNoBlob"));
+      return;
+    }
+    setToolbarTarget(kind);
+    toolbarFileRef.current?.click();
+  };
+
+  const handleEditorFile = async (fileList: FileList | null) => {
+    const file = fileList?.[0];
+    if (toolbarFileRef.current) toolbarFileRef.current.value = "";
+    if (!file) return;
+    try {
+      const form = new FormData();
+      form.set("file", file);
+      const res = await fetch("/api/v1/files", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const uploaded = (await res.json()) as { url: string; content_type: string };
+      const safeName = file.name.replace(/[[\]]/g, "");
+      const markdown = /^image\//.test(uploaded.content_type)
+        ? `![${safeName}](${uploaded.url})`
+        : `[${safeName}](${uploaded.url})`;
+      const kind = toolbarTarget;
+      const value = editorValue(kind);
+      const el = editorEl(kind);
+      const start = el?.selectionStart ?? value.length;
+      const end = el?.selectionEnd ?? value.length;
+      applyEditorResult(kind, insertText(value, start, end, markdown));
+      showToast(t("attach.done"));
+    } catch {
+      showToast(t("attach.failed"));
+    }
+  };
+
+
+  const historyPreview = historyRows.find((row) => row.id === historyPick) ?? null;
+
+  const headings = headingsOf(detail?.content_md ?? "");
+
+  const statsSource = allItems.length > 0 ? allItems : items;
+
+  const allTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    // #12: the workspace-wide list is authoritative; local counts only fill in tags the server
+    // has not reported yet (an offline page, or a note created a moment ago).
+    for (const row of globalTags) counts.set(row.tag, row.count);
+    for (const item of statsSource) {
+      for (const tag of tagsOf(item)) {
+        if (!counts.has(tag)) counts.set(tag, 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([tag]) => tag);
+  }, [statsSource, globalTags]);
+
+  const tagCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const row of globalTags) map.set(row.tag, row.count);
+    return map;
+  }, [globalTags]);
+
+  const agentCount = useMemo(() => new Set(statsSource.map((i) => i.last_actor)).size, [statsSource]);
+
+  const scopedItems = scope === "pinned" ? items.filter((item) => Boolean(item.pinned)) : items;
+  const visibleItems = tagFilter ? scopedItems.filter((i) => tagsOf(i).includes(tagFilter)) : scopedItems;
+
+  // Distinct actors across the loaded notes, for the sidebar filter.
+  const actorOptions = useMemo(() => {
+    const seen = new Set<string>();
+    for (const item of statsSource) if (item.last_actor) seen.add(item.last_actor);
+    return [...seen].sort((a, b) => a.localeCompare(b));
+  }, [statsSource]);
+
+  // What the shell reads: the screen's state, its handlers, and the derived values it draws.
+  return { locale, setLocale, t, theme, setTheme, themeMenuOpen, setThemeMenuOpen, accountMenuOpen,
+    setAccountMenuOpen, accountSub, setAccountSub, token, pwOpen, setPwOpen, pwCurrent, setPwCurrent, pwNext,
+    setPwNext, pwConfirm, setPwConfirm, pwBusy, pwMsg, setPwMsg, dragMemoId, setDragMemoId, dropFolder,
+    setDropFolder, dropTrash, setDropTrash, shareOpen, setShareOpen, shareBusy, shareInfo, commentAttachBusy,
+    commentDropHot, setCommentDropHot, shareCopied, setShareCopied, sharePanelRef, pwPanelRef, detailPaneRef,
+    drawerOverlayRef, toastRef, viewMode, setViewMode, items, workspaceTotal, listLoading, listError, totalNotes,
+    nextCursor, loadingMore, search, setSearch, searchText, setSearchText, searchOpen, setSearchOpen, tagFilter,
+    setTagFilter, scope, setScope, folders, folderPaths, folderFilter, setFolderFilter, collapsedFolders,
+    actorFilter, setActorFilter, activityRows, activityLoading, activityError, lightbox, setLightbox, docPreview,
+    setDocPreview, viewerTestRoute, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
+    setKeepOriginal, composerFolder, setComposerFolder, composerTab, setComposerTab, editFolder, setEditFolder,
+    setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError, draft,
+    setDraft, submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
+    swipeRef, prefetchDetail, detailBodyPending, detailPreview, detailContentRef, commentsFadeRef, outlineWidth,
+    setOutlineWidth, mainRef, searchRef, insightMd, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
+    editing, setEditing, editDraft, setEditDraft, editSaving, editError, setEditError, editConflict,
+    setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, importOpen, setImportOpen,
+    myRole, myName, inviteOpen, setInviteOpen, inviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
+    inviteBusy, inviteMsg, setInviteMsg, inviteOutput, inviteShare, tokens, tokensLoading, tokensError, trashOpen,
+    setTrashOpen, trashRows, trashBusy, historyOpen, setHistoryOpen, historyRows, historyCurrent, historyPick,
+    setHistoryPick, historyBusy, comments, commentsLoading, commentsError, commentDraft, setCommentDraft,
+    commentBusy, commentFileRef, toast, draftRef, editRef, toolbarFileRef, composerFull, setComposerFull,
+    editorFull, setEditorFull, showToast, loadList, loadActivity, loadMore, signIn, signOut, changePassword,
+    dropTargetProps, trashDropProps, openShare, setShareEnabled, shareUrl, attachCommentFiles, detailId,
+    loadComments, drawerPanelRef, editAfterLoadRef, openDetailForEdit, openDetail, goHome, closeDetail,
+    handleSaveEdit, reloadLatestEdit, applySearch, clearSearch, toggleSearch, toggleTag, applyScope, selectFolder,
+    selectActor, toggleFolderCollapse, setMemoFlag, toggleTaskAt, handleEditorPaste, handleEditorDrop,
+    handleCreate, handleDelete, handleInsight, handleWikiClick, handleImportFiles, exportObsidian, openStats,
+    copyText, loadTokens, openInvite, createInvite, shareInvite, changeTokenRole, revokeToken, openTrash,
+    restoreTrashed, purgeTrashed, openHistory, restoreVersion, postComment, runToolbarAction, pickEditorFile,
+    handleEditorFile, historyPreview, headings, allTags, tagCounts, agentCount, visibleItems, actorOptions };
+}

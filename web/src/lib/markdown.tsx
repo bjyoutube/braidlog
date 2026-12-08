@@ -2,6 +2,8 @@ import { useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { isTableDelimiterRow, parseInlineLink, splitTableRow } from "./markdown-inline";
 import { isSafeUrl as isSafeMarkdownUrl } from "./safe-url";
+import { isPreviewableDocument } from "./doc-kinds";
+import { MermaidBlock } from "./mermaid";
 
 type Block =
   | { type: "heading"; level: number; text: string }
@@ -185,6 +187,7 @@ function renderInline(
   keyPrefix = "i",
   onImageClick?: (src: string, alt: string) => void,
   imageLabel = "Load external image",
+  onFileClick?: (url: string, name: string) => void,
 ): ReactNode[] {
   const parts: ReactNode[] = [];
   // Link/image targets may contain balanced parentheses (`.../Foo_(bar)`), so the URL part is
@@ -214,7 +217,22 @@ function renderInline(
       const link = parseInlineLink(tok);
       const mm = link ? [tok, link.label, link.url] : null;
       if (mm) {
-        if (isSafeUrl(mm[2])) {
+        if (onFileClick && isPreviewableDocument(mm[2])) {
+          // `![report](...pdf)` is a document, not an image: open it in the viewer.
+          parts.push(
+            <button
+              key={k}
+              type="button"
+              onClick={() => onFileClick(mm[2], mm[1] || mm[2])}
+              className="my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-dashed px-2.5 py-1.5 text-left text-xs"
+              style={{ borderColor: "var(--border)", color: "var(--accent)", backgroundColor: "var(--surface-2)" }}
+              title={mm[2]}
+            >
+              <span aria-hidden="true">📄</span>
+              <span className="min-w-0 truncate">{mm[1] || mm[2]}</span>
+            </button>,
+          );
+        } else if (isSafeUrl(mm[2])) {
           parts.push(
             <MarkdownImage
               key={k}
@@ -240,18 +258,36 @@ function renderInline(
       const mm = link && !link.image ? [tok, link.label, link.url] : null;
       if (mm) {
         if (isSafeUrl(mm[2], { mailto: true })) {
-          parts.push(
-            <a
-              key={k}
-              href={mm[2]}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="font-medium underline underline-offset-2"
-              style={{ color: "var(--accent)" }}
-            >
-              {mm[1]}
-            </a>,
-          );
+          // C1: a link to an office/PDF attachment opens the in-browser viewer instead of
+          // downloading the file; everything else stays an ordinary link.
+          if (onFileClick && isPreviewableDocument(mm[2])) {
+            parts.push(
+              <button
+                key={k}
+                type="button"
+                onClick={() => onFileClick(mm[2], mm[1] || mm[2])}
+                className="inline-flex max-w-full items-center gap-1 rounded px-1 font-medium underline underline-offset-2"
+                style={{ color: "var(--accent)" }}
+                title={mm[2]}
+              >
+                <span aria-hidden="true">📄</span>
+                <span className="min-w-0 truncate">{mm[1]}</span>
+              </button>,
+            );
+          } else {
+            parts.push(
+              <a
+                key={k}
+                href={mm[2]}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="font-medium underline underline-offset-2"
+                style={{ color: "var(--accent)" }}
+              >
+                {mm[1]}
+              </a>,
+            );
+          }
         } else {
           parts.push(
             <span key={k} className="underline decoration-dotted underline-offset-2" style={{ color: "var(--muted)" }}>
@@ -284,8 +320,10 @@ export function MarkdownView({
   onWikiClick,
   onToggleTask,
   onImageClick,
+  onFileClick,
   taskLabel,
   externalImageLabel,
+  mermaidErrorLabel,
 }: {
   content: string;
   onWikiClick?: (title: string) => void;
@@ -293,15 +331,20 @@ export function MarkdownView({
   onToggleTask?: (taskIndex: number) => void;
   /** Clicking an image opens the lightbox. */
   onImageClick?: (src: string, alt: string) => void;
+  /** Clicking a document link opens the in-browser file viewer (C1). */
+  onFileClick?: (url: string, name: string) => void;
   /** Localised accessible name for a checklist toggle. */
   taskLabel?: string;
   /** Localised call to action on a third-party image that has not been loaded yet. */
   externalImageLabel?: string;
+  /** Localised fallback when a ```mermaid block cannot be rendered. */
+  mermaidErrorLabel?: string;
 }) {
   const blocks = parseBlocks(content);
   const imageLabel = externalImageLabel ?? "Load external image";
   // Every inline run gets the same label, so a paragraph image is gated the same way as a list one.
-  const ri = (text: string, key: string) => renderInline(text, onWikiClick, key, onImageClick, imageLabel);
+  const ri = (text: string, key: string) =>
+    renderInline(text, onWikiClick, key, onImageClick, imageLabel, onFileClick);
   return (
     <div className="flex flex-col gap-1.5 break-words text-sm leading-relaxed">
       {blocks.map((block, i) => {
@@ -397,6 +440,15 @@ export function MarkdownView({
               </blockquote>
             );
           case "code":
+            if (block.lang.toLowerCase() === "mermaid") {
+              return (
+                <MermaidBlock
+                  key={i}
+                  code={block.code}
+                  errorLabel={mermaidErrorLabel}
+                />
+              );
+            }
             return (
               <pre
                 key={i}

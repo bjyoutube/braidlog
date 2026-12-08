@@ -1,0 +1,668 @@
+/**
+ * The list side of the workspace: the search bar and its applied-filter chips, the composer
+ * (write/preview, folder, image paste and drop), the list/gallery switch, the note cards with
+ * drag-to-organise, and the activity feed that replaces them in the activity scope.
+ *
+ * Cards prefetch on hover/touch/focus so a tap opens at 0ms; the workspace owns the cache, so
+ * every card reports "this one is likely next" upward instead of fetching here.
+ */
+
+import type { ClipboardEvent as ReactClipboardEvent, Dispatch, DragEvent as ReactDragEvent, RefObject, SetStateAction } from "react";
+import { Activity, Folder, LayoutGrid, List, Pencil, Pin, Search, Send, X } from "lucide-react";
+import type { createTranslator, Locale } from "../i18n";
+import { actorKind } from "../lib/actor";
+import type { EditorKind } from "../lib/editor";
+import { MarkdownView } from "../lib/markdown";
+import { MarkdownToolbar, type ToolbarAction } from "../lib/markdown-toolbar";
+import { formatStamp, tagsOf } from "../lib/note-utils";
+import type { ActivityRow, MemoSummary, ViewScope } from "../types";
+
+export interface ActivityFeedProps {
+  t: ReturnType<typeof createTranslator>;
+  locale: Locale;
+  activityRows: ActivityRow[];
+  activityLoading: boolean;
+  activityError: boolean;
+  loadActivity: () => void;
+  openDetail: (id: string) => void;
+}
+
+export function ActivityFeed({
+  t,
+  locale,
+  activityRows,
+  activityLoading,
+  activityError,
+  loadActivity,
+  openDetail,
+}: ActivityFeedProps) {
+  return (
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[13px] font-semibold">
+                  <Activity className="size-4" /> {t("activity.title")}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadActivity()}
+                  disabled={activityLoading}
+                  className="stitch-btn h-8 px-3 text-[11px]"
+                  style={{ backgroundColor: "var(--surface-2)" }}
+                >
+                  {activityLoading ? t("common.loadingMore") : t("activity.refresh")}
+                </button>
+              </div>
+              {activityError ? (
+                <div className="stitch-card flex flex-col items-center gap-2 px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
+                  <span>{t("error.loadFailed")}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadActivity()}
+                    className="stitch-btn h-8 px-3 text-xs"
+                    style={{ backgroundColor: "var(--surface-2)" }}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              ) : activityRows.length === 0 ? (
+                <div className="stitch-card px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
+                  {activityLoading ? t("common.loadingMore") : t("activity.empty")}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {activityRows.map((row) => (
+                    <button
+                      key={`${row.action}-${row.id}`}
+                      type="button"
+                      onClick={() => void openDetail(row.memo_id)}
+                      className="stitch-card flex items-center gap-2.5 p-2.5 text-left hover:opacity-90"
+                    >
+                      <span
+                        className="flex size-7 shrink-0 items-center justify-center rounded-full text-[11px]"
+                        style={{ backgroundColor: "var(--surface-2)" }}
+                      >
+                        {row.action === "comment" ? "💬" : row.action === "delete" ? "🗑" : "✏️"}
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                        <span className="truncate text-[13px] font-medium">{row.title}</span>
+                        <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
+                          {row.action === "comment"
+                            ? `${t("activity.comment")}${row.snippet ? ` · ${row.snippet}` : ""}`
+                            : `${t("activity.edit")}${row.version ? ` · v${row.version}` : ""}`}
+                        </span>
+                      </span>
+                      <span
+                        className="shrink-0 whitespace-nowrap text-right text-[10.5px]"
+                        style={{ color: "var(--muted)" }}
+                      >
+                        <span className="block max-w-[84px] truncate sm:max-w-[160px]" title={row.actor}>
+                          {actorKind(row.actor, row.actor_kind) === "agent" ? "🤖" : "👤"} {row.actor}
+                        </span>
+                        <time className="stitch-tabular" dateTime={row.created_at}>
+                          {formatStamp(row.created_at, locale)}
+                        </time>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+  );
+}
+
+export interface NoteFeedProps {
+  t: ReturnType<typeof createTranslator>;
+  locale: Locale;
+
+  searchOpen: boolean;
+  setSearchOpen: Dispatch<SetStateAction<boolean>>;
+  searchText: string;
+  setSearchText: Dispatch<SetStateAction<string>>;
+  search: string;
+  applySearch: (q: string) => void;
+  clearSearch: () => void;
+  searchRef: RefObject<HTMLInputElement>;
+
+  tagFilter: string | null;
+  setTagFilter: Dispatch<SetStateAction<string | null>>;
+  folderFilter: string | null;
+  selectFolder: (folder: string | null) => void;
+  actorFilter: string | null;
+  selectActor: (actor: string | null) => void;
+  scope: ViewScope;
+  applyScope: (next: ViewScope) => void;
+
+  visibleItems: MemoSummary[];
+  totalNotes: number;
+  viewMode: "list" | "gallery";
+  setViewMode: Dispatch<SetStateAction<"list" | "gallery">>;
+  listError: "auth" | "error" | null;
+  listLoading: boolean;
+  items: MemoSummary[];
+  loadList: (
+    q?: string,
+    opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null; tag?: string | null },
+  ) => void;
+  nextCursor: string | null;
+  loadingMore: boolean;
+  loadMore: () => void;
+
+  draft: string;
+  draftRef: RefObject<HTMLTextAreaElement>;
+  setDraft: Dispatch<SetStateAction<string>>;
+  composerFolder: string;
+  setComposerFolder: Dispatch<SetStateAction<string>>;
+  composerTab: "write" | "preview";
+  setComposerTab: Dispatch<SetStateAction<"write" | "preview">>;
+  composerFull: boolean;
+  setComposerFull: Dispatch<SetStateAction<boolean>>;
+  keepOriginal: boolean;
+  setKeepOriginal: Dispatch<SetStateAction<boolean>>;
+  uploading: boolean;
+  demoMode: boolean;
+  blobEnabled: boolean;
+  submitting: boolean;
+  handleCreate: () => void;
+  handleEditorPaste: (kind: EditorKind, event: ReactClipboardEvent<HTMLTextAreaElement>) => void;
+  handleEditorDrop: (kind: EditorKind, event: ReactDragEvent<HTMLTextAreaElement>) => void;
+  runToolbarAction: (kind: EditorKind, action: ToolbarAction) => void;
+  pickEditorFile: (kind: EditorKind) => void;
+
+  dragMemoId: string | null;
+  setDragMemoId: Dispatch<SetStateAction<string | null>>;
+  setDropFolder: Dispatch<SetStateAction<string | null>>;
+  setDropTrash: Dispatch<SetStateAction<boolean>>;
+  openDetail: (id: string) => void;
+  openDetailForEdit: (id: string) => void;
+  prefetchDetail: (id: string) => void;
+  handleWikiClick: (title: string) => void;
+  setLightbox: Dispatch<SetStateAction<{ src: string; alt: string } | null>>;
+}
+
+export function NoteFeed({
+  t,
+  locale,
+  searchOpen,
+  setSearchOpen,
+  searchText,
+  setSearchText,
+  search,
+  applySearch,
+  clearSearch,
+  searchRef,
+  tagFilter,
+  setTagFilter,
+  folderFilter,
+  selectFolder,
+  actorFilter,
+  selectActor,
+  scope,
+  applyScope,
+  visibleItems,
+  totalNotes,
+  viewMode,
+  setViewMode,
+  listError,
+  listLoading,
+  items,
+  loadList,
+  nextCursor,
+  loadingMore,
+  loadMore,
+  draft,
+  draftRef,
+  setDraft,
+  composerFolder,
+  setComposerFolder,
+  composerTab,
+  setComposerTab,
+  composerFull,
+  setComposerFull,
+  keepOriginal,
+  setKeepOriginal,
+  uploading,
+  demoMode,
+  blobEnabled,
+  submitting,
+  handleCreate,
+  handleEditorPaste,
+  handleEditorDrop,
+  runToolbarAction,
+  pickEditorFile,
+  dragMemoId,
+  setDragMemoId,
+  setDropFolder,
+  setDropTrash,
+  openDetail,
+  openDetailForEdit,
+  prefetchDetail,
+  handleWikiClick,
+  setLightbox,
+}: NoteFeedProps) {
+  return (
+            <div className="mx-auto flex w-full max-w-4xl flex-col gap-3">
+              {/* Search bar */}
+              {searchOpen && (
+                <div
+                  className="stitch-card flex h-11 items-center gap-2 px-3"
+                  style={{ borderColor: search ? "var(--accent)" : undefined }}
+                >
+                  <Search className="size-4 shrink-0" style={{ color: "var(--muted)" }} />
+                  <input
+                    ref={searchRef}
+                    value={searchText}
+                    onChange={(e) => setSearchText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") applySearch(searchText.trim());
+                      if (e.key === "Escape") {
+                        setSearchOpen(false);
+                        clearSearch();
+                      }
+                    }}
+                    placeholder={t("search.placeholder")}
+                    className="h-full min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+                  />
+                  {(searchText || search) && (
+                    <button
+                      type="button"
+                      aria-label={t("search.clear")}
+                      onClick={() => {
+                        clearSearch();
+                        searchRef.current?.focus();
+                      }}
+                      className="stitch-btn h-8 w-8 shrink-0 hover:opacity-80"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => applySearch(searchText.trim())}
+                    className="stitch-btn h-8 shrink-0 px-3 text-white"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    {locale === "ko" ? "검색" : "Search"}
+                  </button>
+                </div>
+              )}
+
+              {/* Applied filter chips: keyword, tag, folder, actor, scope */}
+              {(search || tagFilter || folderFilter !== null || actorFilter || scope !== "all") && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[12px]" style={{ color: "var(--muted)" }}>
+                  {search && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      “{search}”
+                      <button type="button" aria-label={t("search.clear")} onClick={clearSearch} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {tagFilter && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      #{tagFilter}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => setTagFilter(null)} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {folderFilter !== null && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      <Folder className="size-3" /> {folderFilter || t("folder.root")}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => selectFolder(null)} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {actorFilter && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      🤖 {actorFilter}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => selectActor(null)} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  {scope !== "all" && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
+                      {scope === "pinned" ? t("nav.pinned") : t("nav.archived")}
+                      <button type="button" aria-label={t("search.clear")} onClick={() => applyScope("all")} className="hover:opacity-80">
+                        <X className="size-3.5" />
+                      </button>
+                    </span>
+                  )}
+                  <span>
+                    {visibleItems.length} {t("search.results")}
+                  </span>
+                </div>
+              )}
+
+              {/* Composer */}
+              <div
+                className={
+                  composerFull
+                    ? "stitch-card fixed inset-0 z-40 flex flex-col gap-2 rounded-none p-3 sm:p-4"
+                    : "stitch-card p-3.5"
+                }
+              >
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label={t("editor.mode")}
+                    className="flex h-8 items-center gap-0.5 rounded-lg border p-0.5"
+                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                  >
+                    {(["write", "preview"] as const).map((tab) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        aria-pressed={composerTab === tab}
+                        onClick={() => setComposerTab(tab)}
+                        className={`stitch-btn h-7 px-2.5 text-[11px] ${composerTab === tab ? "stitch-accent-soft" : ""}`}
+                      >
+                        {tab === "write" ? t("editor.write") : t("editor.preview")}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    value={composerFolder}
+                    onChange={(e) => setComposerFolder(e.target.value)}
+                    placeholder={t("note.folderPlaceholder")}
+                    aria-label={t("note.folderPlaceholder")}
+                    className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                  />
+                  <label
+                    className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[11px]"
+                    style={{ color: "var(--muted)" }}
+                    title={t("img.keepOriginalHint")}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={keepOriginal}
+                      onChange={(e) => setKeepOriginal(e.target.checked)}
+                      className="size-3.5 cursor-pointer accent-[var(--accent)]"
+                    />
+                    {t("img.keepOriginal")}
+                  </label>
+                </div>
+                {composerTab === "write" ? (
+                  <textarea
+                    ref={draftRef}
+                    rows={composerFull ? 20 : 3}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onPaste={(e) => void handleEditorPaste("draft", e)}
+                    onDrop={(e) => void handleEditorDrop("draft", e)}
+                    placeholder={t("composer.placeholder")}
+                    className={`w-full resize-none bg-transparent text-[14px] leading-relaxed outline-none ${
+                      composerFull ? "min-h-0 flex-1" : ""
+                    }`}
+                  />
+                ) : (
+                  <div
+                    className={`min-h-[72px] overflow-y-auto rounded-lg border p-2.5 ${
+                      composerFull ? "min-h-0 flex-1" : ""
+                    }`}
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
+                  >
+                    {draft.trim() ? (
+                      <MarkdownView
+                        content={draft}
+                        onWikiClick={handleWikiClick}
+                        onImageClick={(src, alt) => setLightbox({ src, alt })}
+                      />
+                    ) : (
+                      <span className="text-xs" style={{ color: "var(--muted)" }}>
+                        {t("editor.previewEmpty")}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <div className="mt-2 flex flex-nowrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <MarkdownToolbar
+                      t={t}
+                      kind="draft"
+                      full={composerFull}
+                      demoMode={demoMode}
+                      blobEnabled={blobEnabled}
+                      onToggleFull={() => setComposerFull((v) => !v)}
+                      onAction={(action) => runToolbarAction("draft", action)}
+                      onPickFile={() => pickEditorFile("draft")}
+                    />
+                  </div>
+                  <span className="hidden min-w-0 truncate text-xs sm:inline" style={{ color: "var(--muted)" }}>
+                    {uploading
+                      ? t("attach.uploading")
+                      : demoMode
+                        ? t("attach.disabledDemo")
+                        : !blobEnabled
+                          ? t("attach.disabledNoBlob")
+                          : t("editor.pasteHint")}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={submitting || !draft.trim()}
+                    onClick={handleCreate}
+                    aria-label={t("composer.submit")}
+                    title={t("composer.submit")}
+                    className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-full text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    <Send className="size-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Feed toolbar: count + list/gallery */}
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <span className="truncate text-[12px]" style={{ color: "var(--muted)" }}>
+                  {tagFilter
+                    ? `#${tagFilter}`
+                    : search
+                      ? `${t("search.applied")} · “${search}”`
+                      : `${visibleItems.length} / ${totalNotes}`}
+                </span>
+                <div
+                  className="flex h-9 items-center gap-0.5 rounded-lg border p-0.5"
+                  style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                  role="group"
+                  aria-label="View mode"
+                >
+                  <button
+                    type="button"
+                    aria-label={t("view.list")}
+                    aria-pressed={viewMode === "list"}
+                    onClick={() => {
+                      setViewMode("list");
+                      localStorage.setItem("sn2.view", "list");
+                    }}
+                    className={`stitch-btn h-full w-9 ${
+                      viewMode === "list" ? "stitch-accent-soft" : "hover:opacity-80"
+                    }`}
+                    style={viewMode === "list" ? undefined : { color: "var(--muted)" }}
+                  >
+                    <List className="size-[18px]" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("view.gallery")}
+                    aria-pressed={viewMode === "gallery"}
+                    onClick={() => {
+                      setViewMode("gallery");
+                      localStorage.setItem("sn2.view", "gallery");
+                    }}
+                    className={`stitch-btn h-full w-9 ${
+                      viewMode === "gallery" ? "stitch-accent-soft" : "hover:opacity-80"
+                    }`}
+                    style={viewMode === "gallery" ? undefined : { color: "var(--muted)" }}
+                  >
+                    <LayoutGrid className="size-[18px]" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Notes List / 2-col Mobile Gallery */}
+              {listError ? (
+                <div
+                  role="alert"
+                  className="stitch-card flex flex-col items-center gap-3 px-4 py-10 text-center text-[13px]"
+                >
+                  <span style={{ color: "var(--muted)" }}>
+                    {listError === "auth" ? t("error.authRequired") : t("error.loadFailed")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void loadList(search)}
+                    className="stitch-btn h-9 px-3 text-xs"
+                    style={{ backgroundColor: "var(--surface-2)" }}
+                  >
+                    {t("common.retry")}
+                  </button>
+                </div>
+              ) : listLoading && items.length === 0 ? (
+                <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="Loading notes">
+                  {[0, 1, 2].map((n) => (
+                    <div key={n} className="stitch-card animate-pulse p-3.5">
+                      <div className="mb-2 h-3 w-1/3 rounded" style={{ backgroundColor: "var(--surface-2)" }} />
+                      <div className="mb-2 h-4 w-2/3 rounded" style={{ backgroundColor: "var(--surface-2)" }} />
+                      <div className="h-3 w-full rounded" style={{ backgroundColor: "var(--surface-2)" }} />
+                    </div>
+                  ))}
+                </div>
+              ) : visibleItems.length === 0 ? (
+                <div className="stitch-card px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
+                  {tagFilter ? t("empty.filter") : search ? t("empty.search") : t("empty.notes")}
+                </div>
+              ) : (
+                <>
+                <div
+                  className={
+                    viewMode === "gallery"
+                      ? "grid grid-cols-2 gap-3 lg:grid-cols-3 [&>*]:min-w-0"
+                      : "flex flex-col gap-2.5"
+                  }
+                >
+                  {visibleItems.map((item, cardIndex) => {
+                    const itemTags = tagsOf(item).slice(0, 2);
+                    return (
+                      <article
+                        key={item.id}
+                        role="button"
+                        tabIndex={0}
+                        draggable
+                        onDragStart={(e) => {
+                          setDragMemoId(item.id);
+                          e.dataTransfer.setData("text/plain", item.id);
+                          e.dataTransfer.effectAllowed = "move";
+                        }}
+                        onDragEnd={() => {
+                          setDragMemoId(null);
+                          setDropFolder(null);
+                          setDropTrash(false);
+                        }}
+                        ref={(el) => {
+                          // Entrance is CSS (`sn2-card-in`, `backwards` fill): it runs once per mount
+                          // and leaves no inline transform behind, so the press scale below stays live.
+                          if (el && !el.dataset.animated) el.dataset.animated = "1";
+                        }}
+                        onPointerEnter={() => prefetchDetail(item.id)}
+                        onTouchStart={() => prefetchDetail(item.id)}
+                        onFocus={() => prefetchDetail(item.id)}
+                        onClick={() => void openDetail(item.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            void openDetail(item.id);
+                          }
+                        }}
+                        className="stitch-card sn2-card flex cursor-pointer flex-col p-3.5 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        style={{
+                          opacity: dragMemoId === item.id ? 0.5 : undefined,
+                          animation: `sn2-card-in 260ms cubic-bezier(0.22, 1, 0.36, 1) ${Math.min(cardIndex * 26, 180)}ms backwards`,
+                        }}
+                      >
+                        <div
+                          className="mb-2 flex min-w-0 items-center justify-between gap-2 text-xs"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
+                            {Boolean(item.pinned) && (
+                              <Pin className="size-3 shrink-0" style={{ color: "var(--accent)" }} aria-label={t("note.pinned")} />
+                            )}
+                            <time className="stitch-tabular shrink-0" dateTime={item.updated_at}>
+                              {formatStamp(item.updated_at, locale)}
+                            </time>
+                          </span>
+                          <span className="flex min-w-0 items-center gap-1 truncate whitespace-nowrap">
+                            {item.folder ? `${item.folder} · ` : ""}
+                            {actorKind(item.last_actor, item.actor_kind) === "agent" ? "🤖" : "👤"} {item.last_actor} · v{item.version}
+                          </span>
+                        </div>
+                        <h3
+                          className={
+                            viewMode === "gallery"
+                              ? "line-clamp-3 text-[15.5px] font-semibold leading-snug"
+                              : "truncate text-[15px] font-semibold"
+                          }
+                        >
+                          {item.title}
+                        </h3>
+                        <div className="my-2 h-px shrink-0" style={{ backgroundColor: "var(--border)" }} />
+                        <p
+                          className="line-clamp-3 text-[12px] leading-relaxed"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          {item.summary_l0}
+                        </p>
+                          <div className="mt-2.5 flex items-end justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap gap-1">
+                            {itemTags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="max-w-full truncate rounded-full px-1.5 py-0.5 text-xs"
+                                style={{ backgroundColor: "var(--surface-2)", color: "var(--muted)" }}
+                              >
+                                #{tag}
+                              </span>
+                            ))}
+                          </div>
+                          <span className="flex shrink-0 items-center gap-1">
+                            {/* 수정은 카드에서도 한 번에: 목록에서 바로 편집기로 들어간다. */}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void openDetailForEdit(item.id);
+                              }}
+                              aria-label={t("note.edit")}
+                              title={t("note.edit")}
+                              className="stitch-btn h-7 w-7 justify-center p-0 hover:bg-[var(--surface-2)]"
+                              style={{ color: "var(--muted)" }}
+                            >
+                              <Pencil className="size-3.5" />
+                            </button>
+                            <span className="text-xs font-medium" style={{ color: "var(--accent)" }}>
+                              {t("note.expand")} →
+                            </span>
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+                {!tagFilter && nextCursor && (
+                  <button
+                    type="button"
+                    onClick={() => void loadMore()}
+                    disabled={loadingMore}
+                    className="stitch-btn mt-3 h-10 w-full justify-center text-[13px] font-medium disabled:opacity-60"
+                    style={{ backgroundColor: "var(--surface-2)", color: "var(--text)" }}
+                  >
+                    {loadingMore ? t("common.loadingMore") : t("common.loadMore")}
+                  </button>
+                )}
+                </>
+              )}
+            </div>
+  );
+}

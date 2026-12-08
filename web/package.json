@@ -6,15 +6,21 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "build": "tsc --noEmit && vite build && vite build --config vite.viewer.config.ts",
+    "preview": "vite preview",
+    "build:viewer": "vite build --config vite.viewer.config.ts"
   },
   "dependencies": {
+    "@file-viewer/preset-office": "^3.3.7",
+    "@file-viewer/react": "^3.3.7",
+    "@file-viewer/renderer-hangul": "^3.3.7",
     "lucide-react": "^0.511.0",
+    "mermaid": "^11.17.2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@file-viewer/vite-plugin": "^3.3.7",
     "@tailwindcss/vite": "^4.1.8",
     "@types/react": "^18.3.23",
     "@types/react-dom": "^18.3.7",
