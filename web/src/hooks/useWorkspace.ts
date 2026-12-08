@@ -1419,6 +1419,11 @@ export function useWorkspace() {
       return;
     }
     const reqId = ++detailReqRef.current;
+    // A comment draft and its photos belong to the note they were written on.
+    if (openNoteIdRef.current !== id) {
+      setCommentDraft("");
+      setCommentImages([]);
+    }
     openNoteIdRef.current = id;
     setSelectedId(id);
     setEditing(false);
