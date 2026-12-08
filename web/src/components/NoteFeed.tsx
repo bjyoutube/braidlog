@@ -14,7 +14,7 @@ import { actorKind } from "../lib/actor";
 import type { EditorKind } from "../lib/editor";
 import { MarkdownView } from "../lib/markdown";
 import { MarkdownToolbar, type ToolbarAction } from "../lib/markdown-toolbar";
-import { formatStamp, tagsOf } from "../lib/note-utils";
+import { formatStamp, stripWikiMarks, tagsOf } from "../lib/note-utils";
 import type { ActivityRow, MemoSummary, ViewScope } from "../types";
 
 export interface ActivityFeedProps {
@@ -46,7 +46,7 @@ export function ActivityFeed({
                   type="button"
                   onClick={() => void loadActivity()}
                   disabled={activityLoading}
-                  className="stitch-btn h-8 px-3 text-[11px]"
+                  className="stitch-btn h-8 px-3 text-[12px]"
                   style={{ backgroundColor: "var(--surface-2)" }}
                 >
                   {activityLoading ? t("common.loadingMore") : t("activity.refresh")}
@@ -78,21 +78,21 @@ export function ActivityFeed({
                       className="stitch-card flex items-center gap-2.5 p-2.5 text-left hover:opacity-90"
                     >
                       <span
-                        className="flex size-7 shrink-0 items-center justify-center rounded-full text-[11px]"
+                        className="flex size-7 shrink-0 items-center justify-center rounded-full text-[12px]"
                         style={{ backgroundColor: "var(--surface-2)" }}
                       >
                         {row.action === "comment" ? "💬" : row.action === "delete" ? "🗑" : "✏️"}
                       </span>
                       <span className="flex min-w-0 flex-1 flex-col leading-tight">
                         <span className="truncate text-[13px] font-medium">{row.title}</span>
-                        <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
+                        <span className="truncate text-[12px]" style={{ color: "var(--muted)" }}>
                           {row.action === "comment"
                             ? `${t("activity.comment")}${row.snippet ? ` · ${row.snippet}` : ""}`
                             : `${t("activity.edit")}${row.version ? ` · v${row.version}` : ""}`}
                         </span>
                       </span>
                       <span
-                        className="shrink-0 whitespace-nowrap text-right text-[10.5px]"
+                        className="shrink-0 whitespace-nowrap text-right text-[12px]"
                         style={{ color: "var(--muted)" }}
                       >
                         <span className="block max-w-[84px] truncate sm:max-w-[160px]" title={row.actor}>
@@ -160,6 +160,7 @@ export interface NoteFeedProps {
   setKeepOriginal: Dispatch<SetStateAction<boolean>>;
   uploading: boolean;
   demoMode: boolean;
+  readOnly: boolean;
   blobEnabled: boolean;
   submitting: boolean;
   handleCreate: () => void;
@@ -222,6 +223,7 @@ export function NoteFeed({
   setKeepOriginal,
   uploading,
   demoMode,
+  readOnly,
   blobEnabled,
   submitting,
   handleCreate,
@@ -345,7 +347,13 @@ export function NoteFeed({
                 </div>
               )}
 
-              {/* Composer */}
+              {/* A read-only account gets the reason, not a dead editor. */}
+              {readOnly && (
+                <p className="rounded-xl border px-3.5 py-3 text-[12px]" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)", color: "var(--muted)" }}>
+                  {t("demo.readOnly")}
+                </p>
+              )}
+              <fieldset disabled={readOnly} className={readOnly ? "hidden" : "contents"}>
               <div
                 className={
                   composerFull
@@ -357,7 +365,7 @@ export function NoteFeed({
                   <div
                     role="group"
                     aria-label={t("editor.mode")}
-                    className="flex h-8 items-center gap-0.5 rounded-lg border p-0.5"
+                    className="flex items-center gap-0.5 rounded-lg border p-0.5"
                     style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                   >
                     {(["write", "preview"] as const).map((tab) => (
@@ -366,7 +374,7 @@ export function NoteFeed({
                         type="button"
                         aria-pressed={composerTab === tab}
                         onClick={() => setComposerTab(tab)}
-                        className={`stitch-btn h-7 px-2.5 text-[11px] ${composerTab === tab ? "stitch-accent-soft" : ""}`}
+                        className={`stitch-btn h-11 px-3 text-[12px] ${composerTab === tab ? "stitch-accent-soft" : ""}`}
                       >
                         {tab === "write" ? t("editor.write") : t("editor.preview")}
                       </button>
@@ -377,11 +385,11 @@ export function NoteFeed({
                     onChange={(e) => setComposerFolder(e.target.value)}
                     placeholder={t("note.folderPlaceholder")}
                     aria-label={t("note.folderPlaceholder")}
-                    className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
+                    className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[12px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
                     style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                   />
                   <label
-                    className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[11px]"
+                    className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[12px]"
                     style={{ color: "var(--muted)" }}
                     title={t("img.keepOriginalHint")}
                   >
@@ -462,6 +470,7 @@ export function NoteFeed({
                   </button>
                 </div>
               </div>
+              </fieldset>
 
               {/* Feed toolbar: count + list/gallery */}
               <div className="mt-1 flex items-center justify-between gap-2">
@@ -486,7 +495,7 @@ export function NoteFeed({
                   className="flex h-9 items-center gap-0.5 rounded-lg border p-0.5"
                   style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
                   role="group"
-                  aria-label="View mode"
+                  aria-label={t("view.mode")}
                 >
                   <button
                     type="button"
@@ -540,7 +549,7 @@ export function NoteFeed({
                   </button>
                 </div>
               ) : listLoading && items.length === 0 ? (
-                <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="Loading notes">
+                <div className="flex flex-col gap-2.5" aria-busy="true" aria-label={t("list.loadingNotes")}>
                   {[0, 1, 2].map((n) => (
                     <div key={n} className="stitch-card animate-pulse p-3.5">
                       <div className="mb-2 h-3 w-1/3 rounded" style={{ backgroundColor: "var(--surface-2)" }} />
@@ -596,7 +605,12 @@ export function NoteFeed({
                         onPointerEnter={() => prefetchDetail(item.id)}
                         onTouchStart={() => prefetchDetail(item.id)}
                         onFocus={() => prefetchDetail(item.id)}
-                        onClick={() => void openDetail(item.id)}
+                        onClick={(e) => {
+                          // A nested control (edit, tag, expand) handles its own press: a ghost
+                          // tap that lands on one must not also open the note behind it.
+                          if ((e.target as HTMLElement).closest("button, a, input, select")) return;
+                          void openDetail(item.id);
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
@@ -647,7 +661,7 @@ export function NoteFeed({
                           className="line-clamp-3 max-w-[72ch] text-[12px] leading-relaxed"
                           style={{ color: "var(--muted)" }}
                         >
-                          {item.summary_l0}
+                          {stripWikiMarks(item.summary_l0)}
                         </p>
                           <div
                             className={
@@ -702,10 +716,13 @@ export function NoteFeed({
                     );
                   })}
                 </div>
-                {!tagFilter && nextCursor && (
+                {nextCursor && (
                   <button
                     type="button"
-                    onClick={() => void loadMore()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void loadMore();
+                    }}
                     disabled={loadingMore}
                     className="stitch-btn mt-3 h-10 w-full justify-center text-[13px] font-medium disabled:opacity-60"
                     style={{ backgroundColor: "var(--surface-2)", color: "var(--text)" }}

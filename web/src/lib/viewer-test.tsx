@@ -12,7 +12,7 @@ export function ViewerTest({
   labels,
 }: {
   locale: string;
-  labels: { title: string; hint: string; pick: string; open: string; loading: string; failed: string; download: string; close: string };
+  labels: { title: string; hint: string; pick: string; open: string; loading: string; failed: string; download: string; close: string; retry: string };
 }) {
   const [file, setFile] = useState<File | null>(null);
   const [url, setUrl] = useState<string>("");
@@ -66,14 +66,14 @@ export function ViewerTest({
           {labels.pick}
         </button>
         {file && (
-          <p className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+          <p className="text-[12px]" style={{ color: "var(--muted)" }}>
             {file.name} · {formatBytes(file.size)}
           </p>
         )}
       </div>
 
       <div className="flex flex-wrap items-end gap-2">
-        <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11px]" style={{ color: "var(--muted)" }}>
+        <label className="flex min-w-0 flex-1 flex-col gap-1 text-[12px]" style={{ color: "var(--muted)" }}>
           URL
           <input
             value={manualUrl}
@@ -107,6 +107,7 @@ export function ViewerTest({
             loading: labels.loading,
             failed: labels.failed,
             download: labels.download,
+            retry: labels.retry,
             close: labels.close,
           }}
           onClose={() => setOpen(false)}

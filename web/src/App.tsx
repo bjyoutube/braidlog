@@ -68,7 +68,7 @@ export function App() {
     setAccountMenuOpen, accountSub, setAccountSub, token, pwOpen, setPwOpen, pwCurrent, setPwCurrent, pwNext,
     setPwNext, pwConfirm, setPwConfirm, pwBusy, pwMsg, setPwMsg, dragMemoId, setDragMemoId, dropFolder,
     setDropFolder, dropTrash, setDropTrash, shareOpen, setShareOpen, shareBusy, shareInfo, commentAttachBusy,
-    commentDropHot, setCommentDropHot, shareCopied, setShareCopied, sharePanelRef, pwPanelRef, detailPaneRef,
+    commentDropHot, setCommentDropHot, shareCopied, setShareCopied, shareState, sharePanelRef, toastAction, dismissToast, sessionKey, readOnly, statsError, pwPanelRef, detailPaneRef,
     drawerOverlayRef, toastRef, viewMode, setViewMode, items, workspaceTotal, listLoading, listError, totalNotes,
     nextCursor, loadingMore, search, setSearch, searchText, setSearchText, searchOpen, setSearchOpen, tagFilter,
     setTagFilter, scope, setScope, folders, folderPaths, folderFilter, setFolderFilter, collapsedFolders,
@@ -81,8 +81,8 @@ export function App() {
     setOutlineWidth, mainRef, searchRef, insightMd, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
     editing, setEditing, editDraft, setEditDraft, editSaving, editError, setEditError, editConflict,
     setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, importOpen, setImportOpen,
-    myRole, myName, inviteOpen, setInviteOpen, inviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
-    inviteBusy, inviteMsg, setInviteMsg, inviteOutput, inviteShare, tokens, tokensLoading, tokensError, trashOpen,
+    myRole, myName, inviteOpen, setInviteOpen, inviteKind, setInviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
+    inviteBusy, inviteMsg, setInviteMsg, inviteOutput, setInviteOutput, inviteShare, setInviteShare, tokens, tokensLoading, tokensError, trashOpen,
     setTrashOpen, trashRows, trashBusy, historyOpen, setHistoryOpen, historyRows, historyCurrent, historyPick,
     setHistoryPick, historyBusy, comments, commentsLoading, commentsError, commentDraft, setCommentDraft,
     commentBusy, commentFileRef, toast, draftRef, editRef, toolbarFileRef, composerFull, setComposerFull,
@@ -94,7 +94,8 @@ export function App() {
     handleCreate, handleDelete, handleInsight, handleWikiClick, handleImportFiles, exportObsidian, openStats,
     copyText, loadTokens, openInvite, createInvite, shareInvite, changeTokenRole, revokeToken, openTrash,
     restoreTrashed, purgeTrashed, openHistory, restoreVersion, postComment, runToolbarAction, pickEditorFile,
-    handleEditorFile, historyPreview, headings, allTags, tagCounts, agentCount, visibleItems, actorOptions, } = useWorkspace();
+    handleEditorFile, historyPreview, headings, allTags, tagCounts, agentCount, humanCount, visibleItems, actorOptions,
+    commentImages, setCommentImages } = useWorkspace();
 
   useEffect(() => {
     warmAppChunks();
@@ -126,7 +127,7 @@ export function App() {
   }
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden">
+    <div key={sessionKey} className="flex h-dvh w-full overflow-hidden">
       <input
         ref={toolbarFileRef}
         type="file"
@@ -163,6 +164,7 @@ export function App() {
           workspaceTotal={workspaceTotal}
           totalNotes={totalNotes}
           agentCount={agentCount}
+          humanCount={humanCount}
           allTags={allTags}
           tagCounts={tagCounts}
           scope={scope}
@@ -202,7 +204,7 @@ export function App() {
           <div ref={drawerOverlayRef} className="fixed inset-0 bg-black/45" onClick={() => setDrawerOpen(false)} />
           <div
             ref={drawerPanelRef}
-            className="stitch-sidebar relative z-10 flex h-full w-[84%] max-w-[320px] flex-col border-r p-4 shadow-xl"
+            className="sn2-safe-top sn2-safe-bottom stitch-sidebar relative z-10 flex h-full w-[84%] max-w-[320px] flex-col border-r p-4 shadow-xl"
             style={{
               transform: dragX !== 0 ? `translateX(${dragX}px)` : undefined,
               transition: dragging ? "none" : "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
@@ -264,6 +266,7 @@ export function App() {
               workspaceTotal={workspaceTotal}
               totalNotes={totalNotes}
               agentCount={agentCount}
+              humanCount={humanCount}
               allTags={allTags}
               tagCounts={tagCounts}
               scope={scope}
@@ -303,7 +306,7 @@ export function App() {
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
         <header
-          className="flex h-14 shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-4"
+          className="sn2-safe-top sn2-safe-x flex h-14 shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-4"
           style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
         >
           <div className="flex min-w-0 items-center gap-1">
@@ -311,9 +314,9 @@ export function App() {
               <div className="md:hidden">
                 <button
                   type="button"
-                  aria-label="Open menu"
+                  aria-label={t("menu.open")}
                   onClick={() => setDrawerOpen(true)}
-                  className="stitch-btn h-9 w-9 hover:opacity-80"
+                  className="stitch-btn h-11 w-11 hover:opacity-80"
                 >
                   <Menu className="size-5" />
                 </button>
@@ -325,7 +328,7 @@ export function App() {
                   type="button"
                   aria-label={t("note.back")}
                   onClick={closeDetail}
-                  className="stitch-btn h-9 w-9 hover:opacity-80"
+                  className="stitch-btn h-11 w-11 hover:opacity-80"
                 >
                   <ArrowLeft className="size-5" />
                 </button>
@@ -334,7 +337,7 @@ export function App() {
                   aria-label={t("nav.home")}
                   title={t("nav.home")}
                   onClick={goHome}
-                  className="stitch-btn h-9 w-9 hover:opacity-80"
+                  className="stitch-btn h-11 w-11 hover:opacity-80"
                 >
                   <Home className="size-[18px]" />
                 </button>
@@ -343,7 +346,7 @@ export function App() {
             ) : (
               <>
                 <span
-                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center"
+                  className="inline-flex h-11 w-11 shrink-0 items-center justify-center"
                   style={{ color: "var(--muted)" }}
                   aria-hidden="true"
                 >
@@ -373,7 +376,7 @@ export function App() {
                 aria-label={searchOpen ? t("search.close") : t("search.open")}
                 aria-pressed={searchOpen}
                 onClick={toggleSearch}
-                className={`stitch-btn h-9 w-9 ${searchOpen ? "stitch-accent-soft" : "hover:opacity-80"}`}
+                className={`stitch-btn h-11 w-11 ${searchOpen ? "stitch-accent-soft" : "hover:opacity-80"}`}
               >
                 <span className="relative inline-flex">
                   <Search className="size-[19px]" />
@@ -392,7 +395,7 @@ export function App() {
                 aria-label={t("theme.label")}
                 aria-expanded={themeMenuOpen}
                 onClick={() => setThemeMenuOpen((v) => !v)}
-                className="stitch-btn h-9 w-9 hover:opacity-80"
+                className="stitch-btn h-11 w-11 hover:opacity-80"
               >
                 <Palette className="size-[19px]" />
               </button>
@@ -406,7 +409,7 @@ export function App() {
                         setTheme(th.id);
                         setThemeMenuOpen(false);
                       }}
-                      className={`stitch-btn w-full justify-start px-2.5 py-1.5 text-left ${
+                      className={`stitch-btn w-full min-h-11 justify-start px-2.5 py-1.5 text-left ${
                         theme === th.id ? "stitch-accent-soft" : "hover:opacity-80"
                       }`}
                     >
@@ -419,7 +422,7 @@ export function App() {
           </div>
         </header>
 
-        <main ref={mainRef} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
+        <main ref={mainRef} className="sn2-safe-bottom min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
           {viewerTestRoute ? (
             <Suspense fallback={<p className="text-xs" style={{ color: "var(--muted)" }}>{t("common.loadingMore")}</p>}>
               <ViewerTest
@@ -433,6 +436,7 @@ export function App() {
                   failed: t("viewer.failed"),
                   download: t("viewer.download"),
                   close: t("viewer.close"),
+                  retry: t("common.retry"),
                 }}
               />
             </Suspense>
@@ -454,6 +458,10 @@ export function App() {
                   history: t("graph.history"),
                   loading: t("graph.loading"),
                   error: t("graph.error"),
+                  zoomIn: t("graph.zoomIn"),
+                  zoomOut: t("graph.zoomOut"),
+                  reset: t("graph.reset"),
+                  nodesList: t("graph.nodesList"),
                 }}
                 onOpenNote={(id) => void openDetail(id)}
               />
@@ -512,6 +520,7 @@ export function App() {
               setKeepOriginal={setKeepOriginal}
               uploading={uploading}
               demoMode={demoMode}
+              readOnly={readOnly}
               blobEnabled={blobEnabled}
               submitting={submitting}
               handleCreate={handleCreate}
@@ -536,12 +545,14 @@ export function App() {
                 locale={locale}
                 detail={detail}
                 demoMode={demoMode}
+                readOnly={readOnly}
                 blobEnabled={blobEnabled}
                 detailBodyPending={detailBodyPending}
                 detailPreview={detailPreview}
                 detailError={detailError}
                 copied={copied}
                 setCopied={setCopied}
+                copyText={copyText}
                 setMemoFlag={setMemoFlag}
                 openDetail={openDetail}
                 openShare={openShare}
@@ -606,6 +617,8 @@ export function App() {
                 commentDropHot={commentDropHot}
                 setCommentDropHot={setCommentDropHot}
                 commentFileRef={commentFileRef}
+                commentImages={commentImages}
+                setCommentImages={setCommentImages}
                 editRef={editRef}
                 />
             </Suspense>
@@ -656,6 +669,7 @@ export function App() {
               failed: t("viewer.failed"),
               download: t("viewer.download"),
               close: t("viewer.close"),
+              retry: t("common.retry"),
             }}
             onClose={() => setDocPreview(null)}
           />
@@ -678,6 +692,8 @@ export function App() {
           setShareOpen={setShareOpen}
           shareBusy={shareBusy}
           shareInfo={shareInfo}
+          shareState={shareState}
+          retryShare={openShare}
           shareUrl={shareUrl}
           setShareEnabled={setShareEnabled}
           copyText={copyText}
@@ -711,6 +727,9 @@ export function App() {
           setInviteMsg={setInviteMsg}
           inviteOutput={inviteOutput}
           inviteKind={inviteKind}
+          setInviteKind={setInviteKind}
+          setInviteOutput={setInviteOutput}
+          setInviteShare={setInviteShare}
           inviteShare={inviteShare}
           shareInvite={shareInvite}
           myRole={myRole}
@@ -744,6 +763,9 @@ export function App() {
           handleImportFiles={handleImportFiles}
           toast={toast}
           toastRef={toastRef}
+          toastAction={toastAction}
+          dismissToast={dismissToast}
+          statsError={statsError}
           statsOpen={statsOpen}
           setStatsOpen={setStatsOpen}
           statsRows={statsRows}

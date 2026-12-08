@@ -39,6 +39,7 @@ export interface NoteDetailProps {
   locale: Locale;
   detail: MemoDetail;
   demoMode: boolean;
+  readOnly: boolean;
   blobEnabled: boolean;
   detailBodyPending: boolean;
   detailPreview: { title: string; summary: string } | null;
@@ -46,6 +47,7 @@ export interface NoteDetailProps {
 
   copied: boolean;
   setCopied: Dispatch<SetStateAction<boolean>>;
+  copyText: (text: string) => Promise<boolean>;
   setMemoFlag: (field: "pinned" | "status") => void;
   openDetail: (id: string) => void;
   openShare: () => void;
@@ -118,6 +120,8 @@ export interface NoteDetailProps {
   commentDropHot: boolean;
   setCommentDropHot: Dispatch<SetStateAction<boolean>>;
   commentFileRef: RefObject<HTMLInputElement>;
+  commentImages: string[];
+  setCommentImages: Dispatch<SetStateAction<string[]>>;
   editRef: RefObject<HTMLTextAreaElement>;
 }
 
@@ -126,12 +130,14 @@ export function NoteDetail({
   locale,
   detail,
   demoMode,
+  readOnly,
   blobEnabled,
   detailBodyPending,
   detailPreview,
   detailError,
   copied,
   setCopied,
+  copyText,
   setMemoFlag,
   openDetail,
   openShare,
@@ -196,8 +202,12 @@ export function NoteDetail({
   commentDropHot,
   setCommentDropHot,
   commentFileRef,
+  commentImages,
+  setCommentImages,
   editRef,
 }: NoteDetailProps) {
+  // A read-only account (the demo, or a read token) sees the note and no write affordances.
+  const writeLocked = demoMode || readOnly;
   return (
             <div className="mx-auto flex max-w-5xl gap-0" ref={detailPaneRef} data-sn2="detail-pane">
               <div
@@ -221,7 +231,7 @@ export function NoteDetail({
                           closeDetail();
                           void loadList(search, { scope: "all", folder: detail.folder });
                         }}
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10.5px] hover:opacity-80"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[12px] hover:opacity-80"
                         style={{ borderColor: "var(--border)" }}
                         title={t("note.folder")}
                       >
@@ -229,12 +239,12 @@ export function NoteDetail({
                       </button>
                     ) : null}
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center justify-start gap-1">
+                  <div className="flex shrink-0 flex-nowrap items-center justify-start gap-1 overflow-x-auto pb-0.5 sm:flex-wrap sm:overflow-visible">
                     {/* 사람이 가장 자주 쓰는 다섯 개를 왼쪽부터: 고정 → 복사 → 수정 → 삭제 → 공유 */}
                     <button
                       type="button"
                       onClick={() => void setMemoFlag("pinned")}
-                      disabled={demoMode}
+                      disabled={writeLocked}
                       aria-pressed={detail.pinned}
                       aria-label={detail.pinned ? t("note.unpin") : t("note.pin")}
                       title={detail.pinned ? t("note.unpin") : t("note.pin")}
@@ -249,10 +259,11 @@ export function NoteDetail({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(detail.content_md);
-                        setCopied(true);
-                        window.setTimeout(() => setCopied(false), 1500);
+                      onClick={async () => {
+                        const ok = await copyText(detail.content_md);
+                        setCopied(ok);
+                        if (!ok) showToast(t("note.copyFailed"));
+                        else window.setTimeout(() => setCopied(false), 1500);
                       }}
                       disabled={detailBodyPending}
                       aria-label={copied ? t("note.copied") : t("note.copy")}
@@ -260,7 +271,7 @@ export function NoteDetail({
                       className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-progress disabled:opacity-45"
                       style={{ color: "var(--muted)" }}
                     >
-                      {copied ? <Check className="size-4 text-emerald-400" /> : <Copy className="size-4" />}
+                      {copied ? <Check className="size-4 text-[var(--success-text)]" /> : <Copy className="size-4" />}
                     </button>
                     <button
                       type="button"
@@ -278,10 +289,10 @@ export function NoteDetail({
                         setEditConflict(null);
                         setEditing((v) => !v);
                       }}
-                      disabled={demoMode}
+                      disabled={writeLocked}
                       aria-pressed={editing}
                       aria-label={t("note.edit")}
-                      title={demoMode ? t("note.editDemoNote") : t("note.edit")}
+                      title={writeLocked ? t("note.editDemoNote") : t("note.edit")}
                       className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                       style={editing ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" } : { color: "var(--muted)" }}
                     >
@@ -302,7 +313,7 @@ export function NoteDetail({
                     <button
                       type="button"
                       onClick={() => void setMemoFlag("status")}
-                      disabled={demoMode}
+                      disabled={writeLocked}
                       aria-pressed={detail.status === "archived"}
                       aria-label={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
                       title={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
@@ -328,7 +339,7 @@ export function NoteDetail({
                     <button
                       type="button"
                       onClick={handleInsight}
-                      disabled={demoMode || insightLoading || detailBodyPending}
+                      disabled={writeLocked || insightLoading || detailBodyPending}
                       aria-label={t("note.insightRun")}
                       title={demoMode ? t("note.insightDemoNote") : t("note.insightRun")}
                       className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--accent-soft)] disabled:opacity-50 disabled:hover:bg-transparent"
@@ -341,21 +352,15 @@ export function NoteDetail({
                     <button
                       type="button"
                       onClick={() => setDeleteOpen(true)}
-                      disabled={demoMode}
+                      disabled={writeLocked}
                       aria-label={t("note.delete")}
-                      title={demoMode ? t("note.deleteDemoNote") : t("note.delete")}
-                      className="stitch-btn ml-2 h-11 w-11 shrink-0 justify-center border border-transparent p-0 text-red-500 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      title={writeLocked ? t("note.deleteDemoNote") : t("note.delete")}
+                      className="stitch-btn ml-2 h-11 w-11 shrink-0 justify-center border border-transparent p-0 text-[var(--error-text)] transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:text-[var(--muted)] disabled:opacity-45 disabled:hover:bg-transparent"
                     >
                       <Trash2 className="size-4" />
                     </button>
                   </div>
                 </div>
-
-                {demoMode && (
-                  <p className="mb-3 text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
-                    {t("note.insightDemoNote")}
-                  </p>
-                )}
 
                 {detailError === "error" && (
                   // A cached note still reads fine when the revalidation could not reach D1 — say so
@@ -369,7 +374,7 @@ export function NoteDetail({
                     <button
                       type="button"
                       onClick={() => void openDetail(detail.id)}
-                      className="stitch-btn h-7 px-2.5 text-[11px]"
+                      className="stitch-btn h-7 px-2.5 text-[12px]"
                       style={{ backgroundColor: "var(--surface)", color: "var(--text)" }}
                     >
                       {t("common.retry")}
@@ -423,23 +428,23 @@ export function NoteDetail({
                       >
                         <div className="mb-1.5 flex flex-wrap items-baseline justify-between gap-2">
                           <span className="font-bold">{t("note.conflictTitle")}</span>
-                          <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                          <span className="text-[12px]" style={{ color: "var(--muted)" }}>
                             {t("note.conflictHint")}
                           </span>
                         </div>
                         {editConflict.folderMine.trim() !== editConflict.folderTheirs.trim() && (
-                          <p className="mb-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
+                          <p className="mb-1.5 text-[12px]" style={{ color: "var(--muted)" }}>
                             {t("note.conflictFolder")}: {t("note.conflictMine")}{" "}
                             <code>{editConflict.folderMine.trim() || "—"}</code> · {t("note.conflictTheirs")}{" "}
                             <code>{editConflict.folderTheirs.trim() || "—"}</code>
                           </p>
                         )}
-                        <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--muted)" }}>
-                          <span style={{ color: "#f87171" }}>− {t("note.conflictMine")}</span>
-                          <span style={{ color: "#34d399" }}>+ {t("note.conflictTheirs")}</span>
+                        <div className="mb-1 flex flex-wrap items-center gap-2 text-[12px]" style={{ color: "var(--muted)" }}>
+                          <span style={{ color: "var(--error-text)" }}>− {t("note.conflictMine")}</span>
+                          <span style={{ color: "var(--success-text)" }}>+ {t("note.conflictTheirs")}</span>
                         </div>
                         <div
-                          className="max-h-40 overflow-y-auto rounded-lg border p-2 font-mono text-[11px] leading-relaxed"
+                          className="max-h-40 overflow-y-auto rounded-lg border p-2 font-mono text-[12px] leading-relaxed"
                           style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
                         >
                           {lineDiff(editConflict.draft, editConflict.latest).map((row, idx) => (
@@ -453,7 +458,7 @@ export function NoteDetail({
                                     : row.type === "del"
                                       ? "rgba(248, 113, 113, 0.14)"
                                       : undefined,
-                                color: row.type === "add" ? "#34d399" : row.type === "del" ? "#f87171" : "var(--muted)",
+                                color: row.type === "add" ? "var(--success-text)" : row.type === "del" ? "var(--error-text)" : "var(--muted)",
                               }}
                             >
                               {`${row.type === "add" ? "+ " : row.type === "del" ? "- " : "  "}${row.text}`}
@@ -481,7 +486,16 @@ export function NoteDetail({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setEditConflict(null)}
+                            onClick={() => {
+                              // Replace means replace: the editor now holds the winning text.
+                              setEditDraft(editConflict.latest);
+                              if (editConflict.folderMine.trim() !== editConflict.folderTheirs.trim()) {
+                                setEditFolder(editConflict.folderTheirs);
+                                setEditFolderBase(editConflict.folderTheirs);
+                              }
+                              setEditConflict(null);
+                              setEditError(null);
+                            }}
                             className="stitch-btn h-8 px-3 text-xs"
                             style={{ backgroundColor: "var(--bg)" }}
                           >
@@ -494,7 +508,7 @@ export function NoteDetail({
                       <div
                         role="group"
                         aria-label={t("editor.mode")}
-                        className="flex h-8 items-center gap-0.5 rounded-lg border p-0.5"
+                        className="flex items-center gap-0.5 rounded-lg border p-0.5"
                         style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                       >
                         {(["write", "preview"] as const).map((tab) => (
@@ -503,7 +517,7 @@ export function NoteDetail({
                             type="button"
                             aria-pressed={editorTab === tab}
                             onClick={() => setEditorTab(tab)}
-                            className={`stitch-btn h-7 px-2.5 text-[11px] ${editorTab === tab ? "stitch-accent-soft" : ""}`}
+                            className={`stitch-btn h-11 px-3 text-[12px] ${editorTab === tab ? "stitch-accent-soft" : ""}`}
                           >
                             {tab === "write" ? t("editor.write") : t("editor.preview")}
                           </button>
@@ -514,11 +528,11 @@ export function NoteDetail({
                         onChange={(e) => setEditFolder(e.target.value)}
                         placeholder={t("note.folderPlaceholder")}
                         aria-label={t("note.folderPlaceholder")}
-                        className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
+                        className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[12px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
                         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                       />
                       <label
-                        className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[11px]"
+                        className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[12px]"
                         style={{ color: "var(--muted)" }}
                         title={t("img.keepOriginalHint")}
                       >
@@ -591,8 +605,9 @@ export function NoteDetail({
                         </button>
                         <button
                           type="button"
-                          disabled={editSaving || !editDraft.trim()}
+                          disabled={editSaving || !editDraft.trim() || editConflict !== null}
                           onClick={() => void handleSaveEdit()}
+                          title={editConflict ? t("note.conflictHint") : undefined}
                           className="stitch-btn h-8 px-3.5 text-xs text-white disabled:opacity-45"
                           style={{ backgroundColor: "var(--accent)" }}
                         >
@@ -652,6 +667,8 @@ export function NoteDetail({
                   commentDropHot={commentDropHot}
                   setCommentDropHot={setCommentDropHot}
                   commentFileRef={commentFileRef}
+                  commentImages={commentImages}
+                  setCommentImages={setCommentImages}
                   setLightbox={setLightbox}
                 />
               </div>
@@ -754,7 +771,7 @@ export function PublicNotePage({ token, t }: { token: string; t: ReturnType<type
       <header className="sticky top-0 z-10 flex items-center gap-2 border-b px-4 py-3" style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}>
         <img src="/logo.png" alt="" width={22} height={22} className="size-5.5 rounded-md" />
         <span className="text-[13px] font-bold tracking-wide">{t("app.title")}</span>
-        <span className="ml-auto text-[10.5px]" style={{ color: "var(--muted)" }}>
+        <span className="ml-auto text-[12px]" style={{ color: "var(--muted)" }}>
           {t("share.publicBadge")}
         </span>
       </header>
@@ -775,7 +792,7 @@ export function PublicNotePage({ token, t }: { token: string; t: ReturnType<type
               mermaidErrorLabel={t("mermaid.error")}
             />
             {note.tags.length > 0 && (
-              <div className="mt-4 flex flex-wrap gap-1.5 border-t pt-3 text-[11px]" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
+              <div className="mt-4 flex flex-wrap gap-1.5 border-t pt-3 text-[12px]" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>
                 {note.tags.map((tag) => (
                   <span key={tag} className="rounded-full border px-2 py-0.5" style={{ borderColor: "var(--border)" }}>
                     {tag}

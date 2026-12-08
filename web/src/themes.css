@@ -38,6 +38,12 @@
   --accent-soft: rgba(79, 70, 229, 0.12);
   --accent-soft-text: #4338CA;
   --badge: #0EA5E9;
+  /* Every theme defines the four semantic tokens below, so a component never hard-codes a hex
+     that only clears AA on one background. */
+  --error-text: #B91C1C;
+  --success-text: #047857;
+  --fg: var(--text);
+  --placeholder: var(--muted);
 }
 
 [data-theme="midnight-indigo"],
@@ -54,6 +60,10 @@
   --accent-soft: rgba(99, 102, 241, 0.18);
   --accent-soft-text: #A5B4FC;
   --badge: #38BDF8;
+  --error-text: #FCA5A5;
+  --success-text: #6EE7B7;
+  --fg: var(--text);
+  --placeholder: var(--muted);
 }
 
 [data-theme="forest-sage"],
@@ -72,6 +82,10 @@
   --accent-soft: rgba(52, 211, 153, 0.15);
   --accent-soft-text: #6EE7B7;
   --badge: #34D399;
+  --error-text: #FCA5A5;
+  --success-text: #6EE7B7;
+  --fg: var(--text);
+  --placeholder: var(--muted);
 }
 
 [data-theme="warm-sepia"],
@@ -89,6 +103,10 @@
   /* #92400E read 4.45:1 on this soft surface; one step deeper clears AA on every light screen. */
   --accent-soft-text: #78350F;
   --badge: #D97706;
+  --error-text: #991B1B;
+  --success-text: #166534;
+  --fg: var(--text);
+  --placeholder: var(--muted);
 }
 
 [data-theme="nordic-snow"],
@@ -106,6 +124,10 @@
   /* The accent itself was 3.81:1 on the selected tab; the darker tone keeps the teal and AA. */
   --accent-soft-text: #115E59;
   --badge: #0EA5E9;
+  --error-text: #B91C1C;
+  --success-text: #047857;
+  --fg: var(--text);
+  --placeholder: var(--muted);
 }
 
 [data-theme="rose-quartz"],
@@ -122,6 +144,10 @@
   --accent-soft: rgba(190, 24, 93, 0.20);
   --accent-soft-text: #F9A8D4;
   --badge: #F472B6;
+  --error-text: #FCA5A5;
+  --success-text: #6EE7B7;
+  --fg: var(--text);
+  --placeholder: var(--muted);
 }
 
 [data-theme="aurora-nordic"],
@@ -138,6 +164,10 @@
   --accent-soft: rgba(3, 105, 161, 0.22);
   --accent-soft-text: #7DD3FC;
   --badge: #38BDF8;
+  --error-text: #FECACA;
+  --success-text: #A7F3D0;
+  --fg: var(--text);
+  --placeholder: var(--muted);
 }
 
 @layer base {
@@ -177,6 +207,33 @@
   *::after {
     border-color: var(--border);
   }
+
+  /* One ring for every control that does not draw its own. The token is AA on all seven themes;
+     `:where()` keeps the specificity at zero so a component's own focus style still wins. */
+  :where(a, button, input, textarea, select, summary, [tabindex]:not([tabindex="-1"])):focus-visible {
+    outline: 2px solid var(--accent-soft-text);
+    outline-offset: 2px;
+  }
+
+  /* A placeholder is still text a person must read: give it the muted token that clears AA
+     instead of the browser's ~#757575 default (which failed on every dark surface). */
+  ::placeholder {
+    color: var(--placeholder);
+    opacity: 1;
+  }
+}
+
+/* iOS safe areas: only meaningful when `viewport-fit=cover` is set (index.html), so a notched
+   phone does not draw the header under the status bar or the toast under the home bar. */
+.sn2-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.sn2-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.sn2-safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 @layer utilities {
@@ -247,6 +304,7 @@
   max-width: none !important;
   min-width: 860px;
   height: auto;
+  background: transparent !important;
 }
 @media (min-width: 640px) {
   .mermaid-scroll svg {

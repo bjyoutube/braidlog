@@ -77,6 +77,10 @@ export function GraphView({
     history: string;
     loading: string;
     error: string;
+    zoomIn: string;
+    zoomOut: string;
+    reset: string;
+    nodesList: string;
   };
   onOpenNote: (id: string) => void;
 }) {
@@ -93,6 +97,9 @@ export function GraphView({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number; moved: boolean } | null>(null);
+  // Two-finger pinch: the pointer positions in viewport coordinates, and the scale at its start.
+  const pinchRef = useRef<{ ids: [number, number]; dist: number; k: number; cx: number; cy: number } | null>(null);
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
 
   // Every load carries a generation: a slow answer for "history off" must not replace the
   // payload the reader asked for a moment later ("history on"), and an unmount stops the writes.
@@ -226,6 +233,7 @@ export function GraphView({
     ctx.translate(view.x, view.y);
     ctx.scale(view.k, view.k);
 
+    const placedLabels: Array<{ x: number; y: number; w: number; h: number }> = [];
     const byId = new Map(nodes.map((node) => [node.id, node]));
     for (const edge of visibleEdges) {
       const a = positions.get(edge.src_id);
@@ -275,14 +283,24 @@ export function GraphView({
       // A dot with no label reads as decoration; at this zoom every note is named, so an
       // unlinked note is recognisably a note rather than a speck in a grid.
       if (isActive || deg >= 2 || node.pinned || view.k >= 0.9) {
-        const label = node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title;
+        const label = node.title.length > 18 ? `${node.title.slice(0, 17)}…` : node.title;
         ctx.font = "600 11px 'Pretendard Variable', Pretendard, sans-serif";
         ctx.textBaseline = "middle";
         const width = ctx.measureText(label).width;
-        // Flip the label to the left of the node when it would run off the canvas.
+        // Flip the label to the left of the node when it would run off the canvas…
         const flip = point.x + radius + 6 + width > size.width - 6;
-        const lx = flip ? point.x - radius - 6 - width : point.x + radius + 6;
+        // …and clamp it inside the canvas on both axes, so a node at the edge never draws a name
+        // that is cut in half.
+        const lx = Math.max(4, Math.min(size.width - width - 6, flip ? point.x - radius - 6 - width : point.x + radius + 6));
         const ly = Math.min(size.height - 10, Math.max(10, point.y));
+        // Skip a label that would sit on one already drawn this frame: names overlap into mush
+        // exactly where the graph is densest.
+        const box = { x: lx - 2, y: ly - 8, w: width + 4, h: 16 };
+        const clashes = placedLabels.some(
+          (other) => box.x < other.x + other.w && box.x + box.w > other.x && box.y < other.y + other.h && box.y + box.h > other.y,
+        );
+        if (clashes && !isActive) continue;
+        placedLabels.push(box);
         ctx.textAlign = "left";
         ctx.fillStyle = surface;
         ctx.globalAlpha = 0.82;
@@ -326,7 +344,7 @@ export function GraphView({
           <h2 className="flex items-center gap-1.5 text-[15px] font-semibold">
             <span aria-hidden="true">🕸</span> {headline}
           </h2>
-          <p className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+          <p className="text-[12px]" style={{ color: "var(--muted)" }}>
             {labels.subtitle} · {nodes.length} {counts.node} · {visibleEdges.length} {counts.edge}
           </p>
         </div>
@@ -339,14 +357,14 @@ export function GraphView({
               type="button"
               onClick={() => setFilter(id)}
               aria-pressed={filter === id}
-              className={`stitch-btn h-8 px-2.5 text-[11px] ${filter === id ? "stitch-accent-soft" : ""}`}
+              className={`stitch-btn h-8 px-2.5 text-[12px] ${filter === id ? "stitch-accent-soft" : ""}`}
               style={{ backgroundColor: filter === id ? undefined : "var(--surface-2)" }}
             >
               {id === "all" ? labels.all : id === "wikilink" ? labels.wikilink : labels.temporal}
             </button>
           ))}
           <label
-            className="stitch-btn h-8 cursor-pointer gap-1.5 px-2.5 text-[11px]"
+            className="stitch-btn h-8 cursor-pointer gap-1.5 px-2.5 text-[12px]"
             style={{ backgroundColor: "var(--surface-2)" }}
             title={labels.history}
           >
@@ -358,7 +376,7 @@ export function GraphView({
             onClick={() => void load()}
             disabled={loading}
             aria-label={labels.refresh}
-            className="stitch-btn h-8 w-8 hover:opacity-80 disabled:opacity-50"
+            className="stitch-btn h-9 w-9 hover:opacity-80 disabled:opacity-50"
             style={{ backgroundColor: "var(--surface-2)" }}
           >
             <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -374,13 +392,45 @@ export function GraphView({
         <canvas
           ref={canvasRef}
           data-testid="graph-canvas"
+          role="img"
+          aria-label={`${labels.title}: ${nodes.length} ${counts.node}, ${visibleEdges.length} ${counts.edge}`}
           className="block size-full touch-none select-none"
           style={{ cursor: dragRef.current ? "grabbing" : hover ? "pointer" : "grab" }}
           onPointerDown={(event) => {
             (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
+            pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+            if (pointersRef.current.size === 2) {
+              const [a, b] = [...pointersRef.current.values()];
+              const rect = canvasRef.current?.getBoundingClientRect();
+              pinchRef.current = {
+                ids: [...pointersRef.current.keys()] as [number, number],
+                dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+                k: view.k,
+                cx: (a.x + b.x) / 2 - (rect?.left ?? 0),
+                cy: (a.y + b.y) / 2 - (rect?.top ?? 0),
+              };
+              dragRef.current = null;
+              return;
+            }
             dragRef.current = { x: event.clientX, y: event.clientY, panX: view.x, panY: view.y, moved: false };
           }}
           onPointerMove={(event) => {
+            pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+            const pinch = pinchRef.current;
+            if (pinch && pointersRef.current.size >= 2) {
+              const a = pointersRef.current.get(pinch.ids[0]);
+              const b = pointersRef.current.get(pinch.ids[1]);
+              if (a && b) {
+                const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+                const k = Math.min(4, Math.max(0.3, (pinch.k * dist) / pinch.dist));
+                setView((prev) => {
+                  const scale = k / prev.k;
+                  return { k, x: pinch.cx - (pinch.cx - prev.x) * scale, y: pinch.cy - (pinch.cy - prev.y) * scale };
+                });
+                event.preventDefault();
+              }
+              return;
+            }
             const drag = dragRef.current;
             if (drag) {
               const dx = event.clientX - drag.x;
@@ -393,9 +443,12 @@ export function GraphView({
             setHover(node?.id ?? null);
           }}
           onPointerUp={(event) => {
+            const wasPinching = pinchRef.current !== null;
+            pointersRef.current.delete(event.pointerId);
+            if (pointersRef.current.size < 2) pinchRef.current = null;
             const drag = dragRef.current;
             dragRef.current = null;
-            if (!drag || drag.moved) return;
+            if (!drag || drag.moved || wasPinching) return;
             const node = nodeAt(event.clientX, event.clientY);
             if (node) {
               setSelected(node.id);
@@ -405,6 +458,8 @@ export function GraphView({
             }
           }}
           onPointerLeave={() => {
+            pointersRef.current.clear();
+            pinchRef.current = null;
             dragRef.current = null;
             setHover(null);
           }}
@@ -424,16 +479,16 @@ export function GraphView({
 
         <div className="absolute bottom-2.5 right-2.5 flex flex-col gap-1">
           {[
-            { label: "+", action: () => setView((v) => ({ ...v, k: Math.min(4, v.k * 1.2) })), icon: <Plus className="size-3.5" /> },
-            { label: "−", action: () => setView((v) => ({ ...v, k: Math.max(0.3, v.k / 1.2) })), icon: <Minus className="size-3.5" /> },
-            { label: "reset", action: () => setView({ k: 1, x: 0, y: 0 }), icon: <Maximize2 className="size-3.5" /> },
+            { label: labels.zoomIn, action: () => setView((v) => ({ ...v, k: Math.min(4, v.k * 1.2) })), icon: <Plus className="size-4" /> },
+            { label: labels.zoomOut, action: () => setView((v) => ({ ...v, k: Math.max(0.3, v.k / 1.2) })), icon: <Minus className="size-4" /> },
+            { label: labels.reset, action: () => setView({ k: 1, x: 0, y: 0 }), icon: <Maximize2 className="size-4" /> },
           ].map((button) => (
             <button
               key={button.label}
               type="button"
               aria-label={button.label}
               onClick={button.action}
-              className="stitch-btn h-7 w-7 hover:opacity-80"
+              className="stitch-btn h-11 w-11 hover:opacity-80"
               style={{ backgroundColor: "var(--surface-2)" }}
             >
               {button.icon}
@@ -457,9 +512,19 @@ export function GraphView({
             {labels.loading}
           </p>
         )}
+        {/* A canvas is opaque to a screen reader: the same notes as a plain, focusable list. */}
+        <ul className="sr-only" aria-label={labels.nodesList}>
+          {nodes.map((node) => (
+            <li key={node.id}>
+              <button type="button" onClick={() => onOpenNote(node.id)}>
+                {node.title} — {node.folder || "—"} · v{node.version}
+              </button>
+            </li>
+          ))}
+        </ul>
       </div>
 
-      <div className="flex w-full flex-col gap-1 text-[11px]" style={{ color: "var(--muted)" }}>
+      <div className="flex w-full flex-col gap-1 text-[12px]" style={{ color: "var(--muted)" }}>
         <span className="flex flex-wrap items-center justify-between gap-2">
           <span className="flex flex-wrap items-center gap-3">
             <span className="flex items-center gap-1.5">

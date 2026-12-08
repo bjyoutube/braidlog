@@ -215,6 +215,8 @@ const TOKEN_ROLES = new Set(["read", "write", "admin"]);
 const MAX_COMMENT_BYTES = 393_216;
 /** One note may carry at most 40 tags — the same ceiling on ingest, import and edits (Manus #1). */
 const MAX_TAGS = 40;
+/** A single tag may be at most 200 characters (API and UI both refuse longer ones). */
+const MAX_TAG_LEN = 200;
 
 function randomHex(bytes: number): string {
   const buf = new Uint8Array(bytes);
@@ -580,7 +582,14 @@ function parseExplicitTags(raw: unknown): { ok: true; tags?: string[] } | { ok: 
   if (raw === undefined) return { ok: true };
   if (!Array.isArray(raw) || !raw.every((t) => typeof t === "string")) return { ok: false, code: "invalid_tags" };
   const tags = [...new Set((raw as string[]).map((t) => t.trim()).filter(Boolean))];
+  // A 10 KB "tag" is a payload, not a label: refuse it instead of storing it.
+  if (tags.some((tag) => tag.length > MAX_TAG_LEN)) return { ok: false, code: "tag_too_long" };
   return { ok: true, tags };
+}
+
+/** The same 200-character ceiling for tags the body itself contributes as hashtags. */
+function tagsTooLong(tags: string[]): boolean {
+  return tags.some((tag) => tag.length > MAX_TAG_LEN);
 }
 
 /**
@@ -1883,13 +1892,22 @@ export function createSupernoteApp(deps: AppDeps) {
           if (Number.isFinite(parsed)) createdAt = new Date(parsed).toISOString();
         }
       }
-      const comment = { id: crypto.randomUUID(), content, author, created_at: createdAt };
+      const humans = await actorSet();
+      const comment = {
+        id: crypto.randomUUID(),
+        content,
+        author,
+        actor_kind: classifyActor(author, humans),
+        created_at: createdAt,
+      };
       await deps.storage.execute(
         "INSERT INTO comments (id, memo_id, content, author, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
         [comment.id, id, content, comment.author, comment.created_at, comment.created_at],
       );
       await emitChange(c, "comment.created", { id, version: null }, comment.author, { comment_id: comment.id });
-      return c.json({ ok: true, id, comment }, 201);
+      // The response now carries the author's kind, so the client paints 👤/🤖 on the comment it
+      // just posted without re-reading the whole discussion to learn it.
+      return c.json({ ok: true, id, comment, actor_kind: comment.actor_kind }, 201);
     });
 
     // 2e.2 Public share links — the note body and nothing else, for whoever holds the token.
@@ -2180,6 +2198,7 @@ export function createSupernoteApp(deps: AppDeps) {
       const summaryL0 = extractSummaryL0(cleanContent);
       const headings = extractHeadingsL1(cleanContent);
       const tags = [...new Set([...explicitTags, ...extractTags(cleanContent)])];
+      if (tagsTooLong(tags)) return c.text(errText("tag_too_long", 400).body, 400);
       if (tags.length > MAX_TAGS) {
         return c.text(errText("too_many_tags", 400).body, 400);
       }
@@ -2353,9 +2372,11 @@ export function createSupernoteApp(deps: AppDeps) {
                     FROM memos_fts f
                     JOIN memos m ON m.id = f.memo_id
                     WHERE memos_fts MATCH ? AND ${scopeWhere}
-                    ORDER BY m.pinned DESC, bm25(memos_fts)
+                    ORDER BY m.pinned DESC,
+                             (CASE WHEN lower(m.title) = lower(?) THEN 1 ELSE 0 END) DESC,
+                             bm25(memos_fts)
                     LIMIT ? OFFSET ?`,
-              params: [ftsExpr, ...filterParams, limit, pageOffset],
+              params: [ftsExpr, ...filterParams, q.trim(), limit, pageOffset],
             },
           ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
           const ftsTotal = countRows[0]?.cnt ?? 0;
@@ -2380,8 +2401,11 @@ export function createSupernoteApp(deps: AppDeps) {
           {
             sql: `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
                   FROM memos m WHERE ${scopeWhere} AND ${where}
-                  ORDER BY m.pinned DESC, m.updated_at DESC LIMIT ? OFFSET ?`,
-            params: [...filterParams, ...params, limit, pageOffset],
+                  ORDER BY m.pinned DESC,
+                           (CASE WHEN lower(m.title) = lower(?) THEN 1 ELSE 0 END) DESC,
+                           m.updated_at DESC
+                  LIMIT ? OFFSET ?`,
+            params: [...filterParams, ...params, q.trim(), limit, pageOffset],
           },
         ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
         items = listRows;
@@ -2732,7 +2756,16 @@ export function createSupernoteApp(deps: AppDeps) {
       const auth = c.get("auth");
       const id = c.req.param("id");
       const row = await deps.storage.first<MemoRow>("SELECT * FROM memos WHERE id = ? AND status != 'trashed'", [id]);
-      if (!row) return c.text(errText("page_not_found", 404).body, 404);
+      if (!row) {
+        // A normal save must never quietly pull a trashed note back out of the trash: say which
+        // state the note is in so the UI can offer "restore first" instead of a bare 404.
+        const trashed = await deps.storage.first<{ version: number }>(
+          "SELECT version FROM memos WHERE id = ? AND status = 'trashed'",
+          [id],
+        );
+        if (trashed) return c.text(errText("page_trashed", 409).body, 409);
+        return c.text(errText("page_not_found", 404).body, 404);
+      }
 
       const body = await readJsonBody(c, MAX_INGEST_BYTES);
       if (body.tooLarge) return c.text("ERR|payload_too_large", 413);
@@ -2770,6 +2803,7 @@ export function createSupernoteApp(deps: AppDeps) {
           : computeTags(row.tags_json, row.content, nextContent);
       // #1/#2: one note takes at most 40 tags, the same ceiling as ingest and import.
       if (nextTags.length > MAX_TAGS) return c.text(errText("too_many_tags", 400).body, 400);
+      if (tagsTooLong(nextTags)) return c.text(errText("tag_too_long", 400).body, 400);
       const nextHash = await resolveIngestHash(id, nextContent);
       const nextFolder = meta.folder ?? (row.folder ?? "");
       const nextPinned = meta.pinned === undefined ? Number(row.pinned ?? 0) : meta.pinned ? 1 : 0;
@@ -2934,6 +2968,7 @@ export function createSupernoteApp(deps: AppDeps) {
         // An explicit list replaces the caller-chosen tags while the body's hashtags always count.
         tags = mergeTags(explicitTags.tags, row.content);
         if (tags.length > MAX_TAGS) return c.text(errText("too_many_tags", 400).body, 400);
+        if (tagsTooLong(tags)) return c.text(errText("tag_too_long", 400).body, 400);
       }
       // R1 + #14 + #15: organising a note is a real change, so it bumps the version. An editor
       // holding the old version then gets a clean 409 (folder/pin/status conflict) instead of
@@ -3073,18 +3108,26 @@ export function createSupernoteApp(deps: AppDeps) {
       if (!row) return c.text(errText("page_not_found", 404).body, 404);
 
       const now = new Date().toISOString();
-      await deps.storage.batch([
+      const nextVersion = row.version + 1;
+      // A delete is a write: it bumps `version` under the same optimistic guard as an edit, so an
+      // editor holding the old version gets a 409 instead of saving into a note that moved to the
+      // trash behind their back.
+      const delRes = await deps.storage.batch([
         {
-          sql: "INSERT INTO memo_snapshots (id, memo_id, version, content, reason, actor, created_at) VALUES (?, ?, ?, ?, 'delete', ?, ?)",
-          params: [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now],
+          sql: "UPDATE memos SET status = 'trashed', deleted_at = ?, last_actor = ?, updated_at = ?, version = ? WHERE id = ? AND version = ? AND status != 'trashed'",
+          params: [now, auth.agentId, now, nextVersion, id, row.version],
         },
         {
-          sql: "UPDATE memos SET status = 'trashed', deleted_at = ?, last_actor = ?, updated_at = ? WHERE id = ?",
-          params: [now, auth.agentId, now, id],
+          sql: `INSERT INTO memo_snapshots (id, memo_id, version, content, reason, actor, created_at)
+                SELECT ?, ?, ?, ?, 'delete', ?, ?
+                WHERE EXISTS (SELECT 1 FROM memos WHERE id = ? AND version = ? AND status = 'trashed')
+                  AND NOT EXISTS (SELECT 1 FROM memo_snapshots WHERE memo_id = ? AND version = ?)`,
+          params: [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now, id, nextVersion, id, row.version],
         },
       ]);
-      await emitChange(c, "note.deleted", { id, title: row.title, version: row.version }, auth.agentId, { soft: true });
-      return c.json({ ok: true, id, status: "trashed" });
+      if (batchChanges(delRes[0]) !== 1) return c.text(errText("version_conflict", 409).body, 409);
+      await emitChange(c, "note.deleted", { id, title: row.title, version: nextVersion }, auth.agentId, { soft: true });
+      return c.json({ ok: true, id, status: "trashed", version: nextVersion, deleted_at: now });
     });
 
     app.post(`${prefix}/pages/:id/restore`, async (c) => {
@@ -3096,14 +3139,18 @@ export function createSupernoteApp(deps: AppDeps) {
       if (!row) return c.text(errText("trashed_page_not_found", 404).body, 404);
 
       const now = new Date().toISOString();
-      await deps.storage.execute(
-        "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ? WHERE id = ?",
-        [auth.agentId, now, id],
+      const nextVersion = row.version + 1;
+      // Restoring is a write too: another device that restored (or purged) the same note first
+      // wins, and this call reports a conflict rather than double-writing the state.
+      const restored = await deps.storage.execute(
+        "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ?, version = ? WHERE id = ? AND version = ? AND status = 'trashed'",
+        [auth.agentId, now, nextVersion, id, row.version],
       );
+      if (restored.changes !== 1) return c.text(errText("version_conflict", 409).body, 409);
       await safeSyncWikilinkEdges(id, row.content);
       await syncInboundWikilinks(row.title, id).catch(() => 0);
-      await emitChange(c, "note.restored", { id, title: row.title, version: row.version }, auth.agentId, { via: "restore" });
-      return c.json({ ok: true, id, status: "normal" });
+      await emitChange(c, "note.restored", { id, title: row.title, version: nextVersion }, auth.agentId, { via: "restore" });
+      return c.json({ ok: true, id, status: "normal", version: nextVersion, updated_at: now });
     });
 
     // 8. Reindex (skip snapshot when unchanged)
@@ -3639,6 +3686,7 @@ export function createSupernoteApp(deps: AppDeps) {
         if (tags.length > MAX_TAGS) {
           return c.text(errText("too_many_tags", 400).body, 400);
         }
+        if (tagsTooLong(tags)) return c.text(errText("tag_too_long", 400).body, 400);
         const comments = rawComments
           .filter((cm) => cm && typeof cm.content === "string" && cm.content.trim())
           .map((cm) => ({

@@ -116,6 +116,13 @@ export function agentOnboardingPrompt(origin: string, token: string): string {
   ].join("\n");
 }
 
+/** A card summary is reading text, not source: `[[Note]]` shows as `Note`, not brackets. */
+export function stripWikiMarks(text: string): string {
+  return String(text ?? "").replace(/\[\[([^\]|]+?)(?:\|([^\]]+))?\]\]/g, (_m, title: string, alias?: string) =>
+    (alias ?? title).trim(),
+  );
+}
+
 export function tagsOf(item: MemoSummary): string[] {
   try {
     const parsed = JSON.parse(item.tags_json) as unknown;

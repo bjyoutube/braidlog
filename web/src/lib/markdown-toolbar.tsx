@@ -35,7 +35,7 @@ export function MarkdownToolbar({
     const fileBlocked = demoMode || !blobEnabled;
     const fileTitle = demoMode ? t("attach.disabledDemo") : !blobEnabled ? t("attach.unavailable") : t("editor.file");
     const btn =
-      "stitch-btn h-8 w-8 min-w-0 justify-center p-0 hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent";
+      "stitch-btn h-11 w-11 min-w-0 justify-center p-0 hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent";
     return (
       <div
         role="toolbar"
@@ -49,7 +49,7 @@ export function MarkdownToolbar({
           onClick={() => onAction("heading")}
           className={btn}
         >
-          <Hash className="size-3.5" />
+          <Hash className="size-4" />
         </button>
         <button
           type="button"
@@ -59,7 +59,7 @@ export function MarkdownToolbar({
           onClick={onPickFile}
           className={btn}
         >
-          <ImagePlus className="size-3.5" />
+          <ImagePlus className="size-4" />
         </button>
         <button
           type="button"
@@ -68,7 +68,7 @@ export function MarkdownToolbar({
           onClick={() => onAction("bold")}
           className={btn}
         >
-          <Bold className="size-3.5" />
+          <Bold className="size-4" />
         </button>
         <button
           type="button"
@@ -77,7 +77,7 @@ export function MarkdownToolbar({
           onClick={() => onAction("bullet")}
           className={btn}
         >
-          <List className="size-3.5" />
+          <List className="size-4" />
         </button>
         <button
           type="button"
@@ -86,7 +86,7 @@ export function MarkdownToolbar({
           onClick={() => onAction("numbered")}
           className={btn}
         >
-          <ListOrdered className="size-3.5" />
+          <ListOrdered className="size-4" />
         </button>
         <button
           type="button"
@@ -95,7 +95,7 @@ export function MarkdownToolbar({
           onClick={() => onAction("check")}
           className={btn}
         >
-          <ListChecks className="size-3.5" />
+          <ListChecks className="size-4" />
         </button>
         <button
           type="button"
@@ -104,7 +104,7 @@ export function MarkdownToolbar({
           onClick={() => onAction("stamp")}
           className={btn}
         >
-          <Clock className="size-3.5" />
+          <Clock className="size-4" />
         </button>
         <button
           type="button"
@@ -114,7 +114,7 @@ export function MarkdownToolbar({
           onClick={onToggleFull}
           className={btn}
         >
-          {full ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+          {full ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
         </button>
       </div>
     );

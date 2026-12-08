@@ -413,7 +413,7 @@ export function MarkdownView({
                             color: "var(--bg)",
                           }}
                         >
-                          {done && <span className="text-[10px] font-bold leading-none">✓</span>}
+                          {done && <span className="text-[12px] font-bold leading-none">✓</span>}
                         </button>
                         <span
                           className={`min-w-0 ${done ? "line-through opacity-60" : ""}`}

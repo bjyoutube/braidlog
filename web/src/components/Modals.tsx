@@ -38,6 +38,8 @@ export interface ModalsProps {
   setShareOpen: Dispatch<SetStateAction<boolean>>;
   shareBusy: boolean;
   shareInfo: { shared: boolean; token?: string; path?: string } | null;
+  shareState: "loading" | "ready" | "error";
+  retryShare: () => void;
   shareUrl: string;
   setShareEnabled: (enabled: boolean) => void;
   copyText: (text: string) => Promise<boolean>;
@@ -72,7 +74,10 @@ export interface ModalsProps {
   inviteMsg: { kind: "ok" | "err"; text: string } | null;
   setInviteMsg: Dispatch<SetStateAction<{ kind: "ok" | "err"; text: string } | null>>;
   inviteOutput: string;
+  setInviteOutput: Dispatch<SetStateAction<string>>;
+  setInviteShare: Dispatch<SetStateAction<{ url: string; text: string } | null>>;
   inviteKind: "human" | "agent";
+  setInviteKind: Dispatch<SetStateAction<"human" | "agent">>;
   inviteShare: { url: string; text: string } | null;
   shareInvite: () => void;
   myRole: Role | null;
@@ -110,6 +115,9 @@ export interface ModalsProps {
 
   toast: string;
   toastRef: RefObject<HTMLDivElement>;
+  toastAction: { label: string; run: () => void } | null;
+  dismissToast: () => void;
+  statsError: "forbidden" | "error" | null;
 
   statsOpen: boolean;
   setStatsOpen: Dispatch<SetStateAction<boolean>>;
@@ -131,6 +139,8 @@ export function Modals({
   setShareOpen,
   shareBusy,
   shareInfo,
+  shareState,
+  retryShare,
   shareUrl,
   setShareEnabled,
   copyText,
@@ -163,7 +173,10 @@ export function Modals({
   inviteMsg,
   setInviteMsg,
   inviteOutput,
+  setInviteOutput,
+  setInviteShare,
   inviteKind,
+  setInviteKind,
   inviteShare,
   shareInvite,
   myRole,
@@ -197,6 +210,9 @@ export function Modals({
   handleImportFiles,
   toast,
   toastRef,
+  toastAction,
+  dismissToast,
+  statsError,
   statsOpen,
   setStatsOpen,
   statsRows,
@@ -205,6 +221,8 @@ export function Modals({
   // The import dialog keeps what was picked until the person presses the button — a browser file
   // picker that posted on `change` gave no chance to see (or drop) what was about to be imported.
   const [importFiles, setImportFiles] = useState<File[]>([]);
+  // A clipboard call that the browser refused must not read as "copied!".
+  const [shareCopyFailed, setShareCopyFailed] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
   const [importDropHot, setImportDropHot] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -259,24 +277,34 @@ export function Modals({
       {deleteOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" data-fade>
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sn2-delete-title"
             className="w-full max-w-xs rounded-2xl border p-5 shadow-xl"
             data-pop
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+            onClick={(e) => e.stopPropagation()}
           >
-            <p className="mb-4 text-sm font-medium">{t("note.deleteConfirm")}</p>
+            <p id="sn2-delete-title" className="mb-4 text-sm font-medium">{t("note.deleteConfirm")}</p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setDeleteOpen(false)}
-                className="rounded-lg px-3 py-1.5 text-xs"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setDeleteOpen(false);
+                }}
+                className="h-11 rounded-lg px-3 text-xs"
                 style={{ backgroundColor: "var(--surface-2)" }}
               >
                 {t("note.cancel")}
               </button>
               <button
                 type="button"
-                onClick={handleDelete}
-                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleDelete();
+                }}
+                className="h-11 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white"
               >
                 {t("note.delete")}
               </button>
@@ -304,7 +332,7 @@ export function Modals({
               <div className="truncate text-sm font-bold">[[{wikiPreview.title}]]</div>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setWikiPreview(null)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
@@ -341,18 +369,30 @@ export function Modals({
               </h3>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setShareOpen(false)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
             </div>
-            <p className="mb-3 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+            <p className="mb-3 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
               {t("share.hint")}
             </p>
-            {shareBusy && !shareInfo ? (
+            {shareState === "loading" ? (
               <p className="text-xs" style={{ color: "var(--muted)" }}>{t("common.loadingMore")}</p>
+            ) : shareState === "error" ? (
+              <div className="flex flex-col items-start gap-2 rounded-xl border px-3 py-3" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }} role="alert">
+                <p className="m-0 text-xs" style={{ color: "var(--error-text)" }}>{t("share.error")}</p>
+                <button
+                  type="button"
+                  onClick={() => retryShare()}
+                  className="stitch-btn h-9 px-3 text-xs"
+                  style={{ backgroundColor: "var(--bg)", color: "var(--text)" }}
+                >
+                  {t("common.retry")}
+                </button>
+              </div>
             ) : (
               <>
                 <div
@@ -366,7 +406,7 @@ export function Modals({
                     aria-pressed={!shareInfo?.shared}
                     disabled={shareBusy}
                     onClick={() => void setShareEnabled(false)}
-                    className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-[11px] font-medium leading-tight disabled:opacity-50 ${
+                    className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-[12px] font-medium leading-tight disabled:opacity-50 ${
                       !shareInfo?.shared ? "stitch-accent-soft" : "hover:bg-white/5"
                     }`}
                   >
@@ -377,7 +417,7 @@ export function Modals({
                     aria-pressed={Boolean(shareInfo?.shared)}
                     disabled={shareBusy}
                     onClick={() => void setShareEnabled(true)}
-                    className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-[11px] font-medium leading-tight disabled:opacity-50 ${
+                    className={`flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-[12px] font-medium leading-tight disabled:opacity-50 ${
                       shareInfo?.shared ? "stitch-accent-soft" : "hover:bg-white/5"
                     }`}
                   >
@@ -387,7 +427,7 @@ export function Modals({
 
                 {shareInfo?.shared && shareUrl ? (
                   <div>
-                    <label className="mb-1 block text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+                    <label className="mb-1 block text-[12px] font-semibold" style={{ color: "var(--muted)" }}>
                       {t("share.linkLabel")}
                     </label>
                     <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
@@ -396,7 +436,7 @@ export function Modals({
                         value={shareUrl}
                         aria-label={t("share.linkLabel")}
                         onFocus={(e) => e.currentTarget.select()}
-                        className="h-9 min-w-0 flex-1 rounded-lg border px-2 text-[11px] outline-none"
+                        className="h-9 min-w-0 flex-1 rounded-lg border px-2 text-[12px] outline-none"
                         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)", color: "var(--text)" }}
                       />
                       <button
@@ -404,7 +444,8 @@ export function Modals({
                         onClick={async () => {
                           const ok = await copyText(shareUrl);
                           setShareCopied(ok);
-                          window.setTimeout(() => setShareCopied(false), 1500);
+                          setShareCopyFailed(!ok);
+                          if (ok) window.setTimeout(() => setShareCopied(false), 1500);
                         }}
                         className="stitch-btn h-9 shrink-0 px-3 text-xs text-white"
                         style={{ backgroundColor: "var(--accent)" }}
@@ -412,12 +453,17 @@ export function Modals({
                         {shareCopied ? t("note.copied") : t("share.copy")}
                       </button>
                     </div>
-                    <p className="mt-2 text-[10.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                    {shareCopyFailed && (
+                      <p role="alert" className="mt-1 text-[12px]" style={{ color: "var(--error-text)" }}>
+                        {t("note.copyFailed")}
+                      </p>
+                    )}
+                    <p className="mt-2 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
                       {t("share.publicNote")}
                     </p>
                   </div>
                 ) : (
-                  <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                  <p className="text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
                     {t("share.offHint")}
                   </p>
                 )}
@@ -448,7 +494,7 @@ export function Modals({
               <h3 className="text-sm font-bold">{t("pw.title")}</h3>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setPwOpen(false)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
@@ -461,7 +507,7 @@ export function Modals({
               ["pw.confirm", pwConfirm, setPwConfirm, "new-password"],
             ] as const).map(([label, value, setter, autocomplete]) => (
               <div key={label} className="mb-2.5">
-                <label className="mb-1 block text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+                <label className="mb-1 block text-[12px] font-semibold" style={{ color: "var(--muted)" }}>
                   {t(label)}
                 </label>
                 <input
@@ -477,8 +523,8 @@ export function Modals({
             {pwMsg && (
               <p
                 role="alert"
-                className="mt-1 text-[11.5px] leading-relaxed"
-                style={{ color: pwMsg.kind === "ok" ? "#34d399" : "#f87171" }}
+                className="mt-1 text-[12px] leading-relaxed"
+                style={{ color: pwMsg.kind === "ok" ? "var(--success-text)" : "var(--error-text)" }}
               >
                 {pwMsg.text}
               </p>
@@ -525,14 +571,14 @@ export function Modals({
               <h3 className="text-sm font-bold">{t("invite.title")}</h3>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setInviteOpen(false)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
             </div>
-            <p className="mb-3 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+            <p className="mb-3 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
               {t("invite.secureNote")}
             </p>
 
@@ -559,12 +605,36 @@ export function Modals({
             ) : (
               <>
                 <div
-                  className="mb-3 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
-                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)", color: "var(--muted)" }}
+                  role="group"
+                  aria-label={t("invite.kindLabel")}
+                  className="mb-3 grid grid-cols-2 gap-1 rounded-xl border p-1"
+                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
                 >
-                  <Sparkles className="size-3.5" />
-                  {t("invite.agent")}
+                  {([
+                    ["human", "👤", t("invite.kindHuman")],
+                    ["agent", "🤖", t("invite.kindAgent")],
+                  ] as const).map(([kind, icon, label]) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      aria-pressed={inviteKind === kind}
+                      onClick={() => {
+                        setInviteKind(kind);
+                        setInviteMsg(null);
+                        setInviteOutput("");
+                        setInviteShare(null);
+                      }}
+                      className={`stitch-btn h-11 justify-center gap-1 px-1 text-[12px] ${
+                        inviteKind === kind ? "stitch-accent-soft" : ""
+                      }`}
+                    >
+                      <span aria-hidden="true">{icon}</span> {label}
+                    </button>
+                  ))}
                 </div>
+                {inviteKind === "human" && (
+                  <p className="mb-2 text-[12px]" style={{ color: "var(--muted)" }}>{t("invite.humanHint")}</p>
+                )}
                 <label className="mb-1 block text-xs font-semibold" style={{ color: "var(--muted)" }}>
                   {t("invite.nameLabel")}
                 </label>
@@ -608,7 +678,7 @@ export function Modals({
                   <option value={90}>{t("invite.expiry90")}</option>
                   <option value={365}>{t("invite.expiry365")}</option>
                 </select>
-                <p className="mt-1 text-[10.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
                   {t("invite.expiryHint")}
                 </p>
                 <button
@@ -627,7 +697,7 @@ export function Modals({
               <p
                 role="status"
                 className="mt-3 text-xs leading-relaxed"
-                style={{ color: inviteMsg.kind === "ok" ? "#34d399" : "#f87171" }}
+                style={{ color: inviteMsg.kind === "ok" ? "var(--success-text)" : "var(--error-text)" }}
               >
                 {inviteMsg.text}
               </p>
@@ -641,7 +711,7 @@ export function Modals({
                   value={inviteOutput}
                   onFocus={(e) => e.currentTarget.select()}
                   aria-label={t("invite.create")}
-                  className="w-full resize-none rounded-lg border p-2 font-mono text-[11px] leading-relaxed"
+                  className="w-full resize-none rounded-lg border p-2 font-mono text-[12px] leading-relaxed"
                   style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                 />
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -691,7 +761,7 @@ export function Modals({
                     <button
                       type="button"
                       onClick={() => void loadTokens()}
-                      className="stitch-btn h-7 px-2.5 text-[11px]"
+                      className="stitch-btn h-7 px-2.5 text-[12px]"
                       style={{ backgroundColor: "var(--bg)" }}
                     >
                       {t("common.retry")}
@@ -711,8 +781,8 @@ export function Modals({
                       style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                     >
                       <span className="flex min-w-0 flex-1 flex-col leading-tight">
-                        <span className="truncate text-xs">🤖 {tk.agent_id}</span>
-                        <span className="truncate text-[10px]" style={{ color: tk.expired ? "#f87171" : "var(--muted)" }}>
+                        <span className="truncate text-xs">{/^(human|user|owner)[-_:. ]/i.test(tk.agent_id) ? "👤" : "🤖"} {tk.agent_id}</span>
+                        <span className="truncate text-[12px]" style={{ color: tk.expired ? "var(--error-text)" : "var(--muted)" }}>
                           {tk.expires_at
                             ? `${tk.expired ? t("invite.expired") : t("invite.expiresAt")} ${new Date(tk.expires_at).toLocaleDateString(
                                 locale === "ko" ? "ko-KR" : locale === "ja" ? "ja-JP" : locale === "zh" ? "zh-CN" : locale === "es" ? "es-ES" : "en-US",
@@ -725,7 +795,7 @@ export function Modals({
                         value={tk.role}
                         onChange={(e) => void changeTokenRole(tk.id, e.target.value as Role)}
                         aria-label={`${tk.agent_id} · ${t("invite.roleLabel")}`}
-                        className="h-7 shrink-0 rounded-md border px-1 text-[11px] outline-none"
+                        className="h-7 shrink-0 rounded-md border px-1 text-[12px] outline-none"
                         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                       >
                         <option value="read">{roleLabelOf("read")}</option>
@@ -737,7 +807,7 @@ export function Modals({
                         onClick={() => void revokeToken(tk)}
                         aria-label={`${t("invite.revoke")} ${tk.agent_id}`}
                         title={t("invite.revoke")}
-                        className="stitch-btn h-7 w-7 shrink-0 justify-center p-0 text-red-500"
+                        className="stitch-btn h-7 w-7 shrink-0 justify-center p-0 text-[var(--error-text)]"
                         style={{ backgroundColor: "var(--bg)" }}
                       >
                         <Trash2 className="size-3.5" />
@@ -770,7 +840,7 @@ export function Modals({
               <h3 className="text-sm font-bold">{t("trash.title")}</h3>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setTrashOpen(false)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
@@ -795,7 +865,7 @@ export function Modals({
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 >
                   <span className="truncate text-[13px] font-semibold">{row.title}</span>
-                  <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
+                  <span className="truncate text-[12px]" style={{ color: "var(--muted)" }}>
                     🤖 {row.last_actor} · {formatStamp(row.updated_at, locale)}
                   </span>                  <div className="flex justify-end gap-1.5">
                     <button
@@ -813,7 +883,7 @@ export function Modals({
                         disabled={trashBusy}
                         onClick={() => void purgeTrashed(row.id)}
                         title={t("trash.purgeConfirm")}
-                        className="stitch-btn h-8 gap-1.5 px-2.5 text-xs text-red-500 disabled:opacity-45"
+                        className="stitch-btn h-8 gap-1.5 px-2.5 text-xs text-[var(--error-text)] disabled:opacity-45"
                         style={{ backgroundColor: "var(--bg)" }}
                       >
                         <Trash2 className="size-3.5" /> {t("trash.purge")}
@@ -824,7 +894,7 @@ export function Modals({
               ))}
             </div>
             {myRole !== "admin" && trashRows.length > 0 && (
-              <p className="mt-2 text-[11px]" style={{ color: "var(--muted)" }}>
+              <p className="mt-2 text-[12px]" style={{ color: "var(--muted)" }}>
                 {t("trash.adminOnly")}
               </p>
             )}
@@ -858,7 +928,7 @@ export function Modals({
               </h3>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setHistoryOpen(false)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
@@ -891,7 +961,7 @@ export function Modals({
                   <span className="min-w-0 flex-1 truncate" style={{ color: "var(--muted)" }}>
                     {row.reason} · {actorKind(row.actor, row.actor_kind) === "agent" ? "🤖" : "👤"} {row.actor}
                   </span>
-                  <time className="shrink-0 text-[11px]" style={{ color: "var(--muted)" }} dateTime={row.created_at}>
+                  <time className="shrink-0 text-[12px]" style={{ color: "var(--muted)" }} dateTime={row.created_at}>
                     {formatStamp(row.created_at, locale)}
                   </time>
                 </button>
@@ -900,7 +970,7 @@ export function Modals({
             {historyPreview && (
               <div className="mt-3">
                 <div className="mb-1 flex items-center justify-between gap-2">
-                  <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                  <span className="text-[12px]" style={{ color: "var(--muted)" }}>
                     {t("history.preview")} · v{historyPreview.version} → v{historyCurrent ?? "?"}
                   </span>
                   {historyPreview.content != null && (
@@ -908,7 +978,7 @@ export function Modals({
                       type="button"
                       aria-pressed={historyDiff}
                       onClick={() => setHistoryDiff((v) => !v)}
-                      className={`stitch-btn h-7 px-2 text-[11px] ${historyDiff ? "stitch-accent-soft" : ""}`}
+                      className={`stitch-btn h-7 px-2 text-[12px] ${historyDiff ? "stitch-accent-soft" : ""}`}
                       style={{ backgroundColor: historyDiff ? undefined : "var(--surface-2)" }}
                     >
                       {t("history.diff")}
@@ -924,7 +994,7 @@ export function Modals({
                       {t("history.redacted")}
                     </p>
                   ) : historyDiff ? (
-                    <div className="font-mono text-[11px] leading-relaxed">
+                    <div className="font-mono text-[12px] leading-relaxed">
                       {lineDiff(historyPreview.content, detail?.content_md ?? "").map((row, idx) => (
                         <div
                           key={idx}
@@ -937,7 +1007,7 @@ export function Modals({
                                   ? "rgba(248, 113, 113, 0.14)"
                                   : undefined,
                             color:
-                              row.type === "add" ? "#34d399" : row.type === "del" ? "#f87171" : "var(--muted)",
+                              row.type === "add" ? "var(--success-text)" : row.type === "del" ? "var(--error-text)" : "var(--muted)",
                           }}
                         >
                           {`${row.type === "add" ? "+ " : row.type === "del" ? "- " : "  "}${row.text}`}
@@ -955,7 +1025,7 @@ export function Modals({
                 </div>
                 <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
                   {demoMode && (
-                    <p className="m-0 mr-auto text-[11px]" style={{ color: "var(--muted)" }}>
+                    <p className="m-0 mr-auto text-[12px]" style={{ color: "var(--muted)" }}>
                       {t("note.editDemoNote")}
                     </p>
                   )}
@@ -994,14 +1064,14 @@ export function Modals({
               <h3 className="text-sm font-bold">{t("import.title")}</h3>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setImportOpen(false)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
                 <X className="size-4" />
               </button>
             </div>
-            <p className="mb-2 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+            <p className="mb-2 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
               {t("import.hint")}
             </p>
             <div
@@ -1041,12 +1111,12 @@ export function Modals({
               >
                 {t("import.pick")}
               </button>
-              <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+              <span className="text-[12px]" style={{ color: "var(--muted)" }}>
                 {importFiles.length > 0 ? t("import.chosen").replace("{n}", String(importFiles.length)) : t("import.none")}
               </span>
             </div>
             {importFiles.length > 0 && (
-              <ul className="mt-2 flex max-h-28 flex-col gap-1 overflow-y-auto text-[11px]">
+              <ul className="mt-2 flex max-h-28 flex-col gap-1 overflow-y-auto text-[12px]">
                 {importFiles.slice(0, 20).map((file) => (
                   <li key={`${file.name}-${file.size}`} className="flex items-center justify-between gap-2">
                     <span className="min-w-0 truncate">{file.name}</span>
@@ -1089,14 +1159,28 @@ export function Modals({
 
       {/* Toast */}
       {toast && (
-        <div className="pointer-events-none fixed bottom-4 left-1/2 z-[60] w-max max-w-[92vw] -translate-x-1/2">
+        <div className="sn2-safe-bottom pointer-events-none fixed bottom-4 left-1/2 z-[60] w-max max-w-[92vw] -translate-x-1/2">
           <div
             ref={toastRef}
             role="status"
-            className="w-max max-w-[92vw] truncate rounded-full border px-4 py-2 text-xs shadow-lg"
+            className="flex w-max max-w-[92vw] items-center rounded-full border px-4 py-2 text-xs shadow-lg"
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
           >
-            {toast}
+            <span className="align-middle">{toast}</span>
+            {toastAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  const run = toastAction.run;
+                  dismissToast();
+                  run();
+                }}
+                className="ml-2 align-middle rounded-full px-2.5 py-1 text-xs font-semibold"
+                style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" }}
+              >
+                {toastAction.label}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1120,7 +1204,7 @@ export function Modals({
               <h3 className="text-sm font-bold">{t("stats.title")}</h3>
               <button
                 type="button"
-                aria-label="Close"
+                aria-label={t("common.close")}
                 onClick={() => setStatsOpen(false)}
                 className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
               >
@@ -1128,6 +1212,11 @@ export function Modals({
               </button>
             </div>
             <div className="flex flex-col gap-2 text-xs">
+              {statsError && (
+                <div className="rounded-lg p-3" role="alert" style={{ backgroundColor: "var(--surface-2)", color: "var(--error-text)" }}>
+                  {statsError === "forbidden" ? t("stats.forbidden") : t("error.loadFailed")}
+                </div>
+              )}
               {statsRows.map((r) => (
                 <div
                   key={r.agent_id}

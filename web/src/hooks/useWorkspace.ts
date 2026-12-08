@@ -13,7 +13,8 @@ import { createTranslator, type Locale } from "../i18n";
 import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection, type EditorKind } from "../lib/editor";
 import { compressImage, formatBytes } from "../lib/image-compress";
 import { animateDetailIn, animateFade, animateIn } from "../lib/motion";
-import { agentOnboardingPrompt, blobToDataUrl, headingsOf, previewSummary, readInviteToken, tagsOf } from "../lib/note-utils";
+import { actorKind } from "../lib/actor";
+import { agentOnboardingPrompt, blobToDataUrl, headingsOf, previewSummary, readInviteToken, stripWikiMarks, tagsOf } from "../lib/note-utils";
 import { useNoteCache } from "./useNoteCache";
 import { listCacheKey, useListCache } from "./useListCache";
 import type {
@@ -81,8 +82,14 @@ export function useWorkspace() {
   const [shareOpen, setShareOpen] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [shareInfo, setShareInfo] = useState<{ shared: boolean; token?: string; path?: string } | null>(null);
+  // A failed share-status read is its own state: treating it as `shared: false` told the reader
+  // their note was private when the server had simply not answered.
+  const [shareState, setShareState] = useState<"loading" | "ready" | "error">("loading");
   // Comment attachments (small photos live inline as data URIs — no bucket needed).
   const [commentAttachBusy, setCommentAttachBusy] = useState(false);
+  // Photos attached to the next comment. They live beside the text instead of inside it, so the
+  // textarea never shows a 200 KB data URI.
+  const [commentImages, setCommentImages] = useState<string[]>([]);
   const [commentDropHot, setCommentDropHot] = useState(false);
   // Motion targets and the share link's "copied" flag.
   const [shareCopied, setShareCopied] = useState(false);
@@ -152,6 +159,7 @@ export function useWorkspace() {
   const [dragging, setDragging] = useState(false);
   const swipeRef = useRef<{ x: number; y: number; active: boolean | null }>({ x: 0, y: 0, active: null });
   const detailReqRef = useRef(0);
+  const lastDetailFetchRef = useRef<{ id: string; at: number } | null>(null);
   // Which `/query` answer owns the list. A filter, a search or a scope change issues a new
   // request; the older one may still be on the wire, and its rows must not overwrite the newer
   // answer (the classic "click All notes, see the tag's page arrive last" bug).
@@ -184,6 +192,18 @@ export function useWorkspace() {
   const [outlineWidth, setOutlineWidth] = useState<number>(() => Number(localStorage.getItem("sn2.outlineW")) || 240);
   const mainRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  // The open document: back closes the viewer itself, before it closes the note.
+  const docPreviewRef = useRef<{ url: string; name: string } | null>(null);
+  docPreviewRef.current = docPreview;
+  const docPreviewWasOpenRef = useRef(false);
+  useEffect(() => {
+    // Opening a document pushes one history entry so the browser back button has something to
+    // pop; closing it any other way leaves that entry alone and is not re-pushed.
+    if (docPreview && !docPreviewWasOpenRef.current) {
+      window.history.pushState({ doc: 1 }, "", window.location.href);
+    }
+    docPreviewWasOpenRef.current = Boolean(docPreview);
+  }, [docPreview]);
 
   // AI Insight, Wikilink preview, Delete confirm, Stats & Import modals
   const [insightMd, setInsightMd] = useState("");
@@ -211,7 +231,9 @@ export function useWorkspace() {
   // The signed-in person's username (null for an agent token, which has no username).
   const [myName, setMyName] = useState<string | null>(null);
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [inviteKind] = useState<"human" | "agent">("agent");
+  // An invitation can be for a person (a link they sign in with) or for an agent (a prompt with
+  // the token). It used to be pinned to "agent", so a human link could never be created.
+  const [inviteKind, setInviteKind] = useState<"human" | "agent">("agent");
   const [inviteName, setInviteName] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("write");
   const [inviteBusy, setInviteBusy] = useState(false);
@@ -236,7 +258,13 @@ export function useWorkspace() {
   const [commentBusy, setCommentBusy] = useState(false);
   const commentFileRef = useRef<HTMLInputElement | null>(null);
   const [toast, setToast] = useState("");
+  // A toast can carry one action ("실행 취소") for the few seconds it is on screen.
+  const [toastAction, setToastAction] = useState<{ label: string; run: () => void } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  // Bumped on every sign-out (and rejected credential): the shell is remounted under this key, so
+  // no component-local state from the previous reader survives into the next session.
+  const [sessionKey, setSessionKey] = useState(0);
+  const [statsError, setStatsError] = useState<"forbidden" | "error" | null>(null);
 
   // Markdown toolbar (composer + inline editor): cursors, uploads and fullscreen.
   const draftRef = useRef<HTMLTextAreaElement>(null);
@@ -256,14 +284,25 @@ export function useWorkspace() {
     localStorage.setItem("sn2.locale", locale);
   }, [locale]);
 
-  const showToast = (message: string) => {
+  const dismissToast = () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast("");
+    setToastAction(null);
+  };
+
+  const showToast = (message: string, action?: { label: string; run: () => void }) => {
     // A second toast used to be cleared by the *first* toast's timer, cutting the new one short.
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     setToast(message);
+    setToastAction(action ?? null);
     toastTimerRef.current = window.setTimeout(() => {
       toastTimerRef.current = null;
       setToast("");
-    }, 4000);
+      setToastAction(null);
+    }, action ? 6000 : 4000);
   };
 
   useEffect(() => {
@@ -300,12 +339,43 @@ export function useWorkspace() {
     "Content-Type": "application/json",
   });
 
+  /** A public share page must not wake the workspace's own read routes behind it. */
+  const publicShareRoute =
+    typeof window !== "undefined" && /^\/p\/[A-Za-z0-9]+\/?$/.test(window.location.pathname);
+
+  /**
+   * One status code, one sentence. "연결을 확인하세요" for a 403 or a 413 told the person nothing
+   * they could act on; each of these is a different thing to do next.
+   */
+  const statusMessage = (status: number, code?: string): string => {
+    if (code === "page_trashed") return t("error.pageTrashed");
+    if (code === "too_many_tags" || code === "tag_too_long" || code === "invalid_tags") return t("error.tagInvalid");
+    if (status === 401) return t("error.unauthorized");
+    if (status === 403) return t("error.forbidden");
+    if (status === 404) return t("error.notFound");
+    if (status === 409) return t("note.editConflict");
+    if (status === 413) return t("error.tooLarge");
+    if (status === 429) return t("login.throttled");
+    if (status === 503) return t("error.unavailable");
+    return t("error.loadFailed");
+  };
+
+  /**
+   * A rejected credential ends the session everywhere, not just on the list: reset the reader's
+   * surfaces and let the shell show the sign-in door again.
+   */
+  const noteUnauthorized = (res: Response): boolean => {
+    if (res.status !== 401 || demoMode) return false;
+    window.dispatchEvent(new CustomEvent("sn2-unauthorized"));
+    return true;
+  };
+
   // --- Overlay accessibility: one place for focus trapping, scroll lock and Esc ----------------
   // A dialog that lets Tab wander into the page behind it is unusable with a keyboard, and a
   // sheet that leaves the list scrolling under it feels broken on a phone.
   const dialogOpen =
     deleteOpen || wikiPreview !== null || shareOpen || pwOpen || inviteOpen || trashOpen ||
-    historyOpen || importOpen || statsOpen || lightbox !== null || drawerOpen;
+    historyOpen || importOpen || statsOpen || lightbox !== null || drawerOpen || docPreview !== null;
   useEffect(() => {
     if (!dialogOpen) return;
     const previousOverflow = document.body.style.overflow;
@@ -321,7 +391,9 @@ export function useWorkspace() {
         'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
       )].filter((el) => el.offsetParent !== null || el === document.activeElement);
 
-    // Move the first focus into the overlay (so Esc/Tab start there, not in the page behind).
+    // Move the first focus into the overlay (so Esc/Tab start there, not in the page behind),
+    // and give it back to the control that opened it when the overlay closes.
+    const opener = document.activeElement as HTMLElement | null;
     const active = document.activeElement;
     const root = container();
     if (root && !root.contains(active)) {
@@ -358,6 +430,7 @@ export function useWorkspace() {
     return () => {
       document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", onKeyDown);
+      if (opener && document.contains(opener)) opener.focus();
     };
   }, [dialogOpen]);
 
@@ -400,7 +473,7 @@ export function useWorkspace() {
   const summaryOf = (id: string): string => {
     const row = items.find((i) => i.id === id) ?? allItems.find((i) => i.id === id);
     if (!row) return "";
-    const raw = (row.summary_l0 ?? "").trim();
+    const raw = stripWikiMarks((row.summary_l0 ?? "").trim());
     return previewSummary(raw, row.title ?? "");
   };
 
@@ -468,10 +541,9 @@ export function useWorkspace() {
       // A newer request owns the screen now: this answer (an old filter, an old scope) is stale.
       if (reqId !== listReqRef.current) return;
       if (res.status === 304) {
-        // Nothing moved: the painted snapshot is the answer, and the tag counts paint from their
-        // own snapshot behind it (the mount pass fetches the folder tree).
+        // Nothing moved: the painted snapshot is the answer. The folder/tag chrome was fetched
+        // by its own pass; asking again here made a revalidation cost two more requests.
         setListError(null);
-        void loadTags();
         return;
       }
       if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
@@ -483,6 +555,7 @@ export function useWorkspace() {
       if (res.status === 401) {
         // Distinguish "no/expired token" from "no notes yet" so the user is not sent
         // hunting for an empty workspace they cannot see.
+        noteUnauthorized(res);
         setListError("auth");
         return;
       }
@@ -520,8 +593,12 @@ export function useWorkspace() {
         }
       }
       // Fresh folder counts and tag counts keep the sidebar in step with edits made elsewhere.
-      void loadFolders();
-      void loadTags();
+      // A search never changes the workspace's folders or tags: asking for them on every
+      // keystroke was two extra round trips per character.
+      if (!q.trim()) {
+        void loadFolders();
+        void loadTags();
+      }
       // The five notes a thumb is most likely to hit next, fetched while the reader scans the list.
       if (!q.trim() && !wantedTag && reqId === listReqRef.current) warmTopNotes(list);
     } catch {
@@ -549,6 +626,10 @@ export function useWorkspace() {
     try {
       const res = await fetch("/api/v1/activity?limit=80", { headers });
       if (res.status === 304) return;
+      if (res.status === 401) {
+        noteUnauthorized(res);
+        return;
+      }
       if (!res.ok) {
         setActivityError(true);
         return;
@@ -578,6 +659,10 @@ export function useWorkspace() {
     try {
       const res = await fetch("/api/v1/folders", { headers });
       if (res.status === 304) return;
+      if (res.status === 401) {
+        noteUnauthorized(res);
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as FolderListBody;
       listCache.put(key, { items: data.items ?? [], paths: data.paths ?? [] }, res.headers.get("ETag"));
@@ -597,6 +682,10 @@ export function useWorkspace() {
     try {
       const res = await fetch("/api/v1/tags", { headers });
       if (res.status === 304) return;
+      if (res.status === 401) {
+        noteUnauthorized(res);
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as TagListBody;
       const items = (data.items ?? []).filter((row) => row && typeof row.tag === "string");
@@ -647,6 +736,117 @@ export function useWorkspace() {
     }
   };
 
+  /**
+   * Everything that belonged to one reader. Logging out (or being rejected) must leave nothing
+   * of it behind — not a cached body, not a draft, not a filter, not an open drawer.
+   */
+  const resetSessionSurfaces = () => {
+    cache.clear();
+    listCache.clear();
+    openNoteIdRef.current = null;
+    detailReqRef.current += 1;
+    listReqRef.current += 1;
+    if (window.location.pathname !== "/") window.history.replaceState(null, "", "/");
+    setSelectedId(null);
+    setDetail(null);
+    setDetailBodyPending(false);
+    setDetailPreview(null);
+    setDetailLoading(false);
+    setDetailError(null);
+    setEditing(false);
+    setEditDraft("");
+    setEditFolder("");
+    setEditFolderBase("");
+    setEditError(null);
+    setEditConflict(null);
+    setEditorFull(false);
+    setItems([]);
+    setAllItems([]);
+    setWorkspaceTotal(null);
+    setTotalNotes(0);
+    setNextCursor(null);
+    setLoadingMore(false);
+    setListLoading(false);
+    setSearch("");
+    setSearchText("");
+    setSearchOpen(false);
+    setTagFilter(null);
+    setGlobalTags([]);
+    setScope("all");
+    setFolders([]);
+    setFolderPaths([]);
+    setFolderFilter(null);
+    setCollapsedFolders([]);
+    setActorFilter(null);
+    setActivityRows([]);
+    setActivityError(false);
+    setActivityLoading(false);
+    setDraft("");
+    setComposerFolder("");
+    setComposerTab("write");
+    setComposerFull(false);
+    setSubmitting(false);
+    setComments([]);
+    setCommentsError(false);
+    setCommentsLoading(false);
+    setCommentDraft("");
+    setCommentImages([]);
+    setCommentBusy(false);
+    setInsightMd("");
+    setInsightLoading(false);
+    setDeleteOpen(false);
+    setShareOpen(false);
+    setShareInfo(null);
+    setShareState("loading");
+    setShareBusy(false);
+    setShareCopied(false);
+    setPwOpen(false);
+    setPwCurrent("");
+    setPwNext("");
+    setPwConfirm("");
+    setPwMsg(null);
+    setPwBusy(false);
+    setInviteOpen(false);
+    setInviteName("");
+    setInviteMsg(null);
+    setInviteOutput("");
+    setInviteShare(null);
+    setTokens([]);
+    setTokensError(false);
+    setTokensLoading(false);
+    setTrashOpen(false);
+    setTrashRows([]);
+    setHistoryOpen(false);
+    setHistoryRows([]);
+    setHistoryPick(null);
+    setStatsOpen(false);
+    setStatsRows([]);
+    setStatsError(null);
+    setImportOpen(false);
+    setLightbox(null);
+    setDocPreview(null);
+    setWikiPreview(null);
+    setDrawerOpen(false);
+    setDragX(0);
+    setDragging(false);
+    setDragMemoId(null);
+    setDropFolder(null);
+    setDropTrash(false);
+    setAccountMenuOpen(false);
+    setAccountSub("none");
+    setThemeMenuOpen(false);
+    setMyRole(null);
+    setMyName(null);
+    setToast("");
+    setToastAction(null);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    // A fresh mount for every child surface, so no component-local state survives the session.
+    setSessionKey((k) => k + 1);
+  };
+
   // --- Person-level auth: sign in with a password, sign out, change the password -------------
   const signIn = (nextToken: string) => {
     localStorage.setItem("sn2.token", nextToken);
@@ -657,24 +857,7 @@ export function useWorkspace() {
     }
     // A different credential is a different reader: nothing from the previous session may stay
     // on screen while the new one loads (a stale note body was readable across sign-ins).
-    cache.clear();
-    openNoteIdRef.current = null;
-    detailReqRef.current += 1;
-    setSelectedId(null);
-    setDetail(null);
-    setDetailBodyPending(false);
-    setDetailPreview(null);
-    setDetailLoading(false);
-    setDetailError(null);
-    setEditing(false);
-    setComments([]);
-    setCommentDraft("");
-    setCommentBusy(false);
-    setInsightMd("");
-    setStatsRows([]);
-    if (window.location.pathname.startsWith("/memo/")) {
-      window.history.replaceState(null, "", "/");
-    }
+    resetSessionSurfaces();
     setToken(nextToken);
   };
 
@@ -687,35 +870,24 @@ export function useWorkspace() {
       // offline: the local token is still dropped below
     }
     localStorage.removeItem("sn2.token");
-    // A different reader must not find the last one's list, folders, tags or activity on screen
-    // or in storage.
-    listCache.clear();
-    setAccountMenuOpen(false);
-    setAccountSub("none");
-    // Everything that belonged to the reader goes with the token — including the open note's
-    // address, or reloading the page would ask the server for a note this tab may no longer read.
-    cache.clear();
-    openNoteIdRef.current = null;
-    detailReqRef.current += 1;
-    window.history.replaceState(null, "", "/");
-    setSelectedId(null);
-    setDetail(null);
-    setDetailBodyPending(false);
-    setDetailPreview(null);
-    setDetailError(null);
-    setEditing(false);
-    setComments([]);
-    setCommentDraft("");
-    setInsightMd("");
-    setStatsRows([]);
-    setItems([]);
-    setAllItems([]);
-    setWorkspaceTotal(null);
-    setMyRole(null);
-    setMyName(null);
+    resetSessionSurfaces();
     setToken("");
     setListError("auth");
   };
+
+  // A 401 anywhere in the workspace ends the session: every surface is dropped and the sign-in
+  // door comes back, instead of a half-empty workspace that still shows the last reader's notes.
+  useEffect(() => {
+    const onUnauthorized = () => {
+      localStorage.removeItem("sn2.token");
+      resetSessionSurfaces();
+      setToken("");
+      setListError("auth");
+    };
+    window.addEventListener("sn2-unauthorized", onUnauthorized);
+    return () => window.removeEventListener("sn2-unauthorized", onUnauthorized);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const changePassword = async () => {
     if (pwBusy) return;
@@ -847,13 +1019,20 @@ export function useWorkspace() {
     if (!detail) return;
     setShareOpen(true);
     setShareInfo(null);
+    setShareState("loading");
     setShareBusy(true);
     try {
       const res = await fetch(`/api/v1/pages/${encodeURIComponent(detail.id)}/share`, { headers: authHeaders() });
-      const data = res.ok ? ((await res.json()) as { shared?: boolean; token?: string; path?: string }) : null;
-      setShareInfo({ shared: Boolean(data?.shared), token: data?.token, path: data?.path });
+      if (!res.ok) {
+        // Distinguish "the server said this note is private" from "the server did not answer".
+        setShareState("error");
+        return;
+      }
+      const data = (await res.json()) as { shared?: boolean; token?: string; path?: string };
+      setShareInfo({ shared: Boolean(data.shared), token: data.token, path: data.path });
+      setShareState("ready");
     } catch {
-      setShareInfo({ shared: false });
+      setShareState("error");
     } finally {
       setShareBusy(false);
     }
@@ -862,23 +1041,28 @@ export function useWorkspace() {
   const setShareEnabled = async (enabled: boolean) => {
     if (!detail || shareBusy) return;
     setShareBusy(true);
+    hideShareError();
     try {
       const res = await fetch(`/api/v1/pages/${encodeURIComponent(detail.id)}/share`, {
         method: enabled ? "POST" : "DELETE",
         headers: authHeaders(),
       });
       if (!res.ok) {
-        showToast(t("share.failed"));
+        showToast(statusMessage(res.status));
         return;
       }
       const data = (await res.json()) as { shared?: boolean; token?: string; path?: string };
       setShareInfo({ shared: Boolean(data.shared), token: data.token, path: data.path });
+      setShareState("ready");
     } catch {
       showToast(t("share.failed"));
     } finally {
       setShareBusy(false);
     }
   };
+
+  /** Clear a share-status error so the reader can retry without closing the dialog. */
+  const hideShareError = () => shareState === "error" && setShareState("loading");
 
   const shareUrl = shareInfo?.path ? `${window.location.origin}${shareInfo.path}` : "";
 
@@ -906,10 +1090,8 @@ export function useWorkspace() {
         return;
       }
       if (openNoteIdRef.current !== targetNoteId) return;
-      setCommentDraft((draft) => {
-        const sep = draft && !draft.endsWith("\n") ? "\n" : "";
-        return `${draft}${sep}![사진](${dataUrl})`;
-      });
+      // The photo is a chip beside the text: the textarea never holds a 200 KB data URI.
+      setCommentImages((images) => [...images, dataUrl]);
     } catch {
       showToast(t("comments.imageFailed"));
     } finally {
@@ -918,6 +1100,8 @@ export function useWorkspace() {
   };
 
   useEffect(() => {
+    // A public share page is one note and one fetch: the workspace behind it stays asleep.
+    if (publicShareRoute) return;
     // `#invite=<token>` must leave the address bar as soon as we know whether this
     const invite = readInviteToken();
     const clearInviteHash = () =>
@@ -955,7 +1139,16 @@ export function useWorkspace() {
 
   // The current token's role decides whether admin-only controls (manage access, purge) show.
   useEffect(() => {
-    if (!token) {
+    // A share_target entry (`/?share=1&title=&text=&url=`) lands with the draft already filled;
+    // put the caret there so the person can add a note and press send.
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("share") === "1") {
+      window.setTimeout(() => draftRef.current?.focus(), 120);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!token || publicShareRoute) {
       setMyRole(null);
       setMyName(null);
       return;
@@ -1029,13 +1222,24 @@ export function useWorkspace() {
   }, [detailId, token]);
 
   useEffect(() => {
-    if (!token) {
-      // No credential: stop the skeleton instead of spinning forever.
+    // A share_target entry (`/?share=1&title=&text=&url=`) lands with the draft already filled;
+    // put the caret there so the person can add a note and press send.
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("share") === "1") {
+      window.setTimeout(() => draftRef.current?.focus(), 120);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!token || publicShareRoute) {
+      // No credential, or a public share page (which owns its own single fetch): stop the
+      // skeleton instead of spinning forever, and never wake the workspace behind /p/.
       setListLoading(false);
       return;
     }
+    // `loadList` refreshes the folder and tag chrome itself; calling `loadFolders` here too sent
+    // /api/v1/folders twice on every first visit.
     void loadList("");
-    void loadFolders();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
@@ -1153,6 +1357,11 @@ export function useWorkspace() {
 
   useEffect(() => {
     const onPopState = async () => {
+      // Browser back with a document open closes the document, not the note underneath it.
+      if (docPreviewRef.current) {
+        setDocPreview(null);
+        return;
+      }
       const m = window.location.pathname.match(/^\/memo\/([^/]+)$/);
       if (m) {
         const id = decodeURIComponent(m[1]);
@@ -1199,6 +1408,15 @@ export function useWorkspace() {
     }
     if (window.location.pathname !== `/memo/${encodeURIComponent(id)}`) {
       window.history.pushState({ memoId: id }, "", `/memo/${encodeURIComponent(id)}`);
+    }
+    // A deep link can land here twice in the same frame (route effect + first list paint). One
+    // read within a quarter second is the same read; a deliberate re-open after a save is not.
+    const now = Date.now();
+    const last = lastDetailFetchRef.current;
+    if (!last || last.id !== id || now - last.at > 250) {
+      lastDetailFetchRef.current = { id, at: now };
+    } else {
+      return;
     }
     const reqId = ++detailReqRef.current;
     openNoteIdRef.current = id;
@@ -1394,14 +1612,21 @@ export function useWorkspace() {
         if (openNoteIdRef.current === detail.id) await openDetail(detail.id);
         await loadList(search);
       } else if (res.status === 409) {
-        // Optimistic lock lost: someone edited (or moved) this note first. Keep the draft and say so.
+        // Optimistic lock lost: someone edited (or moved) this note first. Keep the draft and
+        // pull the winning version in, so the difference is on screen next to the choice.
+        const code = (await res.text().catch(() => "")).trim();
+        if (code === "ERR|page_trashed") {
+          setEditError(t("error.pageTrashed"));
+          return;
+        }
         setEditError(t("note.editConflict"));
+        await reloadLatestEdit();
       } else if (res.status === 400) {
         // A body that is only frontmatter is refused as empty — say that instead of "try again".
         const code = (await res.text()).trim();
         setEditError(code === "ERR|empty_content" ? t("note.editEmpty") : t("note.editFailed"));
       } else {
-        setEditError(t("note.editFailed"));
+        setEditError(statusMessage(res.status));
       }
     } catch {
       setEditError(t("note.editFailed"));
@@ -1530,7 +1755,7 @@ export function useWorkspace() {
         headers: authHeaders(),
       });
       if (!res.ok) {
-        showToast(t("error.actionFailed"));
+        showToast(statusMessage(res.status));
         return;
       }
       // The flag routes answer with the note's new version/flags — fold them into the cache so the
@@ -1600,7 +1825,7 @@ export function useWorkspace() {
       } else if (res.status === 409) {
         showToast(t("note.editConflict"));
       } else {
-        showToast(t("error.actionFailed"));
+        showToast(statusMessage(res.status));
       }
     } catch {
       showToast(t("error.actionFailed"));
@@ -1687,7 +1912,7 @@ export function useWorkspace() {
         await loadList(search);
       } else {
         // A silent failure left the draft looking saved-but-lost; say what happened (M9).
-        showToast(t("error.createFailed"));
+        showToast(statusMessage(res.status));
       }
     } catch {
       showToast(t("error.createFailed"));
@@ -1698,16 +1923,25 @@ export function useWorkspace() {
 
   const handleDelete = async () => {
     if (!detail) return;
+    const targetId = detail.id;
     try {
-      const res = await fetch(`/api/v1/pages/${detail.id}`, { method: "DELETE", headers: authHeaders() });
+      const res = await fetch(`/api/v1/pages/${targetId}`, { method: "DELETE", headers: authHeaders() });
       if (res.ok) {
-        cache.forgetDetail(detail.id);
-        cache.forgetComments(detail.id);
+        const saved = (await res.json().catch(() => ({}))) as { version?: number; deleted_at?: string };
+        cache.patchDetail(targetId, (prev) => ({
+          ...prev,
+          status: "trashed",
+          version: typeof saved.version === "number" ? saved.version : prev.version,
+        }));
+        cache.forgetComments(targetId);
         setDeleteOpen(false);
         closeDetail();
         await loadList(search);
+        // A soft delete is reversible for as long as the toast lives: offer the way back instead
+        // of making the reader open the trash dialog to undo a mis-tap.
+        showToast(t("note.trashed"), { label: t("note.undo"), run: () => void restoreTrashed(targetId) });
       } else {
-        showToast(t("error.deleteFailed"));
+        showToast(statusMessage(res.status));
       }
     } catch {
       showToast(t("error.deleteFailed"));
@@ -1783,7 +2017,7 @@ export function useWorkspace() {
         await loadList(search);
         return true;
       }
-      showToast(t("error.importFailed"));
+      showToast(statusMessage(res.status));
       return false;
     } catch {
       showToast(t("error.importFailed"));
@@ -1805,9 +2039,16 @@ export function useWorkspace() {
   };
 
   const openStats = async () => {
-    const r = await fetch("/api/v1/agent/stats", { headers: authHeaders() });
-    if (r.ok) setStatsRows((await r.json()).agents ?? []);
+    setStatsError(null);
     setStatsOpen(true);
+    const r = await fetch("/api/v1/agent/stats", { headers: authHeaders() });
+    if (r.ok) {
+      setStatsRows((await r.json().catch(() => ({}))).agents ?? []);
+      return;
+    }
+    // An empty table behind a refused request read as "no agents yet"; say which refusal it was.
+    setStatsRows([]);
+    setStatsError(r.status === 403 ? "forbidden" : "error");
   };
 
   // --- Copy helper: clipboard API first, hidden textarea fallback for older webviews ---
@@ -1989,8 +2230,10 @@ export function useWorkspace() {
         cache.forgetComments(id);
         await loadList(search);
       } else {
-        showToast(t("error.actionFailed"));
+        showToast(statusMessage(res.status));
       }
+    } catch {
+      showToast(t("error.actionFailed"));
     } finally {
       setTrashBusy(false);
     }
@@ -2073,11 +2316,13 @@ export function useWorkspace() {
 
   // --- Comments ---
   const postComment = async () => {
-    if (!detail || demoMode || commentBusy || !commentDraft.trim()) return;
+    if (!detail || demoMode || commentBusy || (!commentDraft.trim() && commentImages.length === 0)) return;
     // The request, the cache and the cleared draft all belong to the note the writer was on;
     // a reply that lands after they moved on is cached under *its* id and nowhere else.
     const targetId = detail.id;
-    const text = commentDraft.trim();
+    const text = [commentDraft.trim(), ...commentImages.map((src) => `![사진](${src})`)]
+      .filter(Boolean)
+      .join("\n");
     setCommentBusy(true);
     try {
       const res = await fetch(`/api/v1/pages/${encodeURIComponent(targetId)}/comments`, {
@@ -2095,9 +2340,10 @@ export function useWorkspace() {
         if (openNoteIdRef.current === targetId) {
           setComments(next);
           setCommentDraft("");
+          setCommentImages([]);
         }
       } else {
-        showToast(t("error.actionFailed"));
+        showToast(statusMessage(res.status));
       }
     } catch {
       showToast(t("error.actionFailed"));
@@ -2213,8 +2459,6 @@ export function useWorkspace() {
     return map;
   }, [globalTags]);
 
-  const agentCount = useMemo(() => new Set(statsSource.map((i) => i.last_actor)).size, [statsSource]);
-
   const visibleItems = useMemo<MemoSummary[]>(() => {
     const pendingQuery = searchOpen ? searchText.trim() : "";
     let rows: MemoSummary[];
@@ -2238,19 +2482,38 @@ export function useWorkspace() {
     return rows;
   }, [allItems, folderFilter, items, scope, search, searchOpen, searchText, tagFilter]);
 
-  // Distinct actors across the loaded notes, for the sidebar filter.
-  const actorOptions = useMemo(() => {
-    const seen = new Set<string>();
-    for (const item of statsSource) if (item.last_actor) seen.add(item.last_actor);
-    return [...seen].sort((a, b) => a.localeCompare(b));
+  // Distinct actors across the loaded notes, with their kind: a person who writes here is a
+  // person, not one more robot in the count.
+  const actorKinds = useMemo(() => {
+    const map = new Map<string, "human" | "agent">();
+    for (const item of statsSource) {
+      if (!item.last_actor || map.has(item.last_actor)) continue;
+      map.set(item.last_actor, actorKind(item.last_actor, item.actor_kind));
+    }
+    return map;
   }, [statsSource]);
+  const actorCounts = useMemo(() => {
+    const counts = { human: 0, agent: 0 };
+    for (const kind of actorKinds.values()) counts[kind] += 1;
+    return counts;
+  }, [actorKinds]);
+  const agentTotal = actorCounts.agent;
+  const humanTotal = actorCounts.human;
+  const actorOptions = useMemo(
+    () =>
+      [...actorKinds.entries()]
+        .map(([name, kind]) => ({ name, kind }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [actorKinds],
+  );
 
   // What the shell reads: the screen's state, its handlers, and the derived values it draws.
+  const readOnly = demoMode || myRole === "read";
   return { locale, setLocale, t, theme, setTheme, themeMenuOpen, setThemeMenuOpen, accountMenuOpen,
     setAccountMenuOpen, accountSub, setAccountSub, token, pwOpen, setPwOpen, pwCurrent, setPwCurrent, pwNext,
     setPwNext, pwConfirm, setPwConfirm, pwBusy, pwMsg, setPwMsg, dragMemoId, setDragMemoId, dropFolder,
     setDropFolder, dropTrash, setDropTrash, shareOpen, setShareOpen, shareBusy, shareInfo, commentAttachBusy,
-    commentDropHot, setCommentDropHot, shareCopied, setShareCopied, sharePanelRef, pwPanelRef, detailPaneRef,
+    commentDropHot, setCommentDropHot, shareCopied, setShareCopied, shareState, sharePanelRef, toastAction, dismissToast, sessionKey, readOnly, statsError, pwPanelRef, detailPaneRef,
     drawerOverlayRef, toastRef, viewMode, setViewMode, items, workspaceTotal, listLoading, listError, totalNotes,
     nextCursor, loadingMore, search, setSearch, searchText, setSearchText, searchOpen, setSearchOpen, tagFilter,
     setTagFilter, scope, setScope, folders, folderPaths, folderFilter, setFolderFilter, collapsedFolders,
@@ -2263,11 +2526,11 @@ export function useWorkspace() {
     setOutlineWidth, mainRef, searchRef, insightMd, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
     editing, setEditing, editDraft, setEditDraft, editSaving, editError, setEditError, editConflict,
     setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, importOpen, setImportOpen,
-    myRole, myName, inviteOpen, setInviteOpen, inviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
-    inviteBusy, inviteMsg, setInviteMsg, inviteOutput, inviteShare, tokens, tokensLoading, tokensError, trashOpen,
+    myRole, myName, inviteOpen, setInviteOpen, inviteKind, setInviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
+    inviteBusy, inviteMsg, setInviteMsg, inviteOutput, setInviteOutput, inviteShare, setInviteShare, tokens, tokensLoading, tokensError, trashOpen,
     setTrashOpen, trashRows, trashBusy, historyOpen, setHistoryOpen, historyRows, historyCurrent, historyPick,
     setHistoryPick, historyBusy, comments, commentsLoading, commentsError, commentDraft, setCommentDraft,
-    commentBusy, commentFileRef, toast, draftRef, editRef, toolbarFileRef, composerFull, setComposerFull,
+    commentBusy, commentFileRef, commentImages, setCommentImages, toast, draftRef, editRef, toolbarFileRef, composerFull, setComposerFull,
     editorFull, setEditorFull, showToast, loadList, loadActivity, loadMore, signIn, signOut, changePassword,
     dropTargetProps, trashDropProps, openShare, setShareEnabled, shareUrl, attachCommentFiles, detailId,
     loadComments, drawerPanelRef, editAfterLoadRef, openDetailForEdit, openDetail, goHome, closeDetail,
@@ -2276,5 +2539,5 @@ export function useWorkspace() {
     handleCreate, handleDelete, handleInsight, handleWikiClick, handleImportFiles, exportObsidian, openStats,
     copyText, loadTokens, openInvite, createInvite, shareInvite, changeTokenRole, revokeToken, openTrash,
     restoreTrashed, purgeTrashed, openHistory, restoreVersion, postComment, runToolbarAction, pickEditorFile,
-    handleEditorFile, historyPreview, headings, allTags, tagCounts, agentCount, visibleItems, actorOptions };
+    handleEditorFile, historyPreview, headings, allTags, tagCounts, agentCount: agentTotal, humanCount: humanTotal, visibleItems, actorOptions };
 }

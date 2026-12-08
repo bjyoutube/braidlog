@@ -1,6 +1,6 @@
 # Braidlog Roadmap
 
-> Last updated: 2026-12-09 (loading-speed batch — base: `main` `fd3e0e8`)
+> Last updated: 2026-12-09 (four-audit integration patch — base: `main` `ad43069`)
 
 ## Near-term Product Roadmap — delivered 2026-12-08
 
@@ -150,6 +150,40 @@ is done and covered by the contract suite (149 checks; #139–#149 are this batc
 - `.github/workflows/gitleaks.yml` — gitleaks 8.30.1 (pinned by version and SHA-256) over the
   full history on push and PR.
 - `.github/workflows/ci.yml` — every action pinned to its release commit SHA.
+
+## Four-audit integration patch (2026-12-09, `ad43069`) — done
+
+Consolidated from the keyring, muse, Manus-Q and Park UI/UX audits. Every item is covered by
+the contract suite (156 checks; #154–#156 are this batch's regressions):
+
+1. **Data & security** — soft delete and restore now bump `version` under the same optimistic
+   guard as an edit; a plain `PUT` on a trashed note answers `409 ERR|page_trashed` instead of
+   silently resurrecting it; tags are capped at 200 characters (`ERR|tag_too_long`) on ingest,
+   import, PUT and PATCH; a comment's POST response carries `actor_kind`.
+2. **Session state** — sign-out and any `401` drop the token, the list/body caches, every filter,
+   draft, open dialog, drawer and error state, and remount the shell under a new `sessionKey`.
+3. **Conflict UX** — a 409 pulls the winning version in and shows the diff, blocks the save
+   button while the conflict stands, and separates "overwrite with my draft" from "replace with
+   the latest" (which now actually replaces the editor text).
+4. **Errors** — 400/401/403/404/409/413/429/503 each get their own sentence; the stats dialog
+   says "admin only" instead of showing an empty table; share status is `loading|error|off|on`
+   with a retry; a failed clipboard call no longer reads "Copied!".
+5. **Less friction** — an Undo action on the delete toast; "load more" also works under a tag
+   filter; an invite can be a person link or an agent prompt; comment photos are chips, not a
+   data URI in the textarea; ghost taps on a card's own controls no longer open the note.
+6. **Accessibility & safe area** — a global `:focus-visible` ring and AA `--error-text` /
+   `--success-text` / placeholder tokens across all seven themes, `--fg` defined, 44px header,
+   toolbar, sidebar, login and graph controls, `viewport-fit=cover` with safe-area padding,
+   graph `role="img"` + an `sr-only` node list + label clamping + two-finger pinch, and
+   `role="dialog"`/focus restore on every overlay (document viewer included).
+7. **Documents & diagrams** — PDF/DOCX/XLSX render on a paper surface in every theme (dark mode
+   no longer inverts a PDF or hides black XLSX text), open fitted to a 390px width, keep one
+   toolbar, and offer Retry on failure; mermaid follows the page theme instead of drawing a
+   white card in a dark note.
+8. **Network & offline** — first visit asks `/folders` once, a search no longer refetches
+   folders/tags per keystroke, a deep link reads the note once, an exact title match ranks first,
+   the service worker caches hashed assets and only falls back to the shell for navigations, the
+   manifest ships a 512px maskable icon, and a public `/p/` page no longer wakes the workspace.
 
 ## Next
 

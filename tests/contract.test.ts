@@ -5318,6 +5318,146 @@ describe("2026-12-09 patch: SSRF, sessions, graph edges and libsql triggers", ()
   });
 });
 
+describe("2026-12-09 integration patch: trash versions, comment actors, tag length", () => {
+  const WRITE = { Authorization: "Bearer tok-write", "Content-Type": "application/json" };
+  const READ = { Authorization: "Bearer tok-read" };
+
+  function setup() {
+    const storage = new NodeSqliteAdapter(":memory:", initSql);
+    const app = createSupernoteApp({
+      storage,
+      buildSha: "integration-patch",
+      bootstrapTokens: {
+        "tok-admin": { agentId: "owner-admin", role: "admin" },
+        "tok-write": { agentId: "rina-patch", role: "write" },
+        "tok-human": { agentId: "human-podobong", role: "write" },
+        "tok-read": { agentId: "muse", role: "read" },
+      },
+    });
+    return { app, storage };
+  }
+
+  const create = async (app: ReturnType<typeof setup>["app"], content: string) =>
+    (await asJson(
+      await app.request("/api/v1/ingest", { method: "POST", headers: WRITE, body: JSON.stringify({ content }) }),
+    )) as { id: string; version: number };
+
+  it("154. soft delete and restore both bump version under the optimistic lock", async () => {
+    const { app } = setup();
+    const note = await create(app, "# Trash version\n\nbody");
+    expect(note.version).toBe(1);
+
+    const del = await app.request(`/api/v1/pages/${note.id}`, { method: "DELETE", headers: WRITE });
+    expect(del.status).toBe(200);
+    const delBody = (await asJson(del)) as { version: number };
+    expect(delBody.version).toBe(2);
+
+    // A normal save must not pull a trashed note back out of the trash: it says why.
+    const put = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: WRITE,
+      body: JSON.stringify({ expected_version: 2, content_md: "# Trash version\n\nedited in trash" }),
+    });
+    expect(put.status).toBe(409);
+    expect(await put.text()).toBe("ERR|page_trashed");
+
+    const restored = await app.request(`/api/v1/pages/${note.id}/restore`, { method: "POST", headers: WRITE });
+    expect(restored.status).toBe(200);
+    expect(((await asJson(restored)) as { version: number }).version).toBe(3);
+
+    const history = (await asJson(
+      await app.request(`/api/v1/pages/${note.id}/history`, { headers: READ }),
+    )) as { current: { version: number }; items: Array<{ version: number; reason: string }> };
+    expect(history.current.version).toBe(3);
+    expect(history.items.some((row) => row.reason === "delete")).toBe(true);
+
+    // An editor that still holds the pre-delete version loses cleanly.
+    const stale = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: WRITE,
+      body: JSON.stringify({ expected_version: 2, content_md: "# Trash version\n\nstale" }),
+    });
+    expect(stale.status).toBe(409);
+    expect(await stale.text()).toBe("ERR|version_conflict");
+
+    // Restoring a note that is not in the trash is not a write.
+    const again = await app.request(`/api/v1/pages/${note.id}/restore`, { method: "POST", headers: WRITE });
+    expect(again.status).toBe(404);
+  });
+
+  it("155. a posted comment names its author's kind and the list keeps it", async () => {
+    const { app } = setup();
+    const note = await create(app, "# Comment kind\n\nbody");
+    const agent = await app.request(`/api/v1/pages/${note.id}/comments`, {
+      method: "POST",
+      headers: WRITE,
+      body: JSON.stringify({ content: "from an agent" }),
+    });
+    expect(agent.status).toBe(201);
+    expect(((await asJson(agent)) as { comment: { actor_kind?: string } }).comment.actor_kind).toBe("agent");
+
+    const human = await app.request(`/api/v1/pages/${note.id}/comments`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-human", "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "from a person" }),
+    });
+    expect(human.status).toBe(201);
+    const humanBody = (await asJson(human)) as { actor_kind?: string; comment: { actor_kind?: string } };
+    expect(humanBody.actor_kind).toBe("human");
+    expect(humanBody.comment.actor_kind).toBe("human");
+
+    const listed = (await asJson(await app.request(`/api/v1/pages/${note.id}/comments`, { headers: READ }))) as {
+      items: Array<{ author: string; actor_kind: string }>;
+    };
+    expect(listed.items.map((row) => row.actor_kind).sort()).toEqual(["agent", "human"]);
+  });
+
+  it("156. a tag longer than 200 characters is refused on PUT, PATCH and ingest", async () => {
+    const { app } = setup();
+    const note = await create(app, "# Tag ceiling\n\nbody");
+    const long = "x".repeat(201);
+
+    const put = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: WRITE,
+      body: JSON.stringify({ expected_version: note.version, content_md: "# Tag ceiling\n\nbody2", tags: [long] }),
+    });
+    expect(put.status).toBe(400);
+    expect(await put.text()).toBe("ERR|tag_too_long");
+
+    const patch = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PATCH",
+      headers: WRITE,
+      body: JSON.stringify({ tags: [long] }),
+    });
+    expect(patch.status).toBe(400);
+    expect(await patch.text()).toBe("ERR|tag_too_long");
+
+    const ingest = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: WRITE,
+      body: JSON.stringify({ content: "# Tag ceiling 2\n\nbody", tags: [long] }),
+    });
+    expect(ingest.status).toBe(400);
+    expect(await ingest.text()).toBe("ERR|tag_too_long");
+
+    // Exactly 200 characters, and the existing 40-tag ceiling, still pass.
+    const ok = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PATCH",
+      headers: WRITE,
+      body: JSON.stringify({ tags: ["y".repeat(200)] }),
+    });
+    expect(ok.status).toBe(200);
+    const tooMany = await app.request(`/api/v1/pages/${note.id}`, {
+      method: "PATCH",
+      headers: WRITE,
+      body: JSON.stringify({ tags: Array.from({ length: 41 }, (_, i) => `t${i}`) }),
+    });
+    expect(tooMany.status).toBe(400);
+    expect(await tooMany.text()).toBe("ERR|too_many_tags");
+  });
+});
+
 // ---------------------------------------------------------------------------
 // The inline theme bootstrap is allowed by hash, so the hash and the file it describes must
 // never drift apart: if this fails, recompute the hash from `web/index.html` and update
@@ -5329,7 +5469,13 @@ import { existsSync } from "node:fs";
 
 describe("theme bootstrap CSP hash", () => {
   const inlineScript = (file: string): string | null => {
-    const html = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    // A fresh clone has no dist-web yet: a missing build is "not present", not a test failure.
+    let html: string;
+    try {
+      html = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    } catch {
+      return null;
+    }
     const match = /<script>([\s\S]*?)<\/script>/.exec(html);
     return match ? match[1] : null;
   };

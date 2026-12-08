@@ -16,6 +16,7 @@ interface ViewerLabels {
   failed: string;
   download: string;
   close: string;
+  retry: string;
 }
 
 export interface DocViewerRequest {
@@ -126,9 +127,9 @@ export function DocViewerDialog({
   if (!error) return null;
   // The bundle itself could not load (offline, blocked): still offer the file.
   return (
-    <div role="dialog" aria-modal="true" className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4">
+    <div role="dialog" aria-modal="true" aria-labelledby="sn2-doc-fallback-title" className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4">
       <div className="stitch-card flex max-w-sm flex-col items-center gap-3 p-5 text-center">
-        <p className="text-sm">{labels.failed}</p>
+        <p id="sn2-doc-fallback-title" className="text-sm">{labels.failed}</p>
         <div className="flex gap-2">
           <a href={url} download className="stitch-btn h-8 px-3 text-xs" style={{ backgroundColor: "var(--surface-2)" }}>
             {labels.download}

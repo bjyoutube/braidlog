@@ -40,6 +40,19 @@ export function LoginPanel({
         setError(t("login.throttled"));
         return;
       }
+      if (res.status === 401) {
+        setError(t("login.failed"));
+        return;
+      }
+      if (res.status === 403) {
+        setError(t("error.forbidden"));
+        return;
+      }
+      if (res.status >= 500) {
+        // A server that is down is not a wrong password: say which one it is.
+        setError(t("error.unavailable"));
+        return;
+      }
       if (!res.ok) {
         setError(t("login.failed"));
         return;
@@ -75,7 +88,7 @@ export function LoginPanel({
           </p>
         </div>
 
-        <label htmlFor="login-username" className="mb-1 block text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+        <label htmlFor="login-username" className="mb-1 block text-[12px] font-semibold" style={{ color: "var(--muted)" }}>
           {t("login.username")}
         </label>
         <input
@@ -88,11 +101,11 @@ export function LoginPanel({
           inputMode="text"
           onChange={(e) => setUsername(e.target.value)}
           placeholder={t("login.username")}
-          className="h-10 w-full rounded-lg border px-3 text-sm outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
+          className="h-11 w-full rounded-lg border px-3 text-sm outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)", color: "var(--fg)" }}
         />
 
-        <label htmlFor="login-password" className="mb-1 mt-3 block text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+        <label htmlFor="login-password" className="mb-1 mt-3 block text-[12px] font-semibold" style={{ color: "var(--muted)" }}>
           {t("login.password")}
         </label>
         <input
@@ -102,12 +115,12 @@ export function LoginPanel({
           autoComplete="current-password"
           onChange={(e) => setPassword(e.target.value)}
           placeholder={t("login.password")}
-          className="h-10 w-full rounded-lg border px-3 text-sm outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
+          className="h-11 w-full rounded-lg border px-3 text-sm outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)", color: "var(--fg)" }}
         />
 
         {error && (
-          <p role="alert" className="mt-3 text-[11.5px] leading-relaxed" style={{ color: "#f87171" }}>
+          <p role="alert" className="mt-3 text-[12px] leading-relaxed" style={{ color: "var(--error-text)" }}>
             {error}
           </p>
         )}
@@ -115,13 +128,13 @@ export function LoginPanel({
         <button
           type="submit"
           disabled={busy}
-          className="stitch-btn mt-4 h-10 w-full justify-center text-sm font-semibold"
+          className="stitch-btn mt-4 h-11 w-full justify-center text-sm font-semibold"
           style={{ backgroundColor: "var(--accent)", color: "#fff", opacity: busy ? 0.7 : 1 }}
         >
           {busy ? t("login.busy") : t("login.submit")}
         </button>
 
-        <p className="mt-4 text-center text-[10.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
+        <p className="mt-4 text-center text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
           {t("login.help")}
         </p>
       </form>

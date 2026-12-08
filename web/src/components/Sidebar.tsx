@@ -84,6 +84,7 @@ export interface SidebarProps {
   workspaceTotal: number | null;
   totalNotes: number;
   agentCount: number;
+  humanCount: number;
   allTags: string[];
   tagCounts: Map<string, number>;
 
@@ -113,7 +114,7 @@ export interface SidebarProps {
   dropFolder: string | null;
   dragMemoId: string | null;
 
-  actorOptions: string[];
+  actorOptions: Array<{ name: string; kind: "human" | "agent" }>;
   actorFilter: string | null;
   selectActor: (actor: string | null) => void;
 
@@ -151,6 +152,7 @@ export function Sidebar({
   workspaceTotal,
   totalNotes,
   agentCount,
+  humanCount,
   allTags,
   tagCounts,
   scope,
@@ -213,7 +215,7 @@ export function Sidebar({
         <div key={path} className="flex flex-col">
           <div
             {...dropTargetProps(path)}
-            className={`flex min-h-[30px] items-center gap-1 rounded-lg pr-1 transition-colors ${
+            className={`flex min-h-11 items-center gap-1 rounded-lg pr-1 transition-colors ${
               hot ? "ring-1 ring-[var(--accent)]" : ""
             } ${active ? "stitch-accent-soft" : "hover:bg-white/5"}`}
             style={{ paddingLeft: 4 + depth * 10, backgroundColor: hot ? "var(--accent-soft)" : undefined }}
@@ -241,7 +243,7 @@ export function Sidebar({
               )}
               <span className="truncate">{label}</span>
               {row && row.count > 0 && (
-                <span className="stitch-tabular ml-auto shrink-0 text-[10.5px]" style={{ color: "var(--muted)" }}>
+                <span className="stitch-tabular ml-auto shrink-0 text-[12px]" style={{ color: "var(--muted)" }}>
                   {row.count}
                 </span>
               )}
@@ -295,7 +297,7 @@ export function Sidebar({
           {onClose && (
             <button
               type="button"
-              aria-label="Close menu"
+              aria-label={t("menu.close")}
               onClick={onClose}
               className="stitch-btn h-9 w-9 hover:opacity-80"
             >
@@ -385,7 +387,7 @@ export function Sidebar({
                           key={th.id}
                           type="button"
                           onClick={() => setTheme(th.id)}
-                          className={`flex h-8 items-center justify-between rounded-lg px-2.5 text-xs ${
+                          className={`flex min-h-11 items-center justify-between rounded-lg px-2.5 text-xs ${
                             theme === th.id ? "stitch-accent-soft font-semibold" : "hover:bg-white/5"
                           }`}
                         >
@@ -420,7 +422,7 @@ export function Sidebar({
                             setLocale(opt.id);
                             setAccountSub("none");
                           }}
-                          className={`flex h-8 items-center justify-between rounded-lg px-2.5 text-xs ${
+                          className={`flex min-h-11 items-center justify-between rounded-lg px-2.5 text-xs ${
                             locale === opt.id ? "stitch-accent-soft font-semibold" : "hover:bg-white/5"
                           }`}
                         >
@@ -448,7 +450,7 @@ export function Sidebar({
                       <span className="truncate">{t("invite.menu")}</span>
                     </span>
                     {myRole && (
-                      <span className="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                      <span className="shrink-0 text-[12px]" style={{ color: "var(--muted)" }}>
                         {roleLabel(myRole, t)}
                       </span>
                     )}
@@ -497,7 +499,7 @@ export function Sidebar({
                   <span>MIT</span>
                 </div>
                 <div
-                  className="flex items-center gap-2 border-t px-4 py-1.5 text-[11px]"
+                  className="flex items-center gap-2 border-t px-4 py-1.5 text-[12px]"
                   style={{ borderColor: "var(--border)", color: "var(--muted)" }}
                 >
                   <a
@@ -529,11 +531,12 @@ export function Sidebar({
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2">
         {/* 3-column stats summary */}
         <div
-          className="mb-2.5 grid grid-cols-3 overflow-hidden rounded-xl border"
+          className="mb-2.5 grid grid-cols-4 overflow-hidden rounded-xl border"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}
         >
           {[
             { value: workspaceTotal ?? totalNotes, label: t("stats.notes") },
+            { value: humanCount, label: t("sidebar.owner") },
             { value: agentCount, label: t("stats.agents") },
             { value: allTags.length, label: t("stats.tags") },
           ].map((stat, idx) => (
@@ -582,7 +585,7 @@ export function Sidebar({
                 }
                 onClose?.();
               }}
-              className={`flex h-[34px] items-center gap-2.5 rounded-lg px-2.5 text-left font-medium ${
+              className={`flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium ${
                 !selectedId && scope === entry.id ? "stitch-accent-soft" : "hover:opacity-80"
               }`}
             >
@@ -595,13 +598,13 @@ export function Sidebar({
               onClose?.();
               void openStats();
             }}
-            className="flex h-[34px] items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80"
+            className="flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80"
           >
             <BarChart3 className="size-[17px]" /> {t("nav.stats")}
           </button>
           <a
             href="/viewer-test"
-            className="flex h-[34px] items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80"
+            className="flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80"
             title={t("viewer.testTitle")}
           >
             <Eye className="size-[17px]" /> {t("viewer.testTitle")}
@@ -612,7 +615,7 @@ export function Sidebar({
         <div className="mt-3 flex shrink-0 flex-col">
           <div className="mb-1 flex items-center justify-between px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
             <span>{t("sidebar.folders")}</span>
-            <span className="stitch-tabular text-[10px]">{folders.length}</span>
+            <span className="stitch-tabular text-[12px]">{folders.length}</span>
           </div>
           <div className="flex flex-col gap-0.5">
             <button
@@ -623,7 +626,7 @@ export function Sidebar({
                 selectFolder(null);
                 onClose?.();
               }}
-              className={`flex min-h-[30px] items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] transition-colors ${
+              className={`flex min-h-11 items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] transition-colors ${
                 dropFolder === "" && dragMemoId ? "ring-1 ring-[var(--accent)]" : ""
               } ${folderFilter === null ? "stitch-accent-soft" : "hover:opacity-80"}`}
             >
@@ -632,7 +635,7 @@ export function Sidebar({
             </button>
             {renderFolderNodes("", 0, onClose)}
             {folderPaths.filter(Boolean).length === 0 && (
-              <span className="px-2 py-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
+              <span className="px-2 py-1 text-[12px]" style={{ color: "var(--muted)" }}>
                 {t("folder.empty")}
               </span>
             )}
@@ -653,26 +656,27 @@ export function Sidebar({
                   selectActor(null);
                   onClose?.();
                 }}
-                className={`h-7 rounded-full border px-2.5 text-[11px] ${actorFilter === null ? "stitch-accent-soft" : ""}`}
+                className={`h-9 rounded-full border px-3 text-[12px] ${actorFilter === null ? "stitch-accent-soft" : ""}`}
                 style={{ borderColor: "var(--border)" }}
               >
                 {t("actor.all")}
               </button>
               {actorOptions.map((actor) => (
                 <button
-                  key={actor}
+                  key={actor.name}
                   type="button"
-                  aria-pressed={actorFilter === actor}
+                  aria-pressed={actorFilter === actor.name}
                   onClick={() => {
-                    selectActor(actorFilter === actor ? null : actor);
+                    const next = actorFilter === actor.name ? null : actor.name;
+                    selectActor(next);
                     onClose?.();
                   }}
-                  className={`h-7 max-w-full truncate rounded-full border px-2.5 text-[11px] ${
-                    actorFilter === actor ? "stitch-accent-soft" : ""
+                  className={`h-9 max-w-full truncate rounded-full border px-3 text-[12px] ${
+                    actorFilter === actor.name ? "stitch-accent-soft" : ""
                   }`}
                   style={{ borderColor: "var(--border)" }}
                 >
-                  🤖 {actor}
+                  {actor.kind === "agent" ? "🤖" : "👤"} {actor.name}
                 </button>
               ))}
             </div>
@@ -695,7 +699,7 @@ export function Sidebar({
                 void loadList(undefined, { tag: null });
                 onClose?.();
               }}
-              className={`flex min-h-[28px] items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] ${
+              className={`flex min-h-11 items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] ${
                 tagFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
               }`}
             >
@@ -715,7 +719,7 @@ export function Sidebar({
                   toggleTag(tag);
                   onClose?.();
                 }}
-                className={`flex min-h-[28px] items-center gap-2 rounded-lg py-1 pl-4 pr-2 text-left text-[12.5px] ${
+                className={`flex min-h-11 items-center gap-2 rounded-lg py-1 pl-4 pr-2 text-left text-[12.5px] ${
                   tagFilter === tag ? "stitch-accent-soft" : "hover:opacity-80"
                 }`}
               >
@@ -726,7 +730,7 @@ export function Sidebar({
                 />
                 <span className="truncate">{tag}</span>
                 {(tagCounts.get(tag) ?? 0) > 0 && (
-                  <span className="stitch-tabular ml-auto shrink-0 text-[10.5px]" style={{ color: "var(--muted)" }}>
+                  <span className="stitch-tabular ml-auto shrink-0 text-[12px]" style={{ color: "var(--muted)" }}>
                     {tagCounts.get(tag)}
                   </span>
                 )}
@@ -745,13 +749,13 @@ export function Sidebar({
       <div className="mt-auto pt-3">
         <div
           {...trashDropProps}
-          className={`flex min-h-[34px] items-center gap-2 rounded-lg border border-dashed px-2.5 text-[12px] transition-colors ${
+          className={`flex min-h-11 items-center gap-2 rounded-lg border border-dashed px-2.5 text-[12px] transition-colors ${
             dropTrash ? "ring-1 ring-red-400" : ""
           }`}
           style={{
-            borderColor: dropTrash ? "#f87171" : "var(--border)",
+            borderColor: dropTrash ? "var(--error-text)" : "var(--border)",
             backgroundColor: dropTrash ? "rgba(248,113,113,0.12)" : "transparent",
-            color: dropTrash ? "#f87171" : "var(--muted)",
+            color: dropTrash ? "var(--error-text)" : "var(--muted)",
           }}
           title={t("drag.trashHint")}
         >
