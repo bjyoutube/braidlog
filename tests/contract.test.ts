@@ -4824,6 +4824,15 @@ describe("Human sign-in (username + password)", () => {
     const list = await app.request("/api/v1/query?limit=5", { headers: H_HUMAN });
     expect((await asJson(list)).total).toBe(1);
 
+    // A person who signs in counts as a person on a stock install (no HUMAN_ACTORS list): the
+    // note they just wrote reads back as theirs, not as an agent's.
+    const wroteBody = (await asJson(wrote)) as { id: string };
+    const own = (await asJson(await app.request(`/api/v1/pages/${wroteBody.id}`, { headers: H_HUMAN }))) as {
+      last_actor: string;
+      actor_kind: string;
+    };
+    expect(own).toMatchObject({ last_actor: "alice", actor_kind: "human" });
+
     // Agent tokens are untouched: the bootstrap admin still works and the token list is agent-only.
     const agentMe = await app.request("/api/v1/auth/me", { headers: H_ADM });
     expect(await asJson(agentMe)).toMatchObject({ agent_id: "owner", role: "admin", auth_kind: "agent" });
