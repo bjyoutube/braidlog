@@ -69,11 +69,11 @@
 ### Loading speed, end to end (four tiers) — delivered 2026-12-09
 
 A first paint is only half of it: a return visit should show the list before the network answers,
-and a Korean reader should not pay a trans-Pacific round trip per request. Delivered, with the
-first-paint JS the entry now costs (measured with `vite build` + the static-import closure of
-`dist-web/index.html`, gzip level 9): **462.3 kB raw / 135.3 kB gzip → 400.3 kB raw / 120.8 kB
-gzip** in three preloaded files, and the entry chunk itself **462.3 → 163.2 kB** (135.3 → 49.0 kB
-gzip) because four screens and the markdown stack left it.
+and a Korean reader should not pay a trans-Pacific round trip per request. Delivered. First-paint
+JS, with Vite's own sizes (three preloaded files now instead of one entry): **462.3 kB → 409.9 kB
+raw and 135.3 kB → 124.0 kB gzip**, while the entry chunk itself goes **462.3 → 167.2 kB**
+(135.3 → 50.4 kB gzip) because the four screens and the markdown stack left it (≈346 kB that now
+loads on demand, or at idle, and is never on the first-paint path).
 
 1. **Entry bundle & chunks** — ✅ `Modals`, `NoteDetail`/`PublicNotePage`, `GraphView` and
    `LoginPanel` are `React.lazy` chunks behind `Suspense` with layout-stable skeletons

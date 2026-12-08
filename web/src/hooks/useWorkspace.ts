@@ -376,7 +376,10 @@ export function useWorkspace() {
       if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
       const res = await fetch(`/api/v1/query?${params.toString()}`, { headers });
       if (res.status === 304) {
+        // Nothing moved: the painted snapshot is the answer, and the tag counts paint from their
+        // own snapshot behind it (the mount pass fetches the folder tree).
         setListError(null);
+        void loadTags();
         return;
       }
       if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
@@ -892,7 +895,6 @@ export function useWorkspace() {
     }
     void loadList("");
     void loadFolders();
-    void loadTags();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
