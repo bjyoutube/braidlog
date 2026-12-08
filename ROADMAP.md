@@ -64,6 +64,16 @@
   (`scripts/verify-v1-import.mjs`). v1 itself was not modified; cutover is still a separate,
   owner-approved step.
 
+## Near-term Product Roadmap — next
+
+1. **`React.lazy` code splitting for the rest of the app shell** — the document viewer and
+   `/viewer-test` are already lazy chunks (`DocViewerDialog`, `ViewerTest`), but `Modals`,
+   `GraphView`, `NoteDetail` and `LoginPanel` are still imported eagerly and build into the
+   entry chunk. Put the four behind `React.lazy` + `Suspense` (one chunk per module, a small
+   fallback that keeps the layout still), so someone who only skims the feed never downloads
+   the composer, the graph layout or the sign-in panel, and record the entry-chunk drop from
+   `vite build` in this file.
+
 ## Next
 
 - Owner-approved cutover of `<v1-worker>` → Braidlog (DNS/custom domain,
