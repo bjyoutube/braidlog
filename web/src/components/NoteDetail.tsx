@@ -229,7 +229,7 @@ export function NoteDetail({
                       </button>
                     ) : null}
                   </div>
-                  <div className="flex shrink-0 flex-nowrap items-center justify-start gap-1">
+                  <div className="flex shrink-0 flex-wrap items-center justify-start gap-1">
                     {/* 사람이 가장 자주 쓰는 다섯 개를 왼쪽부터: 고정 → 복사 → 수정 → 삭제 → 공유 */}
                     <button
                       type="button"
@@ -238,7 +238,7 @@ export function NoteDetail({
                       aria-pressed={detail.pinned}
                       aria-label={detail.pinned ? t("note.unpin") : t("note.pin")}
                       title={detail.pinned ? t("note.unpin") : t("note.pin")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                       style={
                         detail.pinned
                           ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
@@ -257,7 +257,7 @@ export function NoteDetail({
                       disabled={detailBodyPending}
                       aria-label={copied ? t("note.copied") : t("note.copy")}
                       title={copied ? t("note.copied") : t("note.copy")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-progress disabled:opacity-45"
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-progress disabled:opacity-45"
                       style={{ color: "var(--muted)" }}
                     >
                       {copied ? <Check className="size-4 text-emerald-400" /> : <Copy className="size-4" />}
@@ -282,7 +282,7 @@ export function NoteDetail({
                       aria-pressed={editing}
                       aria-label={t("note.edit")}
                       title={demoMode ? t("note.editDemoNote") : t("note.edit")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                       style={editing ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)" } : { color: "var(--muted)" }}
                     >
                       <Pencil className="size-4" />
@@ -292,7 +292,7 @@ export function NoteDetail({
                       onClick={() => void openShare()}
                       aria-label={t("share.button")}
                       title={t("share.button")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
                       style={{ color: "var(--muted)" }}
                     >
                       <Share2 className="size-4" />
@@ -306,7 +306,7 @@ export function NoteDetail({
                       aria-pressed={detail.status === "archived"}
                       aria-label={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
                       title={detail.status === "archived" ? t("note.unarchive") : t("note.archive")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                       style={
                         detail.status === "archived"
                           ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-text)", borderColor: "var(--accent)" }
@@ -320,7 +320,7 @@ export function NoteDetail({
                       onClick={() => void openHistory()}
                       aria-label={t("history.title")}
                       title={t("history.title")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)]"
                       style={{ color: "var(--muted)" }}
                     >
                       <History className="size-4" />
@@ -331,7 +331,7 @@ export function NoteDetail({
                       disabled={demoMode || insightLoading || detailBodyPending}
                       aria-label={t("note.insightRun")}
                       title={demoMode ? t("note.insightDemoNote") : t("note.insightRun")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--accent-soft)] disabled:opacity-50 disabled:hover:bg-transparent"
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--accent-soft)] disabled:opacity-50 disabled:hover:bg-transparent"
                       style={{ color: "var(--accent-soft-text)" }}
                     >
                       <Sparkles className="size-4" />
@@ -344,7 +344,7 @@ export function NoteDetail({
                       disabled={demoMode}
                       aria-label={t("note.delete")}
                       title={demoMode ? t("note.deleteDemoNote") : t("note.delete")}
-                      className="stitch-btn h-10 w-10 justify-center border border-transparent p-0 text-red-500 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      className="stitch-btn ml-2 h-11 w-11 shrink-0 justify-center border border-transparent p-0 text-red-500 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                     >
                       <Trash2 className="size-4" />
                     </button>

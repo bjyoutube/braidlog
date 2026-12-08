@@ -208,7 +208,7 @@ function renderInline(
           type="button"
           onClick={() => onWikiClick?.(target)}
           className="rounded px-1 font-medium underline decoration-dotted underline-offset-2"
-          style={{ color: "var(--accent)", backgroundColor: "var(--surface-2)" }}
+          style={{ color: "var(--accent-soft-text)", backgroundColor: "var(--surface-2)" }}
         >
           [[{target}]]
         </button>,
@@ -228,7 +228,7 @@ function renderInline(
               type="button"
               onClick={() => onFileClick(mm[2], mm[1] || mm[2])}
               className="my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-dashed px-2.5 py-1.5 text-left text-xs"
-              style={{ borderColor: "var(--border)", color: "var(--accent)", backgroundColor: "var(--surface-2)" }}
+              style={{ borderColor: "var(--border)", color: "var(--accent-soft-text)", backgroundColor: "var(--surface-2)" }}
               title={mm[2]}
             >
               <span aria-hidden="true">📄</span>
@@ -270,7 +270,7 @@ function renderInline(
                 type="button"
                 onClick={() => onFileClick(mm[2], mm[1] || mm[2])}
                 className="inline-flex max-w-full items-center gap-1 rounded px-1 font-medium underline underline-offset-2"
-                style={{ color: "var(--accent)" }}
+                style={{ color: "var(--accent-soft-text)" }}
                 title={mm[2]}
               >
                 <span aria-hidden="true">📄</span>
@@ -285,7 +285,7 @@ function renderInline(
                 target="_blank"
                 rel="noreferrer noopener"
                 className="font-medium underline underline-offset-2"
-                style={{ color: "var(--accent)" }}
+                style={{ color: "var(--accent-soft-text)" }}
               >
                 {mm[1]}
               </a>,
@@ -425,7 +425,7 @@ export function MarkdownView({
                   }
                   return (
                     <li key={j} className="flex gap-2">
-                      <span style={{ color: "var(--accent)" }}>•</span>
+                      <span style={{ color: "var(--accent-soft-text)" }}>•</span>
                       <span className="min-w-0">{ri(item, `u${i}-${j}`)}</span>
                     </li>
                   );

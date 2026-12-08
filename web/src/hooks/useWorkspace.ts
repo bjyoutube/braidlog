@@ -258,6 +258,8 @@ export function useWorkspace() {
       setAccountMenuOpen(false);
       setAccountSub("none");
       setThemeMenuOpen(false);
+      setDrawerOpen(false);
+      setSearchOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -267,6 +269,67 @@ export function useWorkspace() {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     "Content-Type": "application/json",
   });
+
+  // --- Overlay accessibility: one place for focus trapping, scroll lock and Esc ----------------
+  // A dialog that lets Tab wander into the page behind it is unusable with a keyboard, and a
+  // sheet that leaves the list scrolling under it feels broken on a phone.
+  const dialogOpen =
+    deleteOpen || wikiPreview !== null || shareOpen || pwOpen || inviteOpen || trashOpen ||
+    historyOpen || importOpen || statsOpen || lightbox !== null || drawerOpen;
+  useEffect(() => {
+    if (!dialogOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const container = (): HTMLElement | null => {
+      const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')];
+      if (dialogs.length > 0) return dialogs[dialogs.length - 1];
+      return document.querySelector<HTMLElement>(".stitch-sidebar");
+    };
+    const focusables = (root: HTMLElement): HTMLElement[] =>
+      [...root.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )].filter((el) => el.offsetParent !== null || el === document.activeElement);
+
+    // Move the first focus into the overlay (so Esc/Tab start there, not in the page behind).
+    const active = document.activeElement;
+    const root = container();
+    if (root && !root.contains(active)) {
+      const first = focusables(root)[0];
+      first?.focus();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const node = container();
+      if (!node) return;
+      const items = focusables(node);
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const current = document.activeElement;
+      if (!node.contains(current)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && current === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && current === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [dialogOpen]);
 
   /** The list row (or activity row) as a detail shape: title, folder, actor and version at 0ms. */
   const shellFor = (id: string): MemoDetail | null => {

@@ -34,7 +34,8 @@
   --surface-2: #F0EDED;
   --border: #E2E8F0;
   --text: #1C1B1B;
-  --muted: #64748B;
+  /* #64748B read 4.09:1 on --surface-2; one step darker clears AA for secondary copy. */
+  --muted: #475569;
   --accent: #4F46E5;
   --accent-soft: rgba(79, 70, 229, 0.12);
   --accent-soft-text: #4338CA;
@@ -67,7 +68,9 @@
   --border: #284035;
   --text: #E2ECE7;
   --muted: #98B2A5;
-  --accent: #34D399;
+  /* White on #34D399 was 1.92:1. The deeper green keeps the primary button legible (5.48:1)
+     while the soft accent text above carries the lighter tone for body copy. */
+  --accent: #047857;
   --accent-soft: rgba(52, 211, 153, 0.15);
   --accent-soft-text: #6EE7B7;
   --badge: #34D399;
