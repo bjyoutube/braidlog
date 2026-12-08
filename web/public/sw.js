@@ -8,28 +8,19 @@
  * - Other same-origin static files use stale-while-revalidate.
  * - /api/ is never intercepted: a note body is private data with its own cache in the app.
  */
-const VERSION = "v3";
+const VERSION = "v4";
 const SHELL_CACHE = `braidlog-shell-${VERSION}`;
 const RUNTIME_CACHE = `braidlog-runtime-${VERSION}`;
 const SHELL_URLS = ["/", "/manifest.webmanifest"];
 const STATIC_FILE_RE = /\.(?:css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|webmanifest)$/i;
-
-async function precacheShell() {
-  const cache = await caches.open(SHELL_CACHE);
-  // One unreachable URL must not fail the whole install.
-  await Promise.all(SHELL_URLS.map((url) => cache.add(url).catch(() => null)));
-  // The shell's hashed entry files are what make it usable offline. A browser that installs the
-  // worker after the first paint never fetched them through it, so cache them from the HTML.
-  const shell = await cache.match("/");
-  if (!shell) return;
-  const html = await shell.clone().text();
-  const refs = new Set();
-  for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) refs.add(match[1]);
-  await Promise.all([...refs].map((ref) => cache.add(ref).catch(() => null)));
-}
+/** Old hashed assets must not pile up forever in the runtime cache across deploys. */
+const RUNTIME_LIMIT = 120;
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(precacheShell().catch(() => null));
+  // The install fails (and the previous worker stays in charge) when the shell itself cannot be
+  // cached. A half-installed worker that activates and deletes the last good cache is worse than
+  // an old worker: offline would then show a blank page.
+  event.waitUntil(precacheShell());
   self.skipWaiting();
 });
 
@@ -48,29 +39,57 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+async function precacheShell() {
+  const cache = await caches.open(SHELL_CACHE);
+  // One unreachable URL must not fail the whole install.
+  await Promise.all(SHELL_URLS.map((url) => cache.add(url).catch(() => null)));
+  const shell = await cache.match("/");
+  if (!shell) throw new Error("shell_not_cached");
+  // The shell's hashed entry files are what make it usable offline. A browser that installs the
+  // worker after the first paint never fetched them through it, so cache them from the HTML.
+  const html = await shell.clone().text();
+  const refs = new Set();
+  for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) refs.add(match[1]);
+  await Promise.all([...refs].map((ref) => cache.add(ref).catch(() => null)));
+}
+
 function isCacheable(response) {
   // Only a real, complete, same-origin answer is worth keeping.
   return Boolean(response) && response.ok && response.type === "basic" && !response.redirected;
 }
 
+async function trimRuntime(cache) {
+  const keys = await cache.keys();
+  if (keys.length <= RUNTIME_LIMIT) return;
+  // Cache.keys() is insertion order: drop the oldest entries first.
+  await Promise.all(keys.slice(0, keys.length - RUNTIME_LIMIT).map((request) => cache.delete(request))).catch(
+    () => null,
+  );
+}
+
 async function networkFirstNavigation(event) {
   try {
-    return await fetch(event.request);
+    const response = await fetch(event.request);
+    // A 5xx is not a page the reader can use either: fall back to the shell, as when offline.
+    if (response.ok || response.status < 500) return response;
   } catch {
-    const cached = await caches.match("/", { cacheName: SHELL_CACHE });
-    if (cached) return cached;
-    const any = await caches.match("/");
-    return any || Response.error();
+    // offline: the cached shell below
   }
+  const cached = (await caches.match("/", { cacheName: SHELL_CACHE })) || (await caches.match("/"));
+  return cached || Response.error();
 }
 
 async function cacheFirstAsset(event) {
-  const cache = await caches.open(RUNTIME_CACHE);
-  const cached = await cache.match(event.request);
+  const runtime = await caches.open(RUNTIME_CACHE);
+  // The shell pre-caches its entry files into SHELL_CACHE; checking only the runtime cache made
+  // an installed worker fail to serve exactly the files it had already stored.
+  const cached = (await runtime.match(event.request)) || (await caches.match(event.request));
   if (cached) return cached;
   try {
     const response = await fetch(event.request);
-    if (isCacheable(response)) event.waitUntil(cache.put(event.request, response.clone()).catch(() => null));
+    if (isCacheable(response)) {
+      event.waitUntil(runtime.put(event.request, response.clone()).then(() => trimRuntime(runtime)).catch(() => null));
+    }
     return response;
   } catch {
     return Response.error();
@@ -81,18 +100,17 @@ async function staleWhileRevalidate(event) {
   const cache = await caches.open(RUNTIME_CACHE);
   const cached = (await cache.match(event.request)) || (await caches.match(event.request));
   const network = fetch(event.request)
-    .then((response) => {
+    .then(async (response) => {
       if (isCacheable(response)) {
-        event.waitUntil(cache.put(event.request, response.clone()).catch(() => null));
+        await cache.put(event.request, response.clone()).catch(() => null);
+        await trimRuntime(cache);
       }
       return response;
     })
     .catch(() => cached || Response.error());
-  if (cached) {
-    event.waitUntil(network);
-    return cached;
-  }
-  return network;
+  // The revalidation belongs to this event's lifetime even when the cached copy answers.
+  event.waitUntil(network);
+  return cached || network;
 }
 
 self.addEventListener("fetch", (event) => {

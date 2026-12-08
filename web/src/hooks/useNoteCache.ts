@@ -82,12 +82,17 @@ function loadPersistedBodies(token: string): Map<string, MemoDetail> {
     for (const key of keys) {
       const raw = localStorage.getItem(key);
       if (!raw) continue;
-      const parsed = JSON.parse(raw) as { at?: number; detail?: MemoDetail };
-      if (!parsed?.detail || typeof parsed.at !== "number" || now - parsed.at > BODY_TTL_MS) {
+      // One corrupted entry must not stop the rest of the device cache from loading.
+      try {
+        const parsed = JSON.parse(raw) as { at?: number; detail?: MemoDetail };
+        if (!parsed?.detail || typeof parsed.at !== "number" || now - parsed.at > BODY_TTL_MS) {
+          localStorage.removeItem(key);
+          continue;
+        }
+        out.set(parsed.detail.id, parsed.detail);
+      } catch {
         localStorage.removeItem(key);
-        continue;
       }
-      out.set(parsed.detail.id, parsed.detail);
     }
   } catch {
     // storage disabled or quota exhausted: the memory cache still works
@@ -118,6 +123,25 @@ function clearPersistedBodies(token: string): void {
   }
 }
 
+/**
+ * A shared device must not keep an earlier reader's bodies: on a new session, every namespace
+ * except the active one is dropped (a reload as the same reader keeps its own).
+ */
+function clearOtherPersistedBodies(token: string): void {
+  const keep = bodyPrefix(token);
+  try {
+    const doomed: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      // Signed out (keep === ""): every reader's device copy goes.
+      if (key && key.startsWith(BODY_PREFIX) && (keep === "" || !key.startsWith(keep))) doomed.push(key);
+    }
+    for (const key of doomed) localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
 function persistBody(token: string, detail: MemoDetail): void {
   const prefix = bodyPrefix(token);
   if (!prefix || !detail?.id) return;
@@ -132,7 +156,12 @@ function persistBody(token: string, detail: MemoDetail): void {
       const key = localStorage.key(i);
       if (!key || !key.startsWith(prefix)) continue;
       const raw = localStorage.getItem(key) ?? "";
-      const at = Number(JSON.parse(raw || "{}").at) || 0;
+      let at = 0;
+      try {
+        at = Number((JSON.parse(raw || "{}") as { at?: number }).at) || 0;
+      } catch {
+        at = 0;
+      }
       entries.push({ key, at, size: key.length + raw.length });
       total += key.length + raw.length;
     }
@@ -145,7 +174,8 @@ function persistBody(token: string, detail: MemoDetail): void {
       }
     }
   } catch {
-    // QuotaExceeded: drop this note's device copy rather than failing the read.
+    // QuotaExceeded: drop only this note's device copy rather than failing the read — never a
+    // note that was already stored and is still valid.
     try {
       localStorage.removeItem(`${prefix}${detail.id}`);
     } catch {
@@ -210,9 +240,18 @@ export function useNoteCache(token: string): NoteCache {
       try {
         const res = await fetch(`/api/v1/pages/${encodeURIComponent(id)}`, { headers });
         if (!stillCurrent()) return { detail: null, status: "error" };
-        if (res.status === 304) return { detail: cached ?? null, status: "unchanged" };
+        if (res.status === 304) {
+          // Re-reading a note keeps it warm on the device: refresh its LRU slot and its age.
+          if (cached) {
+            remember(detailCacheRef.current, id, cached);
+            persistBody(token, cached);
+          }
+          return { detail: cached ?? null, status: "unchanged" };
+        }
         if (res.status === 404) {
+          // A deleted note must not come back from the device on the next offline open.
           detailCacheRef.current.delete(id);
+          removePersistedBody(token, id);
           return { detail: null, status: "notfound" };
         }
         if (!res.ok) return { detail: null, status: "error" };
@@ -222,6 +261,7 @@ export function useNoteCache(token: string): NoteCache {
         persistBody(token, loaded);
         return { detail: loaded, status: "ok" };
       } catch {
+        if (!stillCurrent()) return { detail: null, status: "error" };
         // Offline, a note read once still opens: the body the reader already saw is the body.
         return cached ? { detail: cached, status: "ok" } : { detail: null, status: "error" };
       } finally {
@@ -251,6 +291,9 @@ export function useNoteCache(token: string): NoteCache {
         if (generationRef.current !== generation) return { rows: null, status: "error" };
         remember(commentsCacheRef.current, id, rows);
         commentsAtRef.current.set(id, Date.now());
+        for (const key of commentsAtRef.current.keys()) {
+          if (!commentsCacheRef.current.has(key)) commentsAtRef.current.delete(key);
+        }
         return { rows, status: "ok" };
       } catch {
         return { rows: null, status: "error" };
@@ -275,6 +318,10 @@ export function useNoteCache(token: string): NoteCache {
   const rememberComments = (id: string, rows: CommentRow[]) => {
     remember(commentsCacheRef.current, id, rows);
     commentsAtRef.current.set(id, Date.now());
+    // `remember` evicts the oldest body past the cap; its timestamp goes with it.
+    for (const key of commentsAtRef.current.keys()) {
+      if (!commentsCacheRef.current.has(key)) commentsAtRef.current.delete(key);
+    }
   };
 
   /** Warm one note's body (and its comments) without touching the screen — the tap opens at 0ms. */
@@ -341,9 +388,15 @@ export function useNoteCache(token: string): NoteCache {
   const previousTokenRef = useRef<string | null>(null);
   useEffect(() => {
     clear();
-    // The namespace that is being left behind is the previous token's, not this one's.
-    if (previousTokenRef.current) clearPersistedBodies(previousTokenRef.current);
+    // The namespace that is being left behind is the previous token's, not this one's. A
+    // re-run for the same token (StrictMode) must not wipe what it is about to read.
+    if (previousTokenRef.current && previousTokenRef.current !== token) {
+      clearPersistedBodies(previousTokenRef.current);
+    }
     previousTokenRef.current = token;
+    // Any namespace that is not this session's goes too, including one left by an earlier sign-in
+    // on this device (the token effect never saw it, because that was a previous page load).
+    clearOtherPersistedBodies(token);
     if (token) {
       for (const [id, detail] of loadPersistedBodies(token)) {
         detailCacheRef.current.set(id, detail);
