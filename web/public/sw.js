@@ -8,20 +8,28 @@
  * - Other same-origin static files use stale-while-revalidate.
  * - /api/ is never intercepted: a note body is private data with its own cache in the app.
  */
-const VERSION = "v2";
+const VERSION = "v3";
 const SHELL_CACHE = `braidlog-shell-${VERSION}`;
 const RUNTIME_CACHE = `braidlog-runtime-${VERSION}`;
 const SHELL_URLS = ["/", "/manifest.webmanifest"];
 const STATIC_FILE_RE = /\.(?:css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|webmanifest)$/i;
 
+async function precacheShell() {
+  const cache = await caches.open(SHELL_CACHE);
+  // One unreachable URL must not fail the whole install.
+  await Promise.all(SHELL_URLS.map((url) => cache.add(url).catch(() => null)));
+  // The shell's hashed entry files are what make it usable offline. A browser that installs the
+  // worker after the first paint never fetched them through it, so cache them from the HTML.
+  const shell = await cache.match("/");
+  if (!shell) return;
+  const html = await shell.clone().text();
+  const refs = new Set();
+  for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) refs.add(match[1]);
+  await Promise.all([...refs].map((ref) => cache.add(ref).catch(() => null)));
+}
+
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      // One unreachable URL must not fail the whole install.
-      .then((cache) => Promise.all(SHELL_URLS.map((url) => cache.add(url).catch(() => null))))
-      .catch(() => null),
-  );
+  event.waitUntil(precacheShell().catch(() => null));
   self.skipWaiting();
 });
 

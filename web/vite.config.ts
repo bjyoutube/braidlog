@@ -8,6 +8,10 @@ import tailwindcss from "@tailwindcss/vite";
 // first page load small and lets the heavy renderer build run on its own.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // A per-build id, used as the service worker's registration query: a new deploy must make the
+  // browser re-fetch sw.js and re-cache the shell it points at, even when the worker file itself
+  // did not change.
+  define: { __BRAIDLOG_BUILD__: JSON.stringify(new Date().toISOString()) },
   server: {
     proxy: {
       "/api": "http://127.0.0.1:8787",

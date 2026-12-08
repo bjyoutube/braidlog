@@ -43,6 +43,117 @@ export interface NoteCache {
 /** Bodies and discussions kept per session: enough for the list a thumb walks, bounded. */
 export const NOTE_CACHE_LIMIT = 50;
 
+/**
+ * Read bodies are also kept on the device, so a note read once opens offline.
+ *
+ * One namespace per credential (`sn2.body.v1.<hash>.<id>`), seven days, and a hard byte budget:
+ * a phone's localStorage is ~5 MB for everything, and a signed-out reader's notes must not sit
+ * there for the next person. The token itself is never part of the key.
+ */
+const BODY_PREFIX = "sn2.body.v1.";
+const BODY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const BODY_MAX_BYTES = 1_200_000;
+const BODY_MAX_CHARS = 200_000;
+
+function tokenHash(token: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(36);
+}
+
+function bodyPrefix(token: string): string {
+  return token ? `${BODY_PREFIX}${tokenHash(token)}.` : "";
+}
+
+function loadPersistedBodies(token: string): Map<string, MemoDetail> {
+  const out = new Map<string, MemoDetail>();
+  const prefix = bodyPrefix(token);
+  if (!prefix) return out;
+  try {
+    const now = Date.now();
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(prefix)) keys.push(key);
+    }
+    for (const key of keys) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { at?: number; detail?: MemoDetail };
+      if (!parsed?.detail || typeof parsed.at !== "number" || now - parsed.at > BODY_TTL_MS) {
+        localStorage.removeItem(key);
+        continue;
+      }
+      out.set(parsed.detail.id, parsed.detail);
+    }
+  } catch {
+    // storage disabled or quota exhausted: the memory cache still works
+  }
+  return out;
+}
+
+function removePersistedBody(token: string, id: string): void {
+  try {
+    localStorage.removeItem(`${bodyPrefix(token)}${id}`);
+  } catch {
+    // ignore
+  }
+}
+
+function clearPersistedBodies(token: string): void {
+  const prefix = bodyPrefix(token);
+  if (!prefix) return;
+  try {
+    const doomed: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(prefix)) doomed.push(key);
+    }
+    for (const key of doomed) localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+function persistBody(token: string, detail: MemoDetail): void {
+  const prefix = bodyPrefix(token);
+  if (!prefix || !detail?.id) return;
+  // A huge note would eat the whole budget: the list cache and the memory copy remain.
+  if ((detail.content_md ?? "").length > BODY_MAX_CHARS) return;
+  try {
+    localStorage.setItem(`${prefix}${detail.id}`, JSON.stringify({ at: Date.now(), detail }));
+    // Enforce the byte budget oldest-first, so a long reading session cannot fill the phone.
+    const entries: Array<{ key: string; at: number; size: number }> = [];
+    let total = 0;
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      const raw = localStorage.getItem(key) ?? "";
+      const at = Number(JSON.parse(raw || "{}").at) || 0;
+      entries.push({ key, at, size: key.length + raw.length });
+      total += key.length + raw.length;
+    }
+    if (total > BODY_MAX_BYTES) {
+      entries.sort((a, b) => a.at - b.at);
+      for (const entry of entries) {
+        if (total <= BODY_MAX_BYTES) break;
+        localStorage.removeItem(entry.key);
+        total -= entry.size;
+      }
+    }
+  } catch {
+    // QuotaExceeded: drop this note's device copy rather than failing the read.
+    try {
+      localStorage.removeItem(`${prefix}${detail.id}`);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function remember<T>(map: Map<string, T>, key: string, value: T): void {
   map.delete(key);
   map.set(key, value);
@@ -108,9 +219,11 @@ export function useNoteCache(token: string): NoteCache {
         const loaded = (await res.json()) as MemoDetail;
         if (!stillCurrent()) return { detail: null, status: "error" };
         remember(detailCacheRef.current, id, loaded);
+        persistBody(token, loaded);
         return { detail: loaded, status: "ok" };
       } catch {
-        return { detail: null, status: "error" };
+        // Offline, a note read once still opens: the body the reader already saw is the body.
+        return cached ? { detail: cached, status: "ok" } : { detail: null, status: "error" };
       } finally {
         // Only this request may clear its own slot: a newer request for the same note (issued
         // after `clear()`) must keep its in-flight entry.
@@ -202,15 +315,21 @@ export function useNoteCache(token: string): NoteCache {
   const detailOf = (id: string) => detailCacheRef.current.get(id);
   const setDetail = (id: string, next: MemoDetail) => {
     remember(detailCacheRef.current, id, next);
+    persistBody(token, next);
   };
   const patchDetail = (id: string, patch: (prev: MemoDetail) => MemoDetail) => {
     const prev = detailCacheRef.current.get(id);
-    if (prev) remember(detailCacheRef.current, id, patch(prev));
+    if (prev) {
+      const next = patch(prev);
+      remember(detailCacheRef.current, id, next);
+      persistBody(token, next);
+    }
   };
   const commentsOf = (id: string) => commentsCacheRef.current.get(id);
   const commentsAge = (id: string) => commentsAtRef.current.get(id) ?? 0;
   const forgetDetail = (id: string) => {
     detailCacheRef.current.delete(id);
+    removePersistedBody(token, id);
   };
   const forgetComments = (id: string) => {
     commentsCacheRef.current.delete(id);
@@ -219,8 +338,17 @@ export function useNoteCache(token: string): NoteCache {
 
   // A different credential is a different reader: nothing cached under the old one may be shown
   // to the next person who signs in on this tab.
+  const previousTokenRef = useRef<string | null>(null);
   useEffect(() => {
     clear();
+    // The namespace that is being left behind is the previous token's, not this one's.
+    if (previousTokenRef.current) clearPersistedBodies(previousTokenRef.current);
+    previousTokenRef.current = token;
+    if (token) {
+      for (const [id, detail] of loadPersistedBodies(token)) {
+        detailCacheRef.current.set(id, detail);
+      }
+    }
     // `clear` only touches refs; it is stable enough for this effect's purpose.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
