@@ -347,7 +347,7 @@ npm run dev:demo  # 데모 노트가 시드된 읽기 전용 인스턴스 → ht
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 138/138 계약 테스트 (tests/contract.test.ts)
+npm test          # 139/139 계약 테스트 (tests/contract.test.ts)
 npm run bench
 ```
 

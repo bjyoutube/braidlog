@@ -1,6 +1,6 @@
 # Braidlog Roadmap
 
-> Last updated: 2026-12-08 (v2 roadmap batch — base: `main` `83d3069`)
+> Last updated: 2026-12-09 (loading-speed batch — base: `main` `fd3e0e8`)
 
 ## Near-term Product Roadmap — delivered 2026-12-08
 
@@ -66,32 +66,35 @@
 
 ## Near-term Product Roadmap — next
 
-### Loading speed, end to end (four tiers)
+### Loading speed, end to end (four tiers) — delivered 2026-12-09
 
 A first paint is only half of it: a return visit should show the list before the network answers,
-and a Korean reader should not pay a trans-Pacific round trip per request. Four tiers, in the
-order they pay off:
+and a Korean reader should not pay a trans-Pacific round trip per request. Delivered, with the
+first-paint JS the entry now costs (measured with `vite build` + the static-import closure of
+`dist-web/index.html`, gzip level 9): **462.3 kB raw / 135.3 kB gzip → 400.3 kB raw / 120.8 kB
+gzip** in three preloaded files, and the entry chunk itself **462.3 → 163.2 kB** (135.3 → 49.0 kB
+gzip) because four screens and the markdown stack left it.
 
-1. **Entry bundle & chunks** — `DocViewerDialog` and `/viewer-test` are already lazy chunks, but
-   `Modals`, `GraphView`, `NoteDetail` and `LoginPanel` are still imported eagerly and build into
-   the entry chunk. Put the four behind `React.lazy` + `Suspense` (one chunk per module, a small
-   layout-stable fallback), split vendor code with Vite `manualChunks` (`react`, `lucide-react`,
-   the markdown/mermaid stack), and warm the next chunk in idle time (`requestIdleCallback`) or
-   on first touch (`touchstart`), so opening a note or the composer never waits for a download.
-2. **List and sidebar 0ms SWR cache** — a note opens at 0ms from the in-memory cache today;
-   extend the same stale-while-revalidate rule to the first paint of the list (`/api/v1/query`),
-   folders, tags and the activity feed: keep the last snapshot in `localStorage`/IndexedDB,
-   render it immediately, then revalidate in the background with the stored `ETag` (a 304 keeps
-   the revalidation free).
-3. **Instant folder/tag/search filtering** — filtering by folder, tag or text runs on the list
-   the client already has: filter locally first and let the server answer confirm or extend it,
-   so a keystroke or a tag tap never shows a spinner.
-4. **Closer region & static assets (Korea RTT)** — place the Worker and the D1 database near
-   Korean readers (Cloudflare `apac` location hint, D1 read replication where the plan allows)
-   instead of a trans-Pacific round trip per request; serve the hashed `/assets` and `/viewer`
-   files with `Cache-Control: public, max-age=31536000, immutable` in `web/public/_headers`; and
-   stop the two `@import` font stylesheets (jsdelivr Pretendard, Google Fonts) from blocking first
-   paint — `preconnect` + `font-display: swap`, or self-host the subsets.
+1. **Entry bundle & chunks** — ✅ `Modals`, `NoteDetail`/`PublicNotePage`, `GraphView` and
+   `LoginPanel` are `React.lazy` chunks behind `Suspense` with layout-stable skeletons
+   (`PaneSkeleton`, `GraphSkeleton`); `manualChunks` splits `vendor-react`, `vendor-icons` and
+   `vendor-markdown` (mermaid/cytoscape/d3/file-viewer stay on-demand); `lib/prefetch-chunks.ts`
+   warms the four chunks in `requestIdleCallback` (1.2 s fallback) or on the first
+   `pointerdown`/`touchstart`/`keydown`.
+2. **List and sidebar 0ms SWR cache** — ✅ `web/src/hooks/useListCache.ts` keeps the last answer
+   per credential namespace (`sn2.lc.v1.<fnv1a(token)>.<key>`, 7-day expiry, 512 KiB cap) and
+   `loadList`/`loadFolders`/`loadTags`/`loadActivity` paint it without a skeleton, then revalidate
+   with `If-None-Match`; the four read routes answer a weak `ETag` and 304 (`Vary: Authorization`,
+   `Cache-Control: no-cache`) — contract test 133. Offline keeps the painted list, sign-out clears
+   every snapshot.
+3. **Instant folder/tag/search filtering** — ✅ `visibleItems` derives from the rows already on the
+   client: a pending keystroke filters `allItems` in the same frame, tag and folder narrow locally
+   (a folder only when the held rows cover it), and the server answer still replaces the list.
+4. **Static assets & fonts (Korea RTT)** — ✅ web side: `/assets/*` and `/viewer/*` are
+   `public, max-age=31536000, immutable` in `web/public/_headers`; the two `@import` font
+   stylesheets left `themes.css` for `lib/fonts.ts` (preconnect in `index.html`, injected after
+   first paint, `<noscript>` fallback), so CSS no longer blocks on jsdelivr/Google. Region
+   placement (`apac` hint, D1 read replication) is a deploy decision and remains open.
 
 ## Next
 
