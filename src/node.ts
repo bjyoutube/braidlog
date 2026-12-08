@@ -40,6 +40,7 @@ const app = createSupernoteApp({
   bootstrapTokens: Object.keys(bootstrapTokens).length > 0 ? bootstrapTokens : undefined,
   buildSha: process.env.BUILD_SHA ?? "node-local",
   readOnlyDemo,
+  humanActors: process.env.HUMAN_ACTORS,
 });
 
 // Serve the built web client (dist-web) when it exists, so `npm run dev:demo`

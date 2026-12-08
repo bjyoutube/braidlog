@@ -2,6 +2,7 @@ import { createSupernoteApp, withSecurityHeaders } from "./app.js";
 import type { AiAdapter } from "./storage/adapter.js";
 import { R2BlobAdapter } from "./storage/blob-adapter.js";
 import { CloudflareVectorAdapter, D1StorageAdapter } from "./storage/d1-adapter.js";
+import { HUMAN_AUTH_DDL, SHARE_DDL } from "./storage/schema.js";
 
 export interface Env {
   DB: D1Database;
@@ -13,6 +14,8 @@ export interface Env {
   XAI_API_KEY?: string;
   BOOTSTRAP_TOKEN?: string;
   BOOTSTRAP_READ_TOKEN?: string;
+  /** Extra human ids for the actor badge, comma-separated (`humanActors` in note-utils.ts). */
+  HUMAN_ACTORS?: string;
   BUILD_SHA?: string;
   DEPLOYED_AT?: string;
   READ_ONLY_DEMO?: string;
@@ -70,6 +73,23 @@ function createWorkerAi(env: Env): AiAdapter | undefined {
   };
 }
 
+/** Memoised per isolate: the DDL runs once, and every later request skips it. */
+let extraSchemaReady: Promise<void> | null = null;
+function ensureHumanSchema(db: D1Database): Promise<void> {
+  if (!extraSchemaReady) {
+    extraSchemaReady = db
+      .batch([...HUMAN_AUTH_DDL, ...SHARE_DDL].map((sql) => db.prepare(sql)))
+      .then(() => undefined)
+      .catch((err) => {
+        // Let the next request try again instead of caching a failure forever.
+        extraSchemaReady = null;
+        console.error("human_auth_schema_failed", err instanceof Error ? err.message : String(err));
+        throw err;
+      });
+  }
+  return extraSchemaReady;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const url = new URL(request.url);
@@ -97,7 +117,11 @@ export default {
       buildSha: env.BUILD_SHA,
       deployedAt: env.DEPLOYED_AT,
       readOnlyDemo: env.READ_ONLY_DEMO === "true",
+      humanActors: env.HUMAN_ACTORS,
       bootstrapTokens: Object.keys(bootstrapTokens).length > 0 ? bootstrapTokens : undefined,
+      // The human sign-in tables are created on first use when `wrangler d1 migrations apply`
+      // could not run (a deploy-only API token cannot touch D1). See storage/schema.ts.
+      ensureHumanSchema: () => ensureHumanSchema(env.DB),
     });
     return app.fetch(request, env, ctx);
   },

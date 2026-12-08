@@ -428,6 +428,51 @@ export function extractWikilinks(md: string): string[] {
   return [...out];
 }
 
+/**
+ * The key a `[[Wikilink]]` resolves on: case- and whitespace-insensitive, NFC-normalised.
+ * `wikilink_refs` stores this key so an inbound lookup is an index hit instead of a full scan.
+ */
+export function wikilinkKey(title: string): string {
+  return title.trim().normalize("NFC").toLowerCase();
+}
+
+/**
+ * Who a note's `last_actor` (or a comment's author) is.
+ *
+ * A token has no kind column, so this is a naming convention: a token named with one of the
+ * generic owner words below (`human`, `owner`, `admin`, …) is a person, anything else is an
+ * agent (`muse`, `codex`, …) and the web UI shows it with a 🤖 badge (C3).
+ *
+ * A deployment adds its own people without putting their handles in the source: `humanActorSet`
+ * takes the comma-separated `HUMAN_ACTORS` secret (see `.dev.vars.example`), and the app adds
+ * the `agent_id` of anyone who signs in, so a person's notes are still marked as theirs.
+ */
+export const DEFAULT_HUMAN_ACTORS = ["human", "owner", "admin", "user", "web", "ui"] as const;
+
+const DEFAULT_HUMAN_ACTOR_SET: ReadonlySet<string> = new Set(DEFAULT_HUMAN_ACTORS);
+
+/** The allowlist for one app instance: the generic words plus a deployment's own ids. */
+export function humanActorSet(extra?: string | readonly string[] | null): Set<string> {
+  const ids: readonly unknown[] = Array.isArray(extra) ? extra : String(extra ?? "").split(",");
+  const set = new Set<string>(DEFAULT_HUMAN_ACTORS);
+  for (const raw of ids) {
+    const id = String(raw ?? "").trim().toLowerCase();
+    if (id) set.add(id);
+  }
+  return set;
+}
+
+export function classifyActor(
+  actor: unknown,
+  humanActors: ReadonlySet<string> = DEFAULT_HUMAN_ACTOR_SET,
+): "human" | "agent" {
+  const id = String(actor ?? "").trim().toLowerCase();
+  if (!id) return "human";
+  if (humanActors.has(id)) return "human";
+  if (/^(human|user|owner)[-_:. ]/.test(id)) return "human";
+  return "agent";
+}
+
 export function parseToonPayload(text: string): { content: string; tags?: string[]; actor?: string } {
   // Compact TOON line format: `@actor|tag1,tag2|body` or plain markdown
   const m = /^@([a-zA-Z0-9_-]+)\|([^|]*)\|([\s\S]+)$/.exec(text.trim());
@@ -461,9 +506,11 @@ async function deflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
 export const ZIP_LIMITS = {
   maxEntries: 5_000,
   maxEntryBytes: 64 * 1024 * 1024,
-  // A Cloudflare Worker has 128 MB of memory and building a ZIP needs the raw entries plus the
-  // archive itself: 48 MiB of source data stays well inside that, where 256 MiB could never fit.
-  maxTotalBytes: 48 * 1024 * 1024,
+  // A Cloudflare Worker has 128 MB of memory and building a ZIP needs the raw entries, the
+  // deflated copies and the final archive at once (~2.5x the raw size at peak). 32 MiB keeps
+  // that peak near 80 MB — inside the limit even for incompressible notes — where the old
+  // 48 MiB cap could approach it. (Audit #2, follow-up of `83d3069`.)
+  maxTotalBytes: 32 * 1024 * 1024,
 } as const;
 
 export class ZipLimitError extends Error {
