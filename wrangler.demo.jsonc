@@ -9,7 +9,7 @@
     "directory": "./dist-web",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/llms.txt"]
+    "run_worker_first": ["/api/*", "/llms.txt", "/assets/*", "/viewer/*", "/vendor/*"]
   },
   "vars": {
     "BUILD_SHA": "v2.0.0-demo",
