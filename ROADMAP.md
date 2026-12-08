@@ -37,7 +37,7 @@
   is guarded with `AND NOT EXISTS (… memo_id, version)`, so two identical concurrent PUTs leave
   exactly one row (test 127).
 - **[Docs] Contract test counts** — ✅ `README.md`, `README.ko.md`, `README.ja.md`,
-  `README.zh.md` and `docs/GROK_FOR_BUILDERS.md` all state the current suite size (134).
+  `README.zh.md` and `docs/GROK_FOR_BUILDERS.md` all state the current suite size (138).
 
 ## Supernote v1 → v2 feature port — delivered 2026-12-08
 
