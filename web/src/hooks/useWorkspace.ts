@@ -15,6 +15,7 @@ import { compressImage, formatBytes } from "../lib/image-compress";
 import { animateDetailIn, animateFade, animateIn } from "../lib/motion";
 import { agentOnboardingPrompt, blobToDataUrl, headingsOf, previewSummary, readInviteToken, tagsOf } from "../lib/note-utils";
 import { useNoteCache } from "./useNoteCache";
+import { listCacheKey, useListCache } from "./useListCache";
 import type {
   ActivityRow,
   CommentsFetch,
@@ -28,6 +29,23 @@ import type {
   TrashRow,
   ViewScope,
 } from "../types";
+
+// The shapes the list surfaces come back with, as far as the cache needs to know them.
+interface ListPageBody {
+  items: MemoSummary[];
+  total?: number;
+  next_cursor?: string | null;
+}
+interface FolderListBody {
+  items?: FolderRow[];
+  paths?: string[];
+}
+interface TagListBody {
+  items?: Array<{ tag: string; count: number }>;
+}
+interface ActivityListBody {
+  items?: ActivityRow[];
+}
 
 export function useWorkspace() {
   const [locale, setLocale] = useState<Locale>(() => (localStorage.getItem("sn2.locale") as Locale) || "ko");
@@ -132,6 +150,9 @@ export function useWorkspace() {
   // everything when the credential changes, because a different reader is a different session.
   const cache = useNoteCache(token);
   const { readDetail, readComments, prefetchDetail, rememberComments, warmTopNotes } = cache;
+  // The list surfaces' snapshot cache: the note list, the folder tree, the tag counts and the
+  // activity feed paint from the last answer in 0 ms and revalidate behind it with If-None-Match.
+  const listCache = useListCache(token);
 
   // True while the pane shows a note whose body has not arrived yet (title/actor from the list).
   const [detailBodyPending, setDetailBodyPending] = useState(false);
@@ -314,7 +335,25 @@ export function useWorkspace() {
       return;
     }
     if (wantedScope === "graph") return;
-    setListLoading(true);
+    // One snapshot per (search, scope, folder, actor, tag). A search answer is per-keystroke and
+    // stays on the network; every scope the reader lands on is cached.
+    const wantedTag = opts?.tag !== undefined ? opts.tag : tagFilter;
+    const snapshotKey = q.trim()
+      ? null
+      : listCacheKey({ surface: "query", scope: wantedScope, folder: wantedFolder, actor: wantedActor, tag: wantedTag });
+    // 0ms paint: the list this reader last saw in this scope, drawn before the network answers.
+    const snapshot = snapshotKey ? listCache.peek<ListPageBody>(snapshotKey) : null;
+    if (snapshot) {
+      setItems(snapshot.body.items);
+      setTotalNotes(Number(snapshot.body.total ?? snapshot.body.items.length));
+      setNextCursor(snapshot.body.next_cursor ?? null);
+      setAllItems(snapshot.body.items);
+      setWorkspaceTotal(Number(snapshot.body.total ?? snapshot.body.items.length));
+      setListError(null);
+      setListLoading(false);
+    } else {
+      setListLoading(true);
+    }
     try {
       const params = new URLSearchParams({ limit: "40" });
       if (q.trim()) params.set("q", q.trim());
@@ -322,9 +361,15 @@ export function useWorkspace() {
       if (wantedFolder !== null) params.set("folder", wantedFolder);
       if (wantedActor) params.set("actor", wantedActor);
       // #12: the tag filter is a server-side scope, so it reaches notes past the first page.
-      const wantedTag = opts?.tag !== undefined ? opts.tag : tagFilter;
       if (wantedTag) params.set("tag", wantedTag);
-      const res = await fetch(`/api/v1/query?${params.toString()}`, { headers: authHeaders() });
+      const headers: Record<string, string> = authHeaders();
+      // The background pass costs a 304 when nothing moved, so the painted snapshot stays.
+      if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
+      const res = await fetch(`/api/v1/query?${params.toString()}`, { headers });
+      if (res.status === 304) {
+        setListError(null);
+        return;
+      }
       if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
         // A stale token in storage must not hide the public demo notes.
         setToken("demo-public-readonly");
@@ -341,7 +386,7 @@ export function useWorkspace() {
         setListError("error");
         return;
       }
-      const data = await res.json();
+      const data = (await res.json()) as ListPageBody;
       const list = (data.items ?? []) as MemoSummary[];
       const tot = Number(data.total ?? list.length);
       // A row that moved on (another writer, another device) makes its cached body stale: drop it
@@ -354,11 +399,16 @@ export function useWorkspace() {
       setTotalNotes(tot);
       // Keyset cursor from `/api/v1/query` (list mode): a workspace bigger than one page
       // keeps the rest one press away instead of silently ending at 40 notes.
-      setNextCursor((data.next_cursor as string | null | undefined) ?? null);
+      const nextCursor = data.next_cursor ?? null;
+      setNextCursor(nextCursor);
       setListError(null);
       if (!q.trim()) {
         setAllItems(list);
         setWorkspaceTotal(tot);
+        // Keep the snapshot honest with the ETag it arrived with, so the next visit is a 304.
+        if (snapshotKey) {
+          listCache.put(snapshotKey, { items: list, total: tot, next_cursor: nextCursor }, res.headers.get("ETag"));
+        }
       }
       // Fresh folder counts and tag counts keep the sidebar in step with edits made elsewhere.
       void loadFolders();
@@ -366,36 +416,62 @@ export function useWorkspace() {
       // The five notes a thumb is most likely to hit next, fetched while the reader scans the list.
       if (!q.trim() && !wantedTag) warmTopNotes(list);
     } catch {
-      setListError("error");
+      // Offline with a snapshot on screen: the list the reader last saw beats an empty one.
+      if (!snapshot) setListError("error");
     } finally {
       setListLoading(false);
     }
   };
 
   const loadActivity = async () => {
-    setActivityLoading(true);
+    const key = listCacheKey({ surface: "activity", limit: 80 });
+    // The feed paints from the last timeline, then revalidates behind it.
+    const snapshot = listCache.peek<ActivityListBody>(key);
+    if (snapshot) {
+      setActivityRows(snapshot.body.items ?? []);
+      setActivityError(false);
+      setActivityLoading(false);
+    } else {
+      setActivityLoading(true);
+    }
     setActivityError(false);
+    const headers: Record<string, string> = authHeaders();
+    if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
     try {
-      const res = await fetch("/api/v1/activity?limit=80", { headers: authHeaders() });
+      const res = await fetch("/api/v1/activity?limit=80", { headers });
+      if (res.status === 304) return;
       if (!res.ok) {
         setActivityError(true);
         return;
       }
-      const data = await res.json();
-      setActivityRows((data.items ?? []) as ActivityRow[]);
+      const data = (await res.json()) as ActivityListBody;
+      const rows = (data.items ?? []) as ActivityRow[];
+      listCache.put(key, { items: rows }, res.headers.get("ETag"));
+      setActivityRows(rows);
     } catch {
       // #17: a failure is a state of its own — not the same as "no activity yet".
-      setActivityError(true);
+      // A painted snapshot is not a failure the reader needs to see.
+      if (!snapshot) setActivityError(true);
     } finally {
       setActivityLoading(false);
     }
   };
 
   const loadFolders = async () => {
+    const key = listCacheKey({ surface: "folders" });
+    const snapshot = listCache.peek<FolderListBody>(key);
+    if (snapshot) {
+      setFolders(snapshot.body.items ?? []);
+      setFolderPaths(snapshot.body.paths ?? []);
+    }
+    const headers: Record<string, string> = authHeaders();
+    if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
     try {
-      const res = await fetch("/api/v1/folders", { headers: authHeaders() });
+      const res = await fetch("/api/v1/folders", { headers });
+      if (res.status === 304) return;
       if (!res.ok) return;
-      const data = await res.json();
+      const data = (await res.json()) as FolderListBody;
+      listCache.put(key, { items: data.items ?? [], paths: data.paths ?? [] }, res.headers.get("ETag"));
       setFolders((data.items ?? []) as FolderRow[]);
       setFolderPaths((data.paths ?? []) as string[]);
     } catch {
@@ -404,11 +480,19 @@ export function useWorkspace() {
   };
 
   const loadTags = async () => {
+    const key = listCacheKey({ surface: "tags" });
+    const snapshot = listCache.peek<TagListBody>(key);
+    if (snapshot) setGlobalTags((snapshot.body.items ?? []).filter((row) => row && typeof row.tag === "string"));
+    const headers: Record<string, string> = authHeaders();
+    if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
     try {
-      const res = await fetch("/api/v1/tags", { headers: authHeaders() });
+      const res = await fetch("/api/v1/tags", { headers });
+      if (res.status === 304) return;
       if (!res.ok) return;
-      const data = await res.json();
-      setGlobalTags(((data.items ?? []) as Array<{ tag: string; count: number }>).filter((row) => row && typeof row.tag === "string"));
+      const data = (await res.json()) as TagListBody;
+      const items = (data.items ?? []).filter((row) => row && typeof row.tag === "string");
+      listCache.put(key, { items }, res.headers.get("ETag"));
+      setGlobalTags(items);
     } catch {
       // the tag list is navigation chrome; the local counts still render
     }
@@ -470,6 +554,9 @@ export function useWorkspace() {
       // offline: the local token is still dropped below
     }
     localStorage.removeItem("sn2.token");
+    // A different reader must not find the last one's list, folders, tags or activity on screen
+    // or in storage.
+    listCache.clear();
     setAccountMenuOpen(false);
     setAccountSub("none");
     setDetail(null);
@@ -796,6 +883,7 @@ export function useWorkspace() {
     }
     void loadList("");
     void loadFolders();
+    void loadTags();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
