@@ -7,15 +7,12 @@
  * `hooks/useNoteCache`, and the pure helpers under `lib/` and `types.ts`.
  */
 
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { ArrowLeft, Home, LayoutGrid, Menu, Palette, Search } from "lucide-react";
-import { GraphView } from "./lib/graph-view";
 import { roleLabel } from "./lib/note-utils";
-import { LoginPanel } from "./components/LoginPanel";
+import { warmAppChunks, warmOnFirstInteraction } from "./lib/prefetch-chunks";
 import { Sidebar } from "./components/Sidebar";
 import { ActivityFeed, NoteFeed } from "./components/NoteFeed";
-import { NoteDetail, PublicNotePage } from "./components/NoteDetail";
-import { Modals } from "./components/Modals";
 import { useWorkspace } from "./hooks/useWorkspace";
 import { THEMES } from "./types";
 
@@ -23,6 +20,48 @@ import { THEMES } from "./types";
 // downloads it (C1). The 390px viewer-test page rides on the same chunk.
 const DocViewerDialog = lazy(() => import("./lib/doc-viewer"));
 const ViewerTest = lazy(() => import("./lib/viewer-test"));
+
+// Secondary screens and modals stay out of the entry chunk; idle/interaction warming loads them.
+const Modals = lazy(() => import("./components/Modals").then((m) => ({ default: m.Modals })));
+const NoteDetail = lazy(() => import("./components/NoteDetail").then((m) => ({ default: m.NoteDetail })));
+const PublicNotePage = lazy(() => import("./components/NoteDetail").then((m) => ({ default: m.PublicNotePage })));
+const GraphView = lazy(() => import("./lib/graph-view").then((m) => ({ default: m.GraphView })));
+const LoginPanel = lazy(() => import("./components/LoginPanel").then((m) => ({ default: m.LoginPanel })));
+
+function PaneSkeleton({ label }: { label: string }) {
+  return (
+    <div
+      className="mx-auto max-w-3xl rounded-2xl border p-4 sm:p-6"
+      style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+      aria-busy="true"
+    >
+      <div className="flex items-center justify-between gap-2 border-b pb-3" style={{ borderColor: "var(--border)" }}>
+        <div className="sn2-skeleton h-3 w-36 rounded-full" />
+        <div className="sn2-skeleton h-3 w-20 rounded-full" />
+      </div>
+      <div className="sn2-skeleton mt-4 h-6 w-2/3 rounded-lg" />
+      <div className="mt-4 flex flex-col gap-2.5">
+        {[94, 78, 88, 64, 36].map((width, i) => (
+          <div key={i} className="sn2-skeleton h-3 rounded-full" style={{ width: `${width}%` }} />
+        ))}
+      </div>
+      <span className="sr-only">{label}</span>
+    </div>
+  );
+}
+
+function GraphSkeleton({ label }: { label: string }) {
+  return (
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-3" aria-busy="true">
+      <div className="sn2-skeleton h-[3px] w-full rounded-full" />
+      <div
+        className="sn2-skeleton h-[320px] w-full rounded-2xl border"
+        style={{ borderColor: "var(--border)" }}
+      />
+      <span className="sr-only">{label}</span>
+    </div>
+  );
+}
 
 export function App() {
   const { locale, setLocale, t, theme, setTheme, themeMenuOpen, setThemeMenuOpen, accountMenuOpen,
@@ -57,19 +96,33 @@ export function App() {
     restoreTrashed, purgeTrashed, openHistory, restoreVersion, postComment, runToolbarAction, pickEditorFile,
     handleEditorFile, historyPreview, headings, allTags, tagCounts, agentCount, visibleItems, actorOptions, } = useWorkspace();
 
+  useEffect(() => {
+    warmAppChunks();
+    const stop = warmOnFirstInteraction();
+    return stop;
+  }, []);
+
   // A public share link (`/p/<token>`) is its own page: no workspace, no sign-in.
   const publicShareToken =
     typeof window !== "undefined"
       ? (window.location.pathname.match(/^\/p\/(shr_[A-Za-z0-9]+)\/?$/) ?? [])[1] ?? null
       : null;
   if (publicShareToken) {
-    return <PublicNotePage token={publicShareToken} t={t} />;
+    return (
+      <Suspense fallback={<PaneSkeleton label={t("note.loading")} />}>
+        <PublicNotePage token={publicShareToken} t={t} />
+      </Suspense>
+    );
   }
 
   // No credential (or one the server rejected): the person sees the sign-in form, never a
   // token box and never an empty workspace that looks like lost notes.
   if (!demoMode && (!token || listError === "auth")) {
-    return <LoginPanel t={t} onSignedIn={signIn} />;
+    return (
+      <Suspense fallback={<div className="h-dvh w-full" style={{ backgroundColor: "var(--bg)" }} />}>
+        <LoginPanel t={t} onSignedIn={signIn} />
+      </Suspense>
+    );
   }
 
   return (
@@ -384,25 +437,27 @@ export function App() {
               />
             </Suspense>
           ) : !selectedId && scope === "graph" ? (
-            <GraphView
-              token={token}
-              locale={locale}
-              labels={{
-                title: t("graph.title"),
-                subtitle: t("graph.subtitle"),
-                all: t("graph.all"),
-                wikilink: t("graph.wikilink"),
-                temporal: t("graph.temporal"),
-                empty: t("graph.empty"),
-                hint: t("graph.hint"),
-                refresh: t("graph.refresh"),
-                truncated: t("graph.truncated"),
-                history: t("graph.history"),
-                loading: t("graph.loading"),
-                error: t("graph.error"),
-              }}
-              onOpenNote={(id) => void openDetail(id)}
-            />
+            <Suspense fallback={<GraphSkeleton label={t("graph.loading")} />}>
+              <GraphView
+                token={token}
+                locale={locale}
+                labels={{
+                  title: t("graph.title"),
+                  subtitle: t("graph.subtitle"),
+                  all: t("graph.all"),
+                  wikilink: t("graph.wikilink"),
+                  temporal: t("graph.temporal"),
+                  empty: t("graph.empty"),
+                  hint: t("graph.hint"),
+                  refresh: t("graph.refresh"),
+                  truncated: t("graph.truncated"),
+                  history: t("graph.history"),
+                  loading: t("graph.loading"),
+                  error: t("graph.error"),
+                }}
+                onOpenNote={(id) => void openDetail(id)}
+              />
+            </Suspense>
           ) : !selectedId && scope === "activity" ? (
             <ActivityFeed
               t={t}
@@ -475,104 +530,90 @@ export function App() {
               setLightbox={setLightbox}
             />
           ) : detail ? (
-            <NoteDetail
-              t={t}
-              locale={locale}
-              detail={detail}
-              demoMode={demoMode}
-              blobEnabled={blobEnabled}
-              detailBodyPending={detailBodyPending}
-              detailPreview={detailPreview}
-              detailError={detailError}
-              copied={copied}
-              setCopied={setCopied}
-              setMemoFlag={setMemoFlag}
-              openDetail={openDetail}
-              openShare={openShare}
-              openHistory={openHistory}
-              handleInsight={handleInsight}
-              insightLoading={insightLoading}
-              insightMd={insightMd}
-              setDeleteOpen={setDeleteOpen}
-              editing={editing}
-              setEditing={setEditing}
-              editDraft={editDraft}
-              setEditDraft={setEditDraft}
-              editFolder={editFolder}
-              setEditFolder={setEditFolder}
-              setEditFolderBase={setEditFolderBase}
-              editSaving={editSaving}
-              editError={editError}
-              setEditError={setEditError}
-              editConflict={editConflict}
-              setEditConflict={setEditConflict}
-              editorTab={editorTab}
-              setEditorTab={setEditorTab}
-              editorFull={editorFull}
-              setEditorFull={setEditorFull}
-              keepOriginal={keepOriginal}
-              setKeepOriginal={setKeepOriginal}
-              editAfterLoadRef={editAfterLoadRef}
-              handleSaveEdit={handleSaveEdit}
-              reloadLatestEdit={reloadLatestEdit}
-              handleEditorPaste={handleEditorPaste}
-              handleEditorDrop={handleEditorDrop}
-              runToolbarAction={runToolbarAction}
-              pickEditorFile={pickEditorFile}
-              showToast={showToast}
-              detailPaneRef={detailPaneRef}
-              detailContentRef={detailContentRef}
-              headings={headings}
-              outlineWidth={outlineWidth}
-              setOutlineWidth={setOutlineWidth}
-              mainRef={mainRef}
-              handleWikiClick={handleWikiClick}
-              toggleTaskAt={toggleTaskAt}
-              setLightbox={setLightbox}
-              setDocPreview={setDocPreview}
-              setFolderFilter={setFolderFilter}
-              setScope={setScope}
-              closeDetail={closeDetail}
-              loadList={loadList}
-              search={search}
-              detailId={detailId}
-              loadComments={loadComments}
-              comments={comments}
-              commentsLoading={commentsLoading}
-              commentsError={commentsError}
-              commentsFadeRef={commentsFadeRef}
-              commentDraft={commentDraft}
-              setCommentDraft={setCommentDraft}
-              commentBusy={commentBusy}
-              postComment={postComment}
-              attachCommentFiles={attachCommentFiles}
-              commentAttachBusy={commentAttachBusy}
-              commentDropHot={commentDropHot}
-              setCommentDropHot={setCommentDropHot}
-              commentFileRef={commentFileRef}
-              editRef={editRef}
-            />
+            <Suspense fallback={<PaneSkeleton label={t("note.loading")} />}>
+              <NoteDetail
+                t={t}
+                locale={locale}
+                detail={detail}
+                demoMode={demoMode}
+                blobEnabled={blobEnabled}
+                detailBodyPending={detailBodyPending}
+                detailPreview={detailPreview}
+                detailError={detailError}
+                copied={copied}
+                setCopied={setCopied}
+                setMemoFlag={setMemoFlag}
+                openDetail={openDetail}
+                openShare={openShare}
+                openHistory={openHistory}
+                handleInsight={handleInsight}
+                insightLoading={insightLoading}
+                insightMd={insightMd}
+                setDeleteOpen={setDeleteOpen}
+                editing={editing}
+                setEditing={setEditing}
+                editDraft={editDraft}
+                setEditDraft={setEditDraft}
+                editFolder={editFolder}
+                setEditFolder={setEditFolder}
+                setEditFolderBase={setEditFolderBase}
+                editSaving={editSaving}
+                editError={editError}
+                setEditError={setEditError}
+                editConflict={editConflict}
+                setEditConflict={setEditConflict}
+                editorTab={editorTab}
+                setEditorTab={setEditorTab}
+                editorFull={editorFull}
+                setEditorFull={setEditorFull}
+                keepOriginal={keepOriginal}
+                setKeepOriginal={setKeepOriginal}
+                editAfterLoadRef={editAfterLoadRef}
+                handleSaveEdit={handleSaveEdit}
+                reloadLatestEdit={reloadLatestEdit}
+                handleEditorPaste={handleEditorPaste}
+                handleEditorDrop={handleEditorDrop}
+                runToolbarAction={runToolbarAction}
+                pickEditorFile={pickEditorFile}
+                showToast={showToast}
+                detailPaneRef={detailPaneRef}
+                detailContentRef={detailContentRef}
+                headings={headings}
+                outlineWidth={outlineWidth}
+                setOutlineWidth={setOutlineWidth}
+                mainRef={mainRef}
+                handleWikiClick={handleWikiClick}
+                toggleTaskAt={toggleTaskAt}
+                setLightbox={setLightbox}
+                setDocPreview={setDocPreview}
+                setFolderFilter={setFolderFilter}
+                setScope={setScope}
+                closeDetail={closeDetail}
+                loadList={loadList}
+                search={search}
+                detailId={detailId}
+                loadComments={loadComments}
+                comments={comments}
+                commentsLoading={commentsLoading}
+                commentsError={commentsError}
+                commentsFadeRef={commentsFadeRef}
+                commentDraft={commentDraft}
+                setCommentDraft={setCommentDraft}
+                commentBusy={commentBusy}
+                postComment={postComment}
+                attachCommentFiles={attachCommentFiles}
+                commentAttachBusy={commentAttachBusy}
+                commentDropHot={commentDropHot}
+                setCommentDropHot={setCommentDropHot}
+                commentFileRef={commentFileRef}
+                editRef={editRef}
+                />
+            </Suspense>
           ) : selectedId ? (
             detailLoading ? (
               // Cold entry (a deep link into a note the list has not loaded yet): the pane's shape,
               // not a centered "loading…" sentence, so the screen never looks like it went away.
-              <div
-                className="mx-auto max-w-3xl rounded-2xl border p-4 sm:p-6"
-                style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-                aria-busy="true"
-              >
-                <div className="flex items-center justify-between gap-2 border-b pb-3" style={{ borderColor: "var(--border)" }}>
-                  <div className="sn2-skeleton h-3 w-36 rounded-full" />
-                  <div className="sn2-skeleton h-3 w-20 rounded-full" />
-                </div>
-                <div className="sn2-skeleton mt-4 h-6 w-2/3 rounded-lg" />
-                <div className="mt-4 flex flex-col gap-2.5">
-                  {[94, 78, 88, 64, 36].map((width, i) => (
-                    <div key={i} className="sn2-skeleton h-3 rounded-full" style={{ width: `${width}%` }} />
-                  ))}
-                </div>
-                <span className="sr-only">{t("note.loading")}</span>
-              </div>
+              <PaneSkeleton label={t("note.loading")} />
             ) : (
             <div className="mx-auto flex max-w-md flex-col items-center gap-3 py-16 text-center">
               <span className="text-[13px]" style={{ color: "var(--muted)" }}>
@@ -621,91 +662,93 @@ export function App() {
         </Suspense>
       )}
 
-      <Modals
-        t={t}
-        locale={locale}
-        roleOf={(role) => roleLabel(role, t)}
-        lightbox={lightbox}
-        setLightbox={setLightbox}
-        deleteOpen={deleteOpen}
-        setDeleteOpen={setDeleteOpen}
-        handleDelete={handleDelete}
-        wikiPreview={wikiPreview}
-        setWikiPreview={setWikiPreview}
-        shareOpen={shareOpen}
-        setShareOpen={setShareOpen}
-        shareBusy={shareBusy}
-        shareInfo={shareInfo}
-        shareUrl={shareUrl}
-        setShareEnabled={setShareEnabled}
-        copyText={copyText}
-        shareCopied={shareCopied}
-        setShareCopied={setShareCopied}
-        sharePanelRef={sharePanelRef}
-        pwOpen={pwOpen}
-        setPwOpen={setPwOpen}
-        pwCurrent={pwCurrent}
-        setPwCurrent={setPwCurrent}
-        pwNext={pwNext}
-        setPwNext={setPwNext}
-        pwConfirm={pwConfirm}
-        setPwConfirm={setPwConfirm}
-        pwMsg={pwMsg}
-        pwBusy={pwBusy}
-        changePassword={changePassword}
-        pwPanelRef={pwPanelRef}
-        inviteOpen={inviteOpen}
-        setInviteOpen={setInviteOpen}
-        demoMode={demoMode}
-        inviteName={inviteName}
-        setInviteName={setInviteName}
-        inviteRole={inviteRole}
-        setInviteRole={setInviteRole}
-        inviteExpiry={inviteExpiry}
-        setInviteExpiry={setInviteExpiry}
-        inviteBusy={inviteBusy}
-        createInvite={createInvite}
-        inviteMsg={inviteMsg}
-        setInviteMsg={setInviteMsg}
-        inviteOutput={inviteOutput}
-        inviteKind={inviteKind}
-        inviteShare={inviteShare}
-        shareInvite={shareInvite}
-        myRole={myRole}
-        tokens={tokens}
-        tokensLoading={tokensLoading}
-        tokensError={tokensError}
-        loadTokens={loadTokens}
-        changeTokenRole={changeTokenRole}
-        revokeToken={revokeToken}
-        trashOpen={trashOpen}
-        setTrashOpen={setTrashOpen}
-        trashBusy={trashBusy}
-        trashRows={trashRows}
-        restoreTrashed={restoreTrashed}
-        purgeTrashed={purgeTrashed}
-        historyOpen={historyOpen}
-        setHistoryOpen={setHistoryOpen}
-        historyBusy={historyBusy}
-        historyRows={historyRows}
-        historyCurrent={historyCurrent}
-        historyPick={historyPick}
-        setHistoryPick={setHistoryPick}
-        historyDiff={historyDiff}
-        setHistoryDiff={setHistoryDiff}
-        historyPreview={historyPreview}
-        restoreVersion={restoreVersion}
-        detail={detail}
-        handleWikiClick={handleWikiClick}
-        importOpen={importOpen}
-        setImportOpen={setImportOpen}
-        handleImportFiles={handleImportFiles}
-        toast={toast}
-        toastRef={toastRef}
-        statsOpen={statsOpen}
-        setStatsOpen={setStatsOpen}
-        statsRows={statsRows}
-      />
+      <Suspense fallback={null}>
+        <Modals
+          t={t}
+          locale={locale}
+          roleOf={(role) => roleLabel(role, t)}
+          lightbox={lightbox}
+          setLightbox={setLightbox}
+          deleteOpen={deleteOpen}
+          setDeleteOpen={setDeleteOpen}
+          handleDelete={handleDelete}
+          wikiPreview={wikiPreview}
+          setWikiPreview={setWikiPreview}
+          shareOpen={shareOpen}
+          setShareOpen={setShareOpen}
+          shareBusy={shareBusy}
+          shareInfo={shareInfo}
+          shareUrl={shareUrl}
+          setShareEnabled={setShareEnabled}
+          copyText={copyText}
+          shareCopied={shareCopied}
+          setShareCopied={setShareCopied}
+          sharePanelRef={sharePanelRef}
+          pwOpen={pwOpen}
+          setPwOpen={setPwOpen}
+          pwCurrent={pwCurrent}
+          setPwCurrent={setPwCurrent}
+          pwNext={pwNext}
+          setPwNext={setPwNext}
+          pwConfirm={pwConfirm}
+          setPwConfirm={setPwConfirm}
+          pwMsg={pwMsg}
+          pwBusy={pwBusy}
+          changePassword={changePassword}
+          pwPanelRef={pwPanelRef}
+          inviteOpen={inviteOpen}
+          setInviteOpen={setInviteOpen}
+          demoMode={demoMode}
+          inviteName={inviteName}
+          setInviteName={setInviteName}
+          inviteRole={inviteRole}
+          setInviteRole={setInviteRole}
+          inviteExpiry={inviteExpiry}
+          setInviteExpiry={setInviteExpiry}
+          inviteBusy={inviteBusy}
+          createInvite={createInvite}
+          inviteMsg={inviteMsg}
+          setInviteMsg={setInviteMsg}
+          inviteOutput={inviteOutput}
+          inviteKind={inviteKind}
+          inviteShare={inviteShare}
+          shareInvite={shareInvite}
+          myRole={myRole}
+          tokens={tokens}
+          tokensLoading={tokensLoading}
+          tokensError={tokensError}
+          loadTokens={loadTokens}
+          changeTokenRole={changeTokenRole}
+          revokeToken={revokeToken}
+          trashOpen={trashOpen}
+          setTrashOpen={setTrashOpen}
+          trashBusy={trashBusy}
+          trashRows={trashRows}
+          restoreTrashed={restoreTrashed}
+          purgeTrashed={purgeTrashed}
+          historyOpen={historyOpen}
+          setHistoryOpen={setHistoryOpen}
+          historyBusy={historyBusy}
+          historyRows={historyRows}
+          historyCurrent={historyCurrent}
+          historyPick={historyPick}
+          setHistoryPick={setHistoryPick}
+          historyDiff={historyDiff}
+          setHistoryDiff={setHistoryDiff}
+          historyPreview={historyPreview}
+          restoreVersion={restoreVersion}
+          detail={detail}
+          handleWikiClick={handleWikiClick}
+          importOpen={importOpen}
+          setImportOpen={setImportOpen}
+          handleImportFiles={handleImportFiles}
+          toast={toast}
+          toastRef={toastRef}
+          statsOpen={statsOpen}
+          setStatsOpen={setStatsOpen}
+          statsRows={statsRows}
+        />
+      </Suspense>
     </div>
   );
 }
