@@ -4363,6 +4363,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createHmac } from "node:crypto";
 import { applyLibsqlSchema, createLibsqlAdapter } from "../src/storage/libsql-adapter.js";
+import { CONTENT_SECURITY_POLICY, THEME_BOOTSTRAP_CSP_HASH } from "../src/app.js";
 import { classifyActor, humanActorSet, wikilinkKey } from "../src/lib/note-utils.js";
 import { layoutGraph } from "../web/src/lib/graph-layout.js";
 import { isPreviewableDocument } from "../web/src/lib/doc-kinds.js";
@@ -5267,5 +5268,49 @@ describe("2026-12-09 patch: SSRF, sessions, graph edges and libsql triggers", ()
     owned.close();
     other.close();
     expect(feed.subscriberCount).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The inline theme bootstrap is allowed by hash, so the hash and the file it describes must
+// never drift apart: if this fails, recompute the hash from `web/index.html` and update
+// `THEME_BOOTSTRAP_CSP_HASH`.
+// ---------------------------------------------------------------------------
+
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+
+describe("theme bootstrap CSP hash", () => {
+  const inlineScript = (file: string): string | null => {
+    const html = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    const match = /<script>([\s\S]*?)<\/script>/.exec(html);
+    return match ? match[1] : null;
+  };
+  const hashOf = (source: string) => `sha256-${createHash("sha256").update(source, "utf8").digest("base64")}`;
+
+  it("150. the CSP hash matches the inline script in web/index.html (and in the build, when present)", () => {
+    const source = inlineScript("web/index.html");
+    expect(source).not.toBeNull();
+    expect(`'${THEME_BOOTSTRAP_CSP_HASH}'`).toBe(`'${hashOf(String(source))}'`);
+
+    // The built page is what the browser receives; Vite must not have rewritten the script.
+    const built = inlineScript("dist-web/index.html");
+    if (built !== null) expect(hashOf(built)).toBe(THEME_BOOTSTRAP_CSP_HASH);
+  });
+
+  it("151. the static _headers policy and the Worker policy are the same string", () => {
+    // Static assets carry their own CSP (`web/public/_headers`); the Worker adds the policy to
+    // whatever has none. Two copies drift — this one did, and silently blocked the bootstrap.
+    const headers = readFileSync(new URL("../web/public/_headers", import.meta.url), "utf8");
+    const line = headers.split(/\r?\n/).find((row) => row.trim().startsWith("Content-Security-Policy:"));
+    expect(line).toBeTruthy();
+    expect(String(line).trim().replace(/^Content-Security-Policy:\s*/, "")).toBe(CONTENT_SECURITY_POLICY);
+  });
+
+  it("152. every response carries the bootstrap hash in script-src", async () => {
+    const res = await setupTestApp().app.request("/api/v1/health");
+    const csp = res.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain(`script-src 'self' 'wasm-unsafe-eval' '${THEME_BOOTSTRAP_CSP_HASH}'`);
+    expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
   });
 });

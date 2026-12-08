@@ -526,11 +526,21 @@ async function readFormDataCapped(
  * stylesheet is imported from `themes.css`; everything else stays same-origin, and
  * `Referrer-Policy: no-referrer` keeps note URLs from leaking to external images and links.
  */
-const CONTENT_SECURITY_POLICY = [
+/**
+ * The inline theme bootstrap in `web/index.html`, allowed by its exact hash.
+ *
+ * `script-src 'self'` blocks inline scripts, which is the point — but the tiny script that sets
+ * `data-theme` before the bundle loads has to run inline or the first paint flashes white. A hash
+ * allowlists that one script and nothing else; the contract suite recomputes the hash from
+ * `web/index.html` and fails if the two ever drift apart.
+ */
+export const THEME_BOOTSTRAP_CSP_HASH = "sha256-LBg3A12z2UcqBxuJBtmupdWTGcWv3OHEiMCANJdx7mk=";
+
+export const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   // `wasm-unsafe-eval` lets the PDF/Hangul renderers compile their own WASM; without it the
   // browser refuses WebAssembly.compile and the viewer cannot start (C1).
-  "script-src 'self' 'wasm-unsafe-eval'",
+  `script-src 'self' 'wasm-unsafe-eval' '${THEME_BOOTSTRAP_CSP_HASH}'`,
   // themes.css imports Pretendard from jsDelivr and Commissioner/JetBrains Mono from Google Fonts.
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net",
   "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net",
