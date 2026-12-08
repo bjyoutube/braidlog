@@ -47,6 +47,15 @@ interface ActivityListBody {
   items?: ActivityRow[];
 }
 
+function matchesListText(item: MemoSummary, needle: string): boolean {
+  const q = needle.toLowerCase();
+  return (
+    (item.title ?? "").toLowerCase().includes(q) ||
+    (item.summary_l0 ?? "").toLowerCase().includes(q) ||
+    tagsOf(item).some((tag) => tag.toLowerCase().includes(q))
+  );
+}
+
 export function useWorkspace() {
   const [locale, setLocale] = useState<Locale>(() => (localStorage.getItem("sn2.locale") as Locale) || "ko");
   const t = createTranslator(locale);
@@ -2001,8 +2010,28 @@ export function useWorkspace() {
 
   const agentCount = useMemo(() => new Set(statsSource.map((i) => i.last_actor)).size, [statsSource]);
 
-  const scopedItems = scope === "pinned" ? items.filter((item) => Boolean(item.pinned)) : items;
-  const visibleItems = tagFilter ? scopedItems.filter((i) => tagsOf(i).includes(tagFilter)) : scopedItems;
+  const visibleItems = useMemo<MemoSummary[]>(() => {
+    const pendingQuery = searchOpen ? searchText.trim() : "";
+    let rows: MemoSummary[];
+    if (searchOpen && pendingQuery !== search) {
+      const needle = pendingQuery.toLowerCase();
+      rows = allItems.filter((item) => matchesListText(item, needle));
+    } else {
+      rows = scope === "pinned" ? items.filter((item) => Boolean(item.pinned)) : items;
+    }
+    if (tagFilter) {
+      rows = rows.filter((item) => tagsOf(item).includes(tagFilter));
+    }
+    if (folderFilter !== null) {
+      // Narrow to the folder (and its descendants) only when the rows on hand actually cover it:
+      // the server page for a newly tapped folder is already on its way, and an empty list for a
+      // frame is worse than a steady one.
+      const prefix = `${folderFilter}/`;
+      const inFolder = rows.filter((item) => item.folder === folderFilter || (item.folder ?? "").startsWith(prefix));
+      if (inFolder.length > 0) rows = inFolder;
+    }
+    return rows;
+  }, [allItems, folderFilter, items, scope, search, searchOpen, searchText, tagFilter]);
 
   // Distinct actors across the loaded notes, for the sidebar filter.
   const actorOptions = useMemo(() => {
