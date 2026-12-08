@@ -292,7 +292,7 @@ export function NoteFeed({
                   {search && (
                     <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
                       “{search}”
-                      <button type="button" aria-label={t("search.clear")} onClick={clearSearch} className="hover:opacity-80">
+                      <button type="button" aria-label={t("search.clear")} onClick={clearSearch} className="-m-1 p-1 hover:opacity-80">
                         <X className="size-3.5" />
                       </button>
                     </span>
@@ -318,7 +318,7 @@ export function NoteFeed({
                   {folderFilter !== null && (
                     <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
                       <Folder className="size-3" /> {folderFilter || t("folder.root")}
-                      <button type="button" aria-label={t("search.clear")} onClick={() => selectFolder(null)} className="hover:opacity-80">
+                      <button type="button" aria-label={t("search.clear")} onClick={() => selectFolder(null)} className="-m-1 p-1 hover:opacity-80">
                         <X className="size-3.5" />
                       </button>
                     </span>
@@ -326,7 +326,7 @@ export function NoteFeed({
                   {actorFilter && (
                     <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
                       🤖 {actorFilter}
-                      <button type="button" aria-label={t("search.clear")} onClick={() => selectActor(null)} className="hover:opacity-80">
+                      <button type="button" aria-label={t("search.clear")} onClick={() => selectActor(null)} className="-m-1 p-1 hover:opacity-80">
                         <X className="size-3.5" />
                       </button>
                     </span>
@@ -334,7 +334,7 @@ export function NoteFeed({
                   {scope !== "all" && (
                     <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
                       {scope === "pinned" ? t("nav.pinned") : t("nav.archived")}
-                      <button type="button" aria-label={t("search.clear")} onClick={() => applyScope("all")} className="hover:opacity-80">
+                      <button type="button" aria-label={t("search.clear")} onClick={() => applyScope("all")} className="-m-1 p-1 hover:opacity-80">
                         <X className="size-3.5" />
                       </button>
                     </span>
@@ -641,7 +641,10 @@ export function NoteFeed({
                         </h3>
                         <div className="my-2 h-px shrink-0" style={{ backgroundColor: "var(--border)" }} />
                         <p
-                          className="line-clamp-3 text-[12px] leading-relaxed"
+                          // The card is ~900px wide on a desktop: at 12px that is ~144 characters
+                          // a line, well past the readable 45–75. Only the summary is capped; the
+                          // title, metadata and actions keep the full width.
+                          className="line-clamp-3 max-w-[72ch] text-[12px] leading-relaxed"
                           style={{ color: "var(--muted)" }}
                         >
                           {item.summary_l0}
