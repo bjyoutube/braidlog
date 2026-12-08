@@ -1,0 +1,72 @@
+# Braidlog Roadmap
+
+> Last updated: 2026-12-08 (v2 roadmap batch — base: `main` `83d3069`)
+
+## Near-term Product Roadmap — delivered 2026-12-08
+
+1. **Turso/libsql adapter** — ✅ `src/storage/libsql-adapter.ts` is a third `StorageAdapter`
+   (`query/first/execute/batch`), built for `libsql://` URLs or a local `file:` database through
+   `@libsql/client`, with an injectable client for hosts that own one. Contract test 123 runs the
+   whole write/read/history/graph path on a real local libsql file.
+2. **A real graph view** — ✅ `GET /api/v1/graph` returns the whole workspace (nodes + edges,
+   `history=1` for ended temporal edges, `as_of=` for one instant); `web/src/lib/graph-view.tsx`
+   draws it on a canvas (wikilink solid, temporal dashed, human/agent node colours, pan/zoom,
+   edge-type filter, click-to-open) with a deterministic layout in `graph-layout.ts`. Tested at
+   390px and 1440px.
+3. **Webhook / SSE notifications** — ✅ `GET /api/v1/events/stream` (SSE with `types=`/`memo_id=`
+   filters, `Last-Event-ID` replay of the last 200 events) and admin webhooks
+   (`GET/POST /api/v1/webhooks`, `DELETE /:id`, `POST /:id/test`) signed with
+   `X-Braidlog-Signature: sha256=<hmac>`. Delivery never fails the write that caused it; a
+   loopback/private target is refused unless a test opts in.
+
+## Follow-up Audit & Hardening Backlog (2026-12-08, `83d3069`) — closed
+
+- **[Medium] Chunked MCP body limit** — ✅ `POST /api/v1/mcp` now reads through
+  `readTextWithLimit()`; a chunked body over 1 MiB answers `413 ERR|mcp_payload_too_large`
+  without being buffered (test 124).
+- **[Medium] Peak memory during `/api/v1/export/obsidian`** — ✅ the ZIP ceiling is 32 MiB (from
+  48 MiB), keeping the ~2.5× peak inside a 128 MB Worker even for incompressible notes (test 125).
+- **[Performance] `syncInboundWikilinks`** — ✅ `wikilink_refs(src_id, title_key)` reverse index
+  (migration `0004`) is rewritten on every edge sync; an inbound lookup is one indexed SELECT. A
+  database that predates the index falls back to a bounded (200-row) `instr` scan that repairs
+  the refs as it goes (test 128).
+- **[Low · Consistency] `version` on pin/unpin/archive/unarchive** — ✅ the shortcuts and
+  `PATCH /pages/:id` both bump `version`, record an `organize` snapshot, and therefore appear in
+  `history` and `?since_version=` (test 126).
+- **[Low] Duplicate snapshots from concurrent identical PUTs** — ✅ every history snapshot insert
+  is guarded with `AND NOT EXISTS (… memo_id, version)`, so two identical concurrent PUTs leave
+  exactly one row (test 127).
+- **[Docs] Contract test counts** — ✅ `README.md`, `README.ko.md`, `README.ja.md`,
+  `README.zh.md` and `docs/GROK_FOR_BUILDERS.md` all state the current suite size (134).
+
+## Supernote v1 → v2 feature port — delivered 2026-12-08
+
+- **Document preview (`file-viewer`)** — `.pdf`/`.docx`/`.xlsx`/`.pptx`/`.hwp`/`.hwpx`/`.ofd`
+  render in the browser via `@file-viewer/react` + `preset-office` + `renderer-hangul`
+  (Apache-2.0/MIT only; the AGPL `cad-viewer`/`dwf-viewer` packages are not installed). The
+  renderer graph is its own build (`vite.viewer.config.ts` → `/viewer/braidlog-viewer.js`,
+  loaded on demand), so the app bundle stays small; `/viewer-test` opens a local file, and a
+  document link inside a note opens the same viewer.
+- **Mermaid diagrams** — ` ```mermaid ` blocks render as SVG through a lazy `mermaid` chunk with
+  `securityLevel: "strict"`; a parse failure falls back to the source block.
+- **Agent author badges** — `last_actor`/`author` now comes with `actor_kind` (`human`|`agent`)
+  from `classifyActor()`, so cards, details, comments, history and the activity feed show
+  `👤 owner` vs `🤖 muse` instead of a blanket robot.
+
+## Live v1 data migration — 2026-12-08
+
+- v1 (`<v1-worker>`, D1 `<v1-d1>`) backed up read-only through the D1
+  HTTP API (`scripts/backup-v1-d1.mjs`): 149 memos (80 live, 69 trashed), 149 tag rows (50
+  distinct → 5 top folders), 54 edges, 16 relations. `wrangler d1 export` cannot be used on that
+  database (FTS5 virtual tables).
+- Imported into **local staging** and **Cloudflare staging** (`<staging-worker>`, D1
+  `<staging-d1>`): 80/80 live notes, SHA-256 100% match, 7 edges between live notes
+  (`scripts/verify-v1-import.mjs`). v1 itself was not modified; cutover is still a separate,
+  owner-approved step.
+
+## Next
+
+- Owner-approved cutover of `<v1-worker>` → Braidlog (DNS/custom domain,
+  redirect, and a final delta import for notes written after 2026-12-08 23:00 KST).
+- Rebuild the 69 trashed v1 notes as a trashed folder if the owner wants them visible.
+- Trash retention policy and a scheduled export reminder.

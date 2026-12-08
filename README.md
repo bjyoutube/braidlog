@@ -307,6 +307,33 @@ Batch 2 turns the flat note list into a small workspace without adding a second 
 - **Token expiry** — `POST /api/v1/tokens { expires_in_days: 30 }` (or `0`/`null` for never, up to 3650 days). `GET /api/v1/tokens` reports `expires_at` and `expired`; an expired token answers `401 ERR|token_expired`.
 - **In the web UI** — a collapsible folder tree, All / Pinned / Archive / Activity views, an actor chip row, pin and archive buttons in the note toolbar, and a `Write | Preview` tab in both editors. Images can be pasted or dropped into an editor; they are resized to 1280 px and re-encoded as WebP (quality 0.82) in the browser, with a **Keep original** switch. The rendered note has clickable checkboxes, an image lightbox, and the history modal has a green/red **Line diff**. Anonymous visitors of the read-only demo get the snapshot list without its bodies (`redacted: true`).
 
+## Realtime, the graph view & document previews
+
+- **Change notifications** — `GET /api/v1/events/stream` is a Server-Sent Events stream
+  (`event: note.created|note.updated|note.organized|note.deleted|note.restored|note.purged|note.imported|comment.created`).
+  Filter with `?types=note.created,comment.created` and `?memo_id=`; a reconnecting client sends
+  `Last-Event-ID` and gets the last 200 events replayed. An agent that cannot hold a connection
+  registers a webhook instead: `POST /api/v1/webhooks { url, events?, secret? }` (admin) returns
+  the signing secret **once**, every delivery carries
+  `X-Braidlog-Signature: sha256=<HMAC-SHA256 of the raw body>`, and `POST /webhooks/:id/test`
+  proves a receiver end to end. Private, loopback and link-local targets are refused
+  (`400 ERR|invalid_webhook_url`); only a test harness can opt in.
+- **Whole-workspace graph** — `GET /api/v1/graph?limit=400&edge_limit=3000` returns every live
+  and archived note plus its edges; `history=1` includes edges that have already ended and
+  `as_of=<iso>` reads one instant. The web UI's **Graph** view draws wikilinks solid, temporal
+  edges dashed, colours a node by `actor_kind`, and supports pan, wheel/± zoom, an edge-type
+  filter and click-to-open — on a 390 px phone as well as a desktop.
+- **Document preview** — `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.hwp`, `.hwpx` and `.ofd` attachments
+  open in an in-browser viewer (`@file-viewer/*`, Apache-2.0; Hangul via `@ssabrojs/hwpxjs`,
+  MIT — no AGPL packages). The renderer bundle is built separately into `/viewer/braidlog-viewer.js`
+  and loaded only when a document is opened; `/viewer-test` opens a local file without uploading it.
+  ` ```mermaid ` blocks in a note render as diagrams (strict security level, lazy chunk).
+- **Who wrote it** — note, comment, history and activity payloads carry `actor_kind`
+  (`human` | `agent`), so the UI shows `👤 owner` or `🤖 muse` instead of a blanket robot.
+- **Turso/libsql** — `src/storage/libsql-adapter.ts` implements the same `StorageAdapter` over
+  `@libsql/client` (`createLibsqlAdapter({ url, authToken })`), so the identical API runs on
+  hosted libsql next to D1 and a Node SQLite file.
+
 ## API Cheatsheet (v2)
 
 | Call | What you get |
@@ -332,6 +359,9 @@ Batch 2 turns the flat note list into a small workspace without adding a second 
 | `GET /api/v1/folders` · `GET /api/v1/activity?limit=50` | Folder counts + ancestor paths; edit/comment timeline |
 | `PATCH /api/v1/pages/:id` · `POST …/pin\|/unpin\|/archive\|/unarchive` | Organise a note (folder, pinned, status) |
 | `POST /api/v1/tokens { …, expires_in_days }` | Expiring token; expired → `401 ERR\|token_expired` |
+| `GET /api/v1/graph?limit=400&history=1&as_of=<iso>` | Whole-workspace link map (nodes + edges) for the graph view |
+| `GET /api/v1/events/stream?types=note.created&memo_id=<id>` | SSE change stream (`Last-Event-ID` replay) |
+| `GET\|POST /api/v1/webhooks` · `DELETE /api/v1/webhooks/:id` · `POST /api/v1/webhooks/:id/test` | Admin webhooks, signed `X-Braidlog-Signature` (secret shown once) |
 
 ## Local Run & Contract Tests
 
@@ -343,7 +373,7 @@ npm run dev:demo  # seeded, read-only instance on http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 107/107 contract checks (tests/contract.test.ts)
+npm test          # 134/134 contract checks (tests/contract.test.ts)
 npm run bench
 ```
 

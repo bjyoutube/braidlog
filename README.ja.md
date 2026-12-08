@@ -338,7 +338,7 @@ npm run dev:demo  # デモノート入りの読み取り専用インスタンス
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 107/107 の契約テスト（tests/contract.test.ts）
+npm test          # 134/134 の契約テスト（tests/contract.test.ts）
 npm run bench
 ```
 
