@@ -97,6 +97,20 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/") && url.pathname !== "/llms.txt" && env.ASSETS) {
       const assetResp = await env.ASSETS.fetch(request);
+      // A build asset that does not exist must not be answered with the SPA's index.html: the
+      // browser would try to execute an HTML page as a module (`text/html`, "Expected a
+      // JavaScript module"). The assets binding applies the SPA fallback itself, so a
+      // `text/html` answer on an /assets, /viewer or /vendor path is a miss.
+      const isBuildAsset = /^\/(?:assets|viewer|vendor)\//.test(url.pathname);
+      const contentType = assetResp.headers.get("content-type") ?? "";
+      if (isBuildAsset && (assetResp.status === 404 || contentType.includes("text/html"))) {
+        return withSecurityHeaders(
+          new Response("404 Not Found", {
+            status: 404,
+            headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+          }),
+        );
+      }
       // Assets bypass Hono, so the CSP / no-referrer headers are added here too.
       if (assetResp.status !== 404) return withSecurityHeaders(assetResp);
     }
