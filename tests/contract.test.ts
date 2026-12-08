@@ -4756,6 +4756,53 @@ describe("v2 roadmap batch: libsql, graph, realtime, viewer port and audit fixes
       }
     }
   });
+
+  it("133. List surfaces answer 304 to a matching If-None-Match", async () => {
+    const { app } = setup();
+    const created = await asJson(
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: WRITE,
+        body: JSON.stringify({ content: "# Cacheable Note\n\n#etag-tag body", folder: "work/cache" }),
+      }),
+    );
+    const noteId = created.id as string;
+
+    const assert304 = async (path: string) => {
+      const first = await app.request(path, { headers: READ });
+      expect(first.status).toBe(200);
+      const etag = first.headers.get("etag");
+      expect(etag).toBeTruthy();
+      expect(etag!.startsWith('W/"')).toBe(true);
+      expect(first.headers.get("vary")).toContain("Authorization");
+      expect(first.headers.get("cache-control")).toBe("no-cache");
+
+      const second = await app.request(path, { headers: { ...READ, "If-None-Match": etag! } });
+      expect(second.status).toBe(304);
+      expect(await second.text()).toBe("");
+      return etag!;
+    };
+
+    const queryEtag = await assert304("/api/v1/query?limit=5");
+    await assert304("/api/v1/folders");
+    await assert304("/api/v1/tags");
+    await assert304("/api/v1/activity?limit=10");
+
+    const patched = await app.request(`/api/v1/pages/${noteId}`, {
+      method: "PATCH",
+      headers: WRITE,
+      body: JSON.stringify({ pinned: true, expected_version: 1 }),
+    });
+    expect(patched.status).toBe(200);
+
+    const afterPatch = await app.request("/api/v1/query?limit=5", {
+      headers: { ...READ, "If-None-Match": queryEtag },
+    });
+    expect(afterPatch.status).toBe(200);
+    const nextEtag = afterPatch.headers.get("etag");
+    expect(nextEtag).toBeTruthy();
+    expect(nextEtag).not.toBe(queryEtag);
+  });
 });
 
 describe("Human sign-in (username + password)", () => {

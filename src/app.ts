@@ -1,4 +1,5 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
+import type { Context } from "hono";
 import type { AiAdapter, StatementSpec, StorageAdapter, VectorAdapter } from "./storage/adapter.js";
 import type { BlobAdapter } from "./storage/blob-adapter.js";
 import {
@@ -1154,6 +1155,43 @@ export function createSupernoteApp(deps: AppDeps) {
     return event;
   }
 
+  // --- Weak ETag / 304 conditional responses for list surfaces ---
+  function weakEtagOf(text: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= ch ^ ((i & 0xff) << 8);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    const hashHex = (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+    return `W/"${text.length.toString(16)}-${hashHex}"`;
+  }
+
+  function respondJsonWithEtag(c: Context, body: unknown): Response {
+    const text = JSON.stringify(body);
+    const etag = weakEtagOf(text);
+    const normEtag = etag.replace(/^W\//i, "").toLowerCase();
+    const inm = c.req.header("if-none-match") ?? "";
+    const hit =
+      inm.length > 0 &&
+      inm
+        .split(",")
+        .map((s) => s.trim().replace(/^W\//i, "").toLowerCase())
+        .some((s) => s === "*" || s === normEtag);
+    if (hit) {
+      return c.body(null, 304, { ETag: etag, "Cache-Control": "no-cache", Vary: "Authorization" });
+    }
+    return c.body(text, 200, {
+      ETag: etag,
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Vary: "Authorization",
+    });
+  }
+
   function registerApiRoutes(prefix: "/api/v1" | "/api") {
     // 1. Health
     const healthRoute = createRoute({
@@ -1529,7 +1567,7 @@ export function createSupernoteApp(deps: AppDeps) {
         const segments = item.folder.split("/");
         for (let i = 1; i <= segments.length; i++) seen.add(segments.slice(0, i).join("/"));
       }
-      return c.json({ ok: true, total: items.length, paths: [...seen].sort(), items });
+      return respondJsonWithEtag(c, { ok: true, total: items.length, paths: [...seen].sort(), items });
     });
 
     // 2c.3 Tags — every tag on a live note with its note count (read+; demo-public).
@@ -1558,7 +1596,7 @@ export function createSupernoteApp(deps: AppDeps) {
       const items = [...counts.entries()]
         .map(([tag, count]) => ({ tag, count }))
         .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-      return c.json({ ok: true, total: items.length, items });
+      return respondJsonWithEtag(c, { ok: true, total: items.length, items });
     });
 
     // 2c.4 Activity — the recent edit/comment timeline across live notes (read+; demo-public).
@@ -1627,7 +1665,7 @@ export function createSupernoteApp(deps: AppDeps) {
       ]
         .sort((a, b) => (a.created_at === b.created_at ? (a.id < b.id ? 1 : -1) : a.created_at < b.created_at ? 1 : -1))
         .slice(0, limit);
-      return c.json({ ok: true, limit, total: timeline.length, items: timeline });
+      return respondJsonWithEtag(c, { ok: true, limit, total: timeline.length, items: timeline });
     });
 
     // 2d. Version history — read+ (public in READ_ONLY_DEMO for a live note).
@@ -2171,7 +2209,7 @@ export function createSupernoteApp(deps: AppDeps) {
         if (format === "toon") {
           return c.body(toToon("list", total, echoOffset, items), 200, { "Content-Type": "text/plain; charset=utf-8" });
         }
-        return c.json({ ok: true, mode: "list", total, limit, offset: echoOffset, has_more: hasMore, next_cursor, items });
+        return respondJsonWithEtag(c, { ok: true, mode: "list", total, limit, offset: echoOffset, has_more: hasMore, next_cursor, items });
       }
 
       const tokens = q
@@ -2298,7 +2336,7 @@ export function createSupernoteApp(deps: AppDeps) {
       items = items.map(withActorKind);
       const searchHasMore = total > pageOffset + items.length;
       const nextCursor = searchHasMore ? `off|${pageOffset + items.length}` : null;
-      return c.json({
+      return respondJsonWithEtag(c, {
         ok: true,
         mode,
         total,
