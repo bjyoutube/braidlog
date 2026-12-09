@@ -119,6 +119,9 @@ export function useWorkspace() {
   // Organisation: folder tree, pinned/archived/activity views, actor filter.
   const [scope, setScope] = useState<ViewScope>("all");
   const [folders, setFolders] = useState<FolderRow[]>([]);
+  // True once the first `/folders` answer (or a 304 for a cached one) has landed: the sidebar
+  // must not say "폴더가 없습니다" while it is still asking, which read as a broken tree.
+  const [foldersLoaded, setFoldersLoaded] = useState(false);
   const [folderPaths, setFolderPaths] = useState<string[]>([]);
   const [folderFilter, setFolderFilter] = useState<string | null>(null);
   const [collapsedFolders, setCollapsedFolders] = useState<string[]>([]);
@@ -548,9 +551,14 @@ export function useWorkspace() {
       // A newer request owns the screen now: this answer (an old filter, an old scope) is stale.
       if (reqId !== listReqRef.current) return;
       if (res.status === 304) {
-        // Nothing moved: the painted snapshot is the answer. The folder/tag chrome was fetched
-        // by its own pass; asking again here made a revalidation cost two more requests.
+        // Nothing moved: the painted snapshot is the answer. The chrome still needs its own pass
+        // — a reload used to answer 304 for the list and stop here, so `/folders` was never even
+        // asked and the sidebar sat empty (the live "폴더 없음" report).
         setListError(null);
+        if (!q.trim()) {
+          void loadFolders();
+          void loadTags();
+        }
         return;
       }
       if (res.status === 401 && demoMode && token !== "demo-public-readonly") {
@@ -665,7 +673,10 @@ export function useWorkspace() {
     if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
     try {
       const res = await fetch("/api/v1/folders", { headers });
-      if (res.status === 304) return;
+      if (res.status === 304) {
+        setFoldersLoaded(true);
+        return;
+      }
       if (res.status === 401) {
         noteUnauthorized(res);
         return;
@@ -675,8 +686,9 @@ export function useWorkspace() {
       listCache.put(key, { items: data.items ?? [], paths: data.paths ?? [] }, res.headers.get("ETag"));
       setFolders((data.items ?? []) as FolderRow[]);
       setFolderPaths((data.paths ?? []) as string[]);
+      setFoldersLoaded(true);
     } catch {
-      // navigation chrome only
+      // navigation chrome only; the empty copy stays hidden rather than lying about a failure
     }
   };
 
@@ -2565,7 +2577,7 @@ export function useWorkspace() {
     commentDropHot, setCommentDropHot, shareCopied, setShareCopied, shareState, sharePanelRef, toastAction, dismissToast, sessionKey, readOnly, statsError, pwPanelRef, detailPaneRef,
     drawerOverlayRef, toastRef, viewMode, setViewMode, items, workspaceTotal, listLoading, listError, totalNotes,
     nextCursor, loadingMore, search, setSearch, searchText, setSearchText, searchOpen, setSearchOpen, tagFilter,
-    setTagFilter, scope, setScope, folders, folderPaths, folderFilter, setFolderFilter, collapsedFolders,
+    setTagFilter, scope, setScope, folders, folderPaths, foldersLoaded, folderFilter, setFolderFilter, collapsedFolders,
     actorFilter, setActorFilter, activityRows, activityLoading, activityError, lightbox, setLightbox, docPreview,
     setDocPreview, viewerTestRoute, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
     setKeepOriginal, composerFolder, setComposerFolder, composerTab, setComposerTab, editFolder, setEditFolder,

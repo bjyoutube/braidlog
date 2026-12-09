@@ -108,6 +108,8 @@ export interface SidebarProps {
 
   folders: FolderRow[];
   folderPaths: string[];
+  /** False until the first folder answer lands, so the empty copy never flashes while loading. */
+  foldersLoaded?: boolean;
   folderFilter: string | null;
   selectFolder: (folder: string | null) => void;
   collapsedFolders: string[];
@@ -172,6 +174,7 @@ export function Sidebar({
   setStatsOpen,
   folders,
   folderPaths,
+  foldersLoaded,
   folderFilter,
   selectFolder,
   collapsedFolders,
@@ -638,7 +641,7 @@ export function Sidebar({
               {t("folder.root")}
             </button>
             {renderFolderNodes("", 0, onClose)}
-            {folderPaths.filter(Boolean).length === 0 && (
+            {folderPaths.filter(Boolean).length === 0 && foldersLoaded && (
               <span className="px-2 py-1 text-[12px]" style={{ color: "var(--muted)" }}>
                 {t("folder.empty")}
               </span>

@@ -212,10 +212,13 @@ contract suite grew to **162 checks** (#157 `#tag`/code fences, #158 bracketed w
 6. **Full-width main feed** — ✅ the `max-w-4xl` centering is gone: the feed and composer use the
    whole main column, and gallery view is `repeat(auto-fill, minmax(270px, 1fr))` so a wider window
    or a narrower sidebar is filled immediately.
-7. **Folder tree read as "no folders"** — ✅ the API was right (`/folders` returned 5 folders);
-   the root row's label was `폴더 없음` — "No folder", meaning *notes without a folder*. It is now
-   `미분류` / `Uncategorized` / `未分類` / `未分类` / `Sin clasificar` in all five locales, the
-   header counts real folders only, and the empty copy is reserved for a truly empty workspace.
+7. **Folder tree read as "no folders"** — ✅ two causes, both fixed. (a) `/folders` was right
+   (5 folders on staging), but the root row's label was `폴더 없음` — "No folder", meaning *notes
+   without a folder*; it is now `미분류` / `Uncategorized` / `未分類` / `未分类` / `Sin
+   clasificar`. (b) the real empty tree: after a reload the list answers `304` and `loadList`
+   returned before its `loadFolders()` call, so the folder endpoint was never even asked and the
+   sidebar sat empty — the `304` path now refreshes the folder/tag chrome, `foldersLoaded` hides
+   the empty copy while the first answer is in flight, and the header counts real folders only.
 8. **Mobile edge-to-edge list & note** — ✅ `main` is `px-0` below `sm` (cards and the note pane
    touch the screen edges, safe-area padding only) and `sm:px-6` above it.
 9. **Composer & comment polish** — ✅ the `작성|미리보기` control is a filled pill with no inner

@@ -75,7 +75,7 @@ export function App() {
     commentDropHot, setCommentDropHot, shareCopied, setShareCopied, shareState, sharePanelRef, toastAction, dismissToast, sessionKey, readOnly, statsError, pwPanelRef, detailPaneRef,
     drawerOverlayRef, toastRef, viewMode, setViewMode, items, workspaceTotal, listLoading, listError, totalNotes,
     nextCursor, loadingMore, search, setSearch, searchText, setSearchText, searchOpen, setSearchOpen, tagFilter,
-    setTagFilter, scope, setScope, folders, folderPaths, folderFilter, setFolderFilter, collapsedFolders,
+    setTagFilter, scope, setScope, folders, folderPaths, foldersLoaded, folderFilter, setFolderFilter, collapsedFolders,
     actorFilter, setActorFilter, activityRows, activityLoading, activityError, lightbox, setLightbox, docPreview,
     setDocPreview, viewerTestRoute, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
     setKeepOriginal, composerFolder, setComposerFolder, composerTab, setComposerTab, editFolder, setEditFolder,
@@ -186,6 +186,7 @@ export function App() {
           openStats={openStats}
           setStatsOpen={setStatsOpen}
           folders={folders}
+          foldersLoaded={foldersLoaded}
           folderPaths={folderPaths}
           folderFilter={folderFilter}
           selectFolder={selectFolder}
@@ -315,6 +316,7 @@ export function App() {
               openStats={openStats}
           setStatsOpen={setStatsOpen}
               folders={folders}
+          foldersLoaded={foldersLoaded}
               folderPaths={folderPaths}
               folderFilter={folderFilter}
               selectFolder={selectFolder}

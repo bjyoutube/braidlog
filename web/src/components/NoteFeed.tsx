@@ -65,7 +65,7 @@ export function ActivityFeed({
                   </button>
                 </div>
               ) : activityRows.length === 0 ? (
-                <div className="stitch-card px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
+                <div className="stitch-card mx-3 px-4 py-10 text-center text-[13px] sm:mx-0" style={{ color: "var(--muted)" }}>
                   {activityLoading ? t("common.loadingMore") : t("activity.empty")}
                 </div>
               ) : (
@@ -251,7 +251,7 @@ export function NoteFeed({
               {/* Search bar */}
               {searchOpen && (
                 <div
-                  className="stitch-card flex h-11 items-center gap-2 px-3"
+                  className="stitch-card mx-3 flex h-11 items-center gap-2 px-3 sm:mx-0"
                   style={{ borderColor: search ? "var(--accent)" : undefined }}
                 >
                   <Search className="size-4 shrink-0" style={{ color: "var(--muted)" }} />
@@ -354,7 +354,7 @@ export function NoteFeed({
 
               {/* A read-only account gets the reason, not a dead editor. */}
               {readOnly && (
-                <p className="rounded-xl border px-3.5 py-3 text-[12px]" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)", color: "var(--muted)" }}>
+                <p className="mx-3 rounded-xl border px-3.5 py-3 text-[12px] sm:mx-0" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)", color: "var(--muted)" }}>
                   {t("demo.readOnly")}
                 </p>
               )}
@@ -363,7 +363,7 @@ export function NoteFeed({
                 className={
                   composerFull
                     ? "stitch-card fixed inset-0 z-40 flex flex-col gap-2 rounded-none p-3 sm:p-4"
-                    : "stitch-card p-3.5"
+                    : "stitch-card mx-3 p-3.5 sm:mx-0"
                 }
               >
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -499,7 +499,7 @@ export function NoteFeed({
               </fieldset>
 
               {/* Feed toolbar: count + list/gallery */}
-              <div className="mt-1 flex items-center justify-between gap-2">
+              <div className="mt-1 flex items-center justify-between gap-2 px-3 sm:px-0">
                 <span className="flex min-w-0 items-center gap-1.5 truncate text-[12px]" style={{ color: "var(--muted)" }}>
                   {tagFilter
                     ? `#${tagFilter}`
@@ -585,7 +585,7 @@ export function NoteFeed({
                   ))}
                 </div>
               ) : visibleItems.length === 0 ? (
-                <div className="stitch-card px-4 py-10 text-center text-[13px]" style={{ color: "var(--muted)" }}>
+                <div className="stitch-card mx-3 px-4 py-10 text-center text-[13px] sm:mx-0" style={{ color: "var(--muted)" }}>
                   {tagFilter
                     ? t("empty.filter")
                     : search
@@ -750,7 +750,7 @@ export function NoteFeed({
                       void loadMore();
                     }}
                     disabled={loadingMore}
-                    className="stitch-btn mt-3 h-10 w-full justify-center text-[13px] font-medium disabled:opacity-60"
+                    className="stitch-btn mx-3 mt-3 h-10 w-full justify-center text-[13px] font-medium disabled:opacity-60 sm:mx-0"
                     style={{ backgroundColor: "var(--surface-2)", color: "var(--text)" }}
                   >
                     {loadingMore ? t("common.loadingMore") : t("common.loadMore")}
