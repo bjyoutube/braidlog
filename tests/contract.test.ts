@@ -1332,6 +1332,9 @@ describe("Query search regressions (3 checks)", () => {
     expect(first.mode).toBe(expectMode);
     expect(first.total).toBe(5);
     expect(first.items.length).toBe(2);
+    // A search answer is a list of notes, not of ids: a row without its title painted blank cards
+    // on the workspace (the FTS page used to hand back the ranking's id list).
+    expect((first.items[0] as { title?: string }).title ?? "").toContain("Quokka");
 
     const second = await asJson(await app.request("/api/v1/query?q=quokka&limit=2&offset=2", { headers: H_READ }));
     expect(second.mode).toBe(expectMode);

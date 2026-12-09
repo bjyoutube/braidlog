@@ -2519,7 +2519,10 @@ export function createSupernoteApp(deps: AppDeps) {
         try {
           // The page query is LIMIT/OFFSET-bounded, so its row count is a page size —
           // never the total. Count the whole match set in the same batch.
-          const [countRows, ftsRows, candidateRows] = (await deps.storage.batch([
+          // Statement 2 is the ranking the vector fusion fuses with (LIMIT 60); statement 3 is this
+          // page. Read the other way round, every search on D1 answered with 60 bare `{ id }` rows
+          // and ignored limit/offset — the search list lost its titles (contract test 44).
+          const [countRows, rankRows, pageRows] = (await deps.storage.batch([
             {
               sql: `SELECT COUNT(*) AS cnt
                     FROM memos_fts f
@@ -2551,10 +2554,10 @@ export function createSupernoteApp(deps: AppDeps) {
           // Keep mode=fts even when this page is past the last hit (offset > total):
           // a non-zero total must not fall through to the LIKE/vector fallbacks.
           if (ftsTotal > 0) {
-            items = ftsRows;
+            items = pageRows;
             total = ftsTotal;
             mode = "fts";
-            await fuseWithVector(candidateRows.map((row) => String(row.id)));
+            await fuseWithVector(rankRows.map((row) => String(row.id)));
           }
         } catch {
           // FTS5 table/module absent: fall back to instr()
