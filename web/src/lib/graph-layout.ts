@@ -159,3 +159,72 @@ export function layoutGraph(
   ids.forEach((id, i) => out.set(id, { x: xs[i], y: ys[i] }));
   return out;
 }
+
+export interface GroupedLayout {
+  positions: Map<string, Point>;
+  /** Caption of each group, placed above the first row of its block. */
+  labels: Array<{ text: string; x: number; y: number; count: number }>;
+}
+
+/**
+ * Grouped layout: notes are laid out in labelled bands (by folder or by tag) instead of being
+ * relaxed.
+ *
+ * With zero edges there is nothing for a force layout to say — the brief calls that an
+ * unexplained grid. Grouping gives the same notes a readable structure: every band is one folder
+ * (or one tag, with `미분류` for the rest), sorted largest first, and the caption says how many
+ * notes it holds.
+ */
+export function layoutGrouped(
+  nodes: GraphLayoutNode[],
+  groupOf: (id: string) => string,
+  width: number,
+  height: number,
+  ungroupedLabel = "—",
+): GroupedLayout {
+  const positions = new Map<string, Point>();
+  const labels: GroupedLayout["labels"] = [];
+  const count = nodes.length;
+  if (count === 0 || width <= 0 || height <= 0) return { positions, labels };
+
+  const groups = new Map<string, string[]>();
+  for (const node of nodes) {
+    const key = groupOf(node.id).trim() || ungroupedLabel;
+    const list = groups.get(key);
+    if (list) list.push(node.id);
+    else groups.set(key, [node.id]);
+  }
+  const ordered = [...groups.entries()]
+    .map(([text, ids]) => ({ text, ids: ids.sort((a, b) => a.localeCompare(b)) }))
+    .sort((a, b) => b.ids.length - a.ids.length || a.text.localeCompare(b.text));
+
+  const innerW = Math.max(1, width - PADDING * 2);
+  const cols = Math.max(1, Math.min(8, Math.round(innerW / 150)));
+  const stepX = cols > 1 ? innerW / (cols - 1) : 0;
+
+  // One caption row per group plus its note rows; the cell height shrinks so every group fits.
+  const totalRows = ordered.reduce((sum, group) => sum + Math.ceil(group.ids.length / cols) + 1, 0);
+  const innerH = Math.max(1, height - PADDING * 2);
+  const stepY = totalRows > 1 ? Math.min(34, Math.max(12, innerH / (totalRows - 1))) : 0;
+
+  let row = 0;
+  for (const group of ordered) {
+    labels.push({
+      text: group.text,
+      count: group.ids.length,
+      x: PADDING,
+      y: PADDING + row * stepY,
+    });
+    row += 1;
+    group.ids.forEach((id, index) => {
+      const col = index % cols;
+      const line = Math.floor(index / cols);
+      positions.set(id, {
+        x: PADDING + (cols > 1 ? col * stepX : innerW / 2),
+        y: PADDING + (row + line) * stepY,
+      });
+    });
+    row += Math.ceil(group.ids.length / cols);
+  }
+  return { positions, labels };
+}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Maximize2, Minus, Plus, RefreshCw } from "lucide-react";
-import { layoutGraph, type Point } from "./graph-layout";
+import { ArrowLeft, FolderTree, Maximize2, Minus, Plus, RefreshCw, Tags } from "lucide-react";
+import { layoutGraph, layoutGrouped, type Point } from "./graph-layout";
 import { actorKind } from "./actor";
 
 /**
@@ -25,6 +25,7 @@ interface GraphNode {
   last_actor: string;
   actor_kind?: string;
   updated_at: string;
+  tags?: string[];
 }
 
 interface GraphEdge {
@@ -61,6 +62,7 @@ export function GraphView({
   locale,
   labels,
   onOpenNote,
+  onBack,
 }: {
   token: string;
   locale: string;
@@ -81,14 +83,24 @@ export function GraphView({
     zoomOut: string;
     reset: string;
     nodesList: string;
+    noEdgesTitle: string;
+    noEdgesBody: string;
+    backToList: string;
+    groupFolder: string;
+    groupTag: string;
+    ungrouped: string;
   };
   onOpenNote: (id: string) => void;
+  /** Leaving the graph screen (the empty-edge banner offers it) — a real button, not a hint. */
+  onBack?: () => void;
 }) {
   const [data, setData] = useState<GraphPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
   const [history, setHistory] = useState(false);
+  // With no edges there is nothing to relax: a labelled folder/tag band is the useful picture.
+  const [groupBy, setGroupBy] = useState<"none" | "folder" | "tag">("none");
   const [selected, setSelected] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [size, setSize] = useState({ width: 800, height: 560 });
@@ -175,19 +187,37 @@ export function GraphView({
   const layoutBucket = `${Math.round(size.width / 160)}x${Math.round(size.height / 160)}`;
   const layoutSizeRef = useRef({ width: size.width, height: size.height });
   layoutSizeRef.current = { width: size.width, height: size.height };
-  const positions = useMemo(
-    () => layoutGraph(nodes, visibleEdges, layoutSizeRef.current.width, layoutSizeRef.current.height, 150),
+  const grouped = useMemo(() => {
+    if (groupBy === "none") return null;
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    return layoutGrouped(
+      nodes,
+      (id) => {
+        const node = byId.get(id);
+        if (!node) return "";
+        if (groupBy === "folder") return node.folder || "";
+        return (node.tags ?? [])[0] || "";
+      },
+      layoutSizeRef.current.width,
+      layoutSizeRef.current.height,
+      labels.ungrouped,
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [nodes, visibleEdges, layoutBucket],
+  }, [groupBy, nodes, layoutBucket, labels.ungrouped]);
+  const positions = useMemo(
+    () =>
+      grouped?.positions ??
+      layoutGraph(nodes, visibleEdges, layoutSizeRef.current.width, layoutSizeRef.current.height, 150),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [nodes, visibleEdges, layoutBucket, grouped],
   );
 
-  // Open on the content, not on a mostly empty canvas: fit once per payload/filter change.
-  const fitKeyRef = useRef("");
+  // Open on the content, not on a mostly empty canvas. `positions` is memoised on the payload and
+  // the measured size, so its identity changing *is* "a new picture" — fitting then is right, and
+  // gating it on a separate key let a size change draw the old layout unscaled (the cluster sat in
+  // a corner of the canvas).
   useEffect(() => {
     if (positions.size === 0) return;
-    const key = `${nodes.length}:${visibleEdges.length}:${filter}:${layoutBucket}`;
-    if (fitKeyRef.current === key) return;
-    fitKeyRef.current = key;
     let minX = Number.POSITIVE_INFINITY;
     let minY = Number.POSITIVE_INFINITY;
     let maxX = Number.NEGATIVE_INFINITY;
@@ -201,13 +231,14 @@ export function GraphView({
     const width = Math.max(1, maxX - minX);
     const height = Math.max(1, maxY - minY);
     const pad = 24;
-    const k = Math.max(0.35, Math.min(2.2, Math.min((size.width - pad * 2) / width, (size.height - pad * 2) / height)));
+    const k = Math.max(0.2, Math.min(2.2, Math.min((size.width - pad * 2) / width, (size.height - pad * 2) / height)));
+    if (!Number.isFinite(k) || !Number.isFinite(minX) || !Number.isFinite(minY)) return;
     setView({
       k,
       x: (size.width - width * k) / 2 - minX * k,
       y: (size.height - height * k) / 2 - minY * k,
     });
-  }, [positions, nodes.length, visibleEdges.length, filter, layoutBucket, size.width, size.height]);
+  }, [positions, size.width, size.height]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -235,6 +266,16 @@ export function GraphView({
 
     const placedLabels: Array<{ x: number; y: number; w: number; h: number }> = [];
     const byId = new Map(nodes.map((node) => [node.id, node]));
+    // Grouped mode: a caption sits above each band, so a grid of dots reads as folders/tags.
+    if (grouped) {
+      ctx.font = "700 11px 'Pretendard Variable', Pretendard, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      for (const label of grouped.labels) {
+        ctx.fillStyle = accent;
+        ctx.fillText(`${label.text} · ${label.count}`, label.x, label.y - 6);
+      }
+    }
     for (const edge of visibleEdges) {
       const a = positions.get(edge.src_id);
       const b = positions.get(edge.dst_id);
@@ -312,7 +353,7 @@ export function GraphView({
     }
     ctx.restore();
     void byId;
-  }, [nodes, visibleEdges, positions, degree, size.width, size.height, view, selected, hover]);
+  }, [nodes, visibleEdges, positions, degree, size.width, size.height, view, selected, hover, grouped]);
 
   const toWorld = (clientX: number, clientY: number): Point => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -383,6 +424,48 @@ export function GraphView({
           </button>
         </div>
       </div>
+
+      {nodes.length > 0 && !loading && visibleEdges.length === 0 && (
+        <div
+          role="status"
+          className="flex flex-col gap-2 rounded-xl border p-3"
+          style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}
+        >
+          <p className="text-[13px] font-semibold">{labels.noEdgesTitle}</p>
+          <p className="text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
+            {labels.noEdgesBody}
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onBack && (
+              <button
+                type="button"
+                onClick={onBack}
+                className="stitch-btn h-8 gap-1.5 px-2.5 text-[12px]"
+                style={{ backgroundColor: "var(--surface-2)" }}
+              >
+                <ArrowLeft className="size-3.5" aria-hidden="true" />
+                {labels.backToList}
+              </button>
+            )}
+            {([
+              { id: "folder" as const, label: labels.groupFolder, icon: <FolderTree className="size-3.5" aria-hidden="true" /> },
+              { id: "tag" as const, label: labels.groupTag, icon: <Tags className="size-3.5" aria-hidden="true" /> },
+            ]).map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={groupBy === option.id}
+                onClick={() => setGroupBy((current) => (current === option.id ? "none" : option.id))}
+                className={`stitch-btn h-8 gap-1.5 px-2.5 text-[12px] ${groupBy === option.id ? "stitch-accent-soft" : ""}`}
+                style={{ backgroundColor: groupBy === option.id ? undefined : "var(--surface-2)" }}
+              >
+                {option.icon}
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div
         ref={wrapRef}

@@ -4,6 +4,7 @@
  * the fade-in that only runs when the list lands late.
  */
 
+import { useEffect, useRef } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { ImagePlus, MessageSquare, Send } from "lucide-react";
 import type { createTranslator, Locale } from "../i18n";
@@ -58,6 +59,16 @@ export function CommentsSection({
   setCommentImages,
   setLightbox,
 }: CommentsSectionProps) {
+  // One input bar: the textarea starts at a single line and grows with the writing, the way a
+  // chat field does, instead of showing a fixed three-row box next to two round buttons.
+  const areaRef = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(160, Math.max(24, el.scrollHeight))}px`;
+  }, [commentDraft]);
+
   return (
                 <section className="mt-6 border-t pt-4" style={{ borderColor: "var(--border)" }}>
                   <div className="mb-2 flex items-center gap-1.5 text-xs font-bold" style={{ color: "var(--muted)" }}>
@@ -133,9 +144,10 @@ export function CommentsSection({
                     </p>
                   ) : (
                     <div
-                      className={`mt-2 flex items-end gap-1.5 rounded-xl transition-colors ${
+                      className={`mt-2 rounded-2xl border p-1.5 transition-colors ${
                         commentDropHot ? "ring-1 ring-[var(--accent)]" : ""
                       }`}
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                       onDragOver={(e) => {
                         if (!Array.from(e.dataTransfer.types).includes("Files")) return;
                         e.preventDefault();
@@ -159,64 +171,64 @@ export function CommentsSection({
                           e.currentTarget.value = "";
                         }}
                       />
-                      <button
-                        type="button"
-                        onClick={() => commentFileRef.current?.click()}
-                        disabled={commentAttachBusy}
-                        aria-label={t("comments.attach")}
-                        title={t("comments.attach")}
-                        className="stitch-btn h-11 w-11 shrink-0 justify-center rounded-full disabled:opacity-40"
-                        style={{ backgroundColor: "var(--surface-2)", color: "var(--muted)" }}
-                      >
-                        {commentAttachBusy ? <span className="text-[12px]">…</span> : <ImagePlus className="size-4" />}
-                      </button>
-                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                        {commentImages.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1.5" aria-label={t("comments.attached")}>
-                            {commentImages.map((src, idx) => (
-                              <span
-                                key={idx}
-                                className="relative inline-flex items-center gap-1 rounded-lg border p-1 pr-7"
-                                style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
-                              >
-                                <img src={src} alt="" className="size-9 rounded object-cover" />
-                                <span className="text-[12px]" style={{ color: "var(--muted)" }}>
-                                  {t("comments.attached")}
-                                </span>
-                                <button
-                                  type="button"
-                                  aria-label={t("comments.removePhoto")}
-                                  onClick={() => setCommentImages((images) => images.filter((_, i) => i !== idx))}
-                                  className="absolute right-0 top-0 grid size-7 place-items-center rounded-md hover:opacity-80"
-                                  style={{ color: "var(--muted)" }}
-                                >
-                                  ✕
-                                </button>
+                      {commentImages.length > 0 && (
+                        <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1 pt-0.5" aria-label={t("comments.attached")}>
+                          {commentImages.map((src, idx) => (
+                            <span
+                              key={idx}
+                              className="relative inline-flex items-center gap-1 rounded-lg border p-1 pr-7"
+                              style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
+                            >
+                              <img src={src} alt="" className="size-9 rounded object-cover" />
+                              <span className="text-[12px]" style={{ color: "var(--muted)" }}>
+                                {t("comments.attached")}
                               </span>
-                            ))}
-                          </div>
-                        )}
-                      <textarea
-                        rows={2}
-                        value={commentDraft}
-                        onChange={(e) => setCommentDraft(e.target.value)}
-                        placeholder={commentDropHot ? t("comments.dropHere") : t("comments.placeholder")}
-                        aria-label={t("comments.placeholder")}
-                        className="min-w-0 flex-1 resize-none rounded-xl border p-2.5 text-[13px] leading-relaxed outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
-                        style={{ backgroundColor: "var(--bg)", borderColor: "var(--border)" }}
-                      />
+                              <button
+                                type="button"
+                                aria-label={t("comments.removePhoto")}
+                                onClick={() => setCommentImages((images) => images.filter((_, i) => i !== idx))}
+                                className="absolute right-0 top-0 grid size-7 place-items-center rounded-md hover:opacity-80"
+                                style={{ color: "var(--muted)" }}
+                              >
+                                ✕
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex items-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => commentFileRef.current?.click()}
+                          disabled={commentAttachBusy}
+                          aria-label={t("comments.attach")}
+                          title={t("comments.attach")}
+                          className="stitch-btn h-9 w-9 shrink-0 justify-center rounded-full disabled:opacity-40"
+                          style={{ backgroundColor: "var(--surface-2)", color: "var(--muted)" }}
+                        >
+                          {commentAttachBusy ? <span className="text-[12px]">…</span> : <ImagePlus className="size-4" />}
+                        </button>
+                        <textarea
+                          ref={areaRef}
+                          rows={1}
+                          value={commentDraft}
+                          onChange={(e) => setCommentDraft(e.target.value)}
+                          placeholder={commentDropHot ? t("comments.dropHere") : t("comments.placeholder")}
+                          aria-label={t("comments.placeholder")}
+                          className="min-h-9 min-w-0 flex-1 resize-none rounded-xl bg-transparent px-1.5 py-2 text-[13px] leading-relaxed outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={commentBusy || (!commentDraft.trim() && commentImages.length === 0)}
+                          onClick={() => void postComment()}
+                          aria-label={t("comments.send")}
+                          title={t("comments.send")}
+                          className="stitch-btn h-9 w-9 shrink-0 justify-center rounded-full text-white disabled:opacity-40"
+                          style={{ backgroundColor: "var(--accent)" }}
+                        >
+                          <Send className="size-4" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        disabled={commentBusy || (!commentDraft.trim() && commentImages.length === 0)}
-                        onClick={() => void postComment()}
-                        aria-label={t("comments.send")}
-                        title={t("comments.send")}
-                        className="stitch-btn h-11 w-11 shrink-0 justify-center rounded-full text-white disabled:opacity-40"
-                        style={{ backgroundColor: "var(--accent)" }}
-                      >
-                        <Send className="size-4" />
-                      </button>
                     </div>
                   )}
                 </section>

@@ -185,8 +185,79 @@ the contract suite (156 checks; #154–#156 are this batch's regressions):
    the service worker caches hashed assets and only falls back to the shell for navigations, the
    manifest ships a 512px maskable icon, and a public `/p/` page no longer wakes the workspace.
 
+## Desktop, retrieval & draft-preview batch — delivered 2026-12-09 (live PC report)
+
+Every item below came from the owner's live PC session and the sagging sidebars/typo reports; the
+contract suite grew to **162 checks** (#157 `#tag`/code fences, #158 bracketed wikilinks,
+#159 `/changes`, #160 RRF + `fields`/`max_tokens`, #161 HTML draft preview, #162 stored insight).
+
+1. **Agent Token Stats no longer freezes the workspace** — ✅ the dialog was replaced by a screen.
+   The modal's full-screen backdrop was what "먹통" was: the first click after opening it only
+   dismissed the overlay, and the page behind it could not be reached at all. `components/StatsView.tsx`
+   (own lazy chunk) renders in the main column, every sidebar/folder/tag gesture leaves it
+   (`setStatsOpen(false)` in `applyScope`/`selectFolder`/`selectTag`/`selectActor`/`goHome`/“All
+   notes”), Esc returns to the list, and `statsOpen` left the dialog/scroll-lock list entirely.
+2. **`#tag` extraction ignores code and colours** — ✅ `extractTags()` blanks fenced blocks and
+   inline code spans, then skips 3/4/6/8-digit hex literals (`#E2E8F0`, `#ECFDF5`, …). The four
+   polluted staging memos (10 colour tags) were cleaned through the API; test #157 covers prose,
+   inline code, ``` fences, `~~~` fences and the ingest path.
+3. **Resizable desktop sidebar** — ✅ `hooks/useSidebarWidth.ts` (220–420 px, `localStorage`
+   `sn2.sidebarW`, clamped on read and write), a 12px drag handle on the border, ←/→ keyboard
+   resize, double-click resets to 256px.
+4. **Compact desktop sidebar rows** — ✅ nav/folder/tag rows keep `min-h-11` (44px) below `md` and
+   use `md:min-h-8`/`md:h-8` on desktop, with tighter section spacing.
+5. **Knowledge Graph without edges** — ✅ a banner explains why the notes are a grid, offers
+   `목록으로`, and groups the same notes into labelled bands by folder or by tag
+   (`layoutGrouped()` in `graph-layout.ts`; `/graph` now carries `tags` per node).
+6. **Full-width main feed** — ✅ the `max-w-4xl` centering is gone: the feed and composer use the
+   whole main column, and gallery view is `repeat(auto-fill, minmax(270px, 1fr))` so a wider window
+   or a narrower sidebar is filled immediately.
+7. **Folder tree read as "no folders"** — ✅ the API was right (`/folders` returned 5 folders);
+   the root row's label was `폴더 없음` — "No folder", meaning *notes without a folder*. It is now
+   `미분류` / `Uncategorized` / `未分類` / `未分类` / `Sin clasificar` in all five locales, the
+   header counts real folders only, and the empty copy is reserved for a truly empty workspace.
+8. **Mobile edge-to-edge list & note** — ✅ `main` is `px-0` below `sm` (cards and the note pane
+   touch the screen edges, safe-area padding only) and `sm:px-6` above it.
+9. **Composer & comment polish** — ✅ the `작성|미리보기` control is a filled pill with no inner
+   border (same in the note editor), the top row shares one 36px height, `원본 유지` appears only
+   when the draft already carries an image, `note.folderPlaceholder` is `폴더 경로 (선택)` with
+   folder autocomplete, the draft textarea never breaks `[[wikilink]]` mid-word (`word-break:
+   keep-all`), and the comment box is one cohesive bar (single-line auto-grow textarea, 36px
+   buttons).
+10. **Static HTML draft preview & Copy HTML** — ✅ a ```html fence (or a `.html` block) renders in
+    an empty `sandbox=""` iframe after DOMPurify, inside a document whose own CSP is
+    `default-src 'none'`; a note-level “HTML 복사” copies the note as an HTML fragment
+    (`markdownToHtml()`) for a Tistory/blog editor.
+11. **Persistent per-memo AI insight** — ✅ migration `0007_memo_insights.sql`
+    (`insight_md`/`insight_version`/`insight_updated_at`, also self-healed on D1 at first write
+    because the deploy token has no D1 permission), returned by `GET /pages/:id`, generated from
+    `memo_id`, and shown as stale (`v<old>` + “다시 생성”) once the body moves past it.
+12. **Retrieval tokenomics v2 (first pass)** — ✅ FTS5 and Vectorize now run in parallel
+    (`Promise.all`-free: the vector call starts before the FTS batch), rankings fuse with
+    `reciprocalRankFusion(lists, k=60)` — also over the `instr()` fallback when a SQLite build has
+    no FTS5 — an exact UUID or `tag:`/`id:` query skips the embedding entirely, and the fused ids
+    are re-checked against D1 permissions/status. `fields=` projects columns and `max_tokens=`
+    trims the lowest rows with `truncated: true` + `estimated_tokens`. `GET /changes?since=` is the
+    cursor delta with tombstones. (Reranking with `@cf/baai/bge-reranker-base`, a Cache API layer
+    and the p50/p95 benchmark harness remain open.)
+13. **X-sourced motion** — ✅ `lib/motion.ts` carries the spec: primary `cubic-bezier(0.32, 0.72,
+    0, 1)`, spring `cubic-bezier(0.22, 1.10, 0.36, 1)`, 380ms pane on a phone / 255ms on desktop,
+    150ms popover curve, 150ms fade under `prefers-reduced-motion`, and the note body fades in
+    after ~45% of the travel.
+
 ## Next
 
+- **Benchmark & finish retrieval v2** — Workers AI reranking (`@cf/baai/bge-reranker-base`, QMD
+  75/25 → 40/60 blending), a scoped Cache API layer (60–300s, invalidated on write), the
+  p50/p95 · Recall@10 · MRR harness, and an LLM query-expansion cap (hard 300–500ms timeout).
+- **Modularize the remaining large files** — `src/app.ts` (~4.7k lines) and
+  `hooks/useWorkspace.ts` (~2.5k) still need a pure-move split into domain slices; this batch
+  extracted what it touched (`src/lib/search.ts`, `lib/html-sandbox-core.ts`, `StatsView.tsx`,
+  `hooks/useSidebarWidth.ts`) but did not take the risk of a whole-file refactor in the same
+  deploy. `gabotechs/dep-tree` boundary enforcement is still to add.
+- **Refresh README screenshots & feature docs** — re-capture desktop/390px screenshots from the
+  demo instance after this polish and align the four READMEs (the feature lists in this batch are
+  described in `README.md` only so far).
 - Owner-approved cutover of `<v1-worker>` → Braidlog (DNS/custom domain,
   redirect, and a final delta import for notes written after 2026-12-08 23:00 KST).
 - Rebuild the 69 trashed v1 notes as a trashed folder if the owner wants them visible.

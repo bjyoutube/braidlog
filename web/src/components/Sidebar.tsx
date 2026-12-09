@@ -103,6 +103,8 @@ export interface SidebarProps {
   ) => void;
   applyScope: (next: ViewScope) => void;
   openStats: () => void;
+  /** Leaving the stats screen when another list is chosen (it is a screen, not a modal). */
+  setStatsOpen?: (open: boolean) => void;
 
   folders: FolderRow[];
   folderPaths: string[];
@@ -167,6 +169,7 @@ export function Sidebar({
   loadList,
   applyScope,
   openStats,
+  setStatsOpen,
   folders,
   folderPaths,
   folderFilter,
@@ -215,7 +218,7 @@ export function Sidebar({
         <div key={path} className="flex flex-col">
           <div
             {...dropTargetProps(path)}
-            className={`flex min-h-11 items-center gap-1 rounded-lg pr-1 transition-colors ${
+            className={`flex min-h-11 items-center gap-1 rounded-lg pr-1 transition-colors md:min-h-8 ${
               hot ? "ring-1 ring-[var(--accent)]" : ""
             } ${active ? "stitch-accent-soft" : "hover:bg-white/5"}`}
             style={{ paddingLeft: 4 + depth * 10, backgroundColor: hot ? "var(--accent-soft)" : undefined }}
@@ -234,7 +237,7 @@ export function Sidebar({
                 selectFolder(path);
                 onClose?.();
               }}
-              className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left text-[12.5px]"
+              className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left text-[12.5px] md:py-0.5"
             >
               {hasChildren && !collapsed ? (
                 <FolderOpen className="size-3.5 shrink-0 opacity-70" />
@@ -571,6 +574,7 @@ export function Sidebar({
                 if (selectedId) closeDetail();
                 if (entry.id === "all") {
                   // "All notes" is the workspace view: clear every narrowing filter.
+                  setStatsOpen?.(false);
                   setSearch("");
                   setSearchText("");
                   setTagFilter(null);
@@ -585,7 +589,7 @@ export function Sidebar({
                 }
                 onClose?.();
               }}
-              className={`flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium ${
+              className={`flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium md:h-8 ${
                 !selectedId && scope === entry.id ? "stitch-accent-soft" : "hover:opacity-80"
               }`}
             >
@@ -598,13 +602,13 @@ export function Sidebar({
               onClose?.();
               void openStats();
             }}
-            className="flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80"
+            className="flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80 md:h-8"
           >
             <BarChart3 className="size-[17px]" /> {t("nav.stats")}
           </button>
           <a
             href="/viewer-test"
-            className="flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80"
+            className="flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80 md:h-8"
             title={t("viewer.testTitle")}
           >
             <Eye className="size-[17px]" /> {t("viewer.testTitle")}
@@ -612,10 +616,10 @@ export function Sidebar({
         </nav>
 
         {/* Folder tree — click to filter, chevron to fold. */}
-        <div className="mt-3 flex shrink-0 flex-col">
+        <div className="mt-3 flex shrink-0 flex-col md:mt-2">
           <div className="mb-1 flex items-center justify-between px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
             <span>{t("sidebar.folders")}</span>
-            <span className="stitch-tabular text-[12px]">{folders.length}</span>
+            <span className="stitch-tabular text-[12px]">{folderPaths.filter(Boolean).length}</span>
           </div>
           <div className="flex flex-col gap-0.5">
             <button
@@ -626,7 +630,7 @@ export function Sidebar({
                 selectFolder(null);
                 onClose?.();
               }}
-              className={`flex min-h-11 items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] transition-colors ${
+              className={`flex min-h-11 items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] transition-colors md:min-h-8 md:py-0.5 ${
                 dropFolder === "" && dragMemoId ? "ring-1 ring-[var(--accent)]" : ""
               } ${folderFilter === null ? "stitch-accent-soft" : "hover:opacity-80"}`}
             >
@@ -644,7 +648,7 @@ export function Sidebar({
 
         {/* Actor filter */}
         {actorOptions.length > 0 && (
-          <div className="mt-3 flex shrink-0 flex-col">
+          <div className="mt-3 flex shrink-0 flex-col md:mt-2">
             <div className="mb-1 px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
               {t("sidebar.actors")}
             </div>
@@ -684,7 +688,7 @@ export function Sidebar({
         )}
 
         {/* Tag filter section */}
-        <div className="mt-3 flex shrink-0 flex-col">
+        <div className="mt-3 flex shrink-0 flex-col md:mt-2">
           <div className="mb-1 px-1 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
             {t("sidebar.tagSection")}
           </div>
@@ -699,7 +703,7 @@ export function Sidebar({
                 void loadList(undefined, { tag: null });
                 onClose?.();
               }}
-              className={`flex min-h-11 items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] ${
+              className={`flex min-h-11 items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] md:min-h-8 md:py-0.5 ${
                 tagFilter === null ? "stitch-accent-soft" : "hover:opacity-80"
               }`}
             >
@@ -719,7 +723,7 @@ export function Sidebar({
                   toggleTag(tag);
                   onClose?.();
                 }}
-                className={`flex min-h-11 items-center gap-2 rounded-lg py-1 pl-4 pr-2 text-left text-[12.5px] ${
+                className={`flex min-h-11 items-center gap-2 rounded-lg py-1 pl-4 pr-2 text-left text-[12.5px] md:min-h-8 md:py-0.5 ${
                   tagFilter === tag ? "stitch-accent-soft" : "hover:opacity-80"
                 }`}
               >
@@ -749,7 +753,7 @@ export function Sidebar({
       <div className="mt-auto pt-3">
         <div
           {...trashDropProps}
-          className={`flex min-h-11 items-center gap-2 rounded-lg border border-dashed px-2.5 text-[12px] transition-colors ${
+          className={`flex min-h-11 items-center gap-2 rounded-lg border border-dashed px-2.5 text-[12px] transition-colors md:min-h-8 ${
             dropTrash ? "ring-1 ring-red-400" : ""
           }`}
           style={{

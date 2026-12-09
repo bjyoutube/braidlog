@@ -11,6 +11,8 @@ import {
   blocksToMarkdown,
   buildZip,
   diffBlocks,
+  extractTags,
+  extractWikilinks,
   lineDiff,
   markdownToBlocks,
   normalizeFolder,
@@ -22,6 +24,12 @@ import { isSafeUrl } from "../web/src/lib/safe-url.js";
 import { parseInlineLink, splitTableRow } from "../web/src/lib/markdown-inline.js";
 import { createTranslator } from "../web/src/i18n.js";
 import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection } from "../web/src/lib/editor.js";
+import {
+  buildSandboxDocument,
+  looksLikeHtml,
+  markdownToHtml,
+  stripUnsafeHtml,
+} from "../web/src/lib/html-sandbox-core.js";
 import { fitDimensions, shouldCompressImage, formatBytes, compressedName } from "../web/src/lib/image-compress-core.js";
 
 const initSql = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
@@ -5455,6 +5463,250 @@ describe("2026-12-09 integration patch: trash versions, comment actors, tag leng
     });
     expect(tooMany.status).toBe(400);
     expect(await tooMany.text()).toBe("ERR|too_many_tags");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live PC report: CSS colours in a note's code blocks showed up as workspace tags (`#E2E8F0`,
+// `#ECFDF5`, …), and `#something` inside inline code did too. A tag is prose, not source.
+// ---------------------------------------------------------------------------
+
+describe("tag extraction ignores code and colour literals", () => {
+  const body = [
+    "# 디자인 토큰",
+    "",
+    "배경은 `#F1F5F9`, 성공은 #ECFDF5, 경고는 #FFFBEB 로 잡자. #디자인 #task-1",
+    "",
+    "```css",
+    ".card { color: #E2E8F0; background: #fff; border: 1px solid #FEF2F2; }",
+    "```",
+    "",
+    "~~~md",
+    "예시: #코드안태그",
+    "~~~",
+    "",
+    "인라인 코드 ``#AABBCC`` 도 태그가 아니다.",
+  ].join("\n");
+
+  it("157. extractTags skips fenced blocks, inline code and hex colours", async () => {
+    expect(extractTags(body).sort()).toEqual(["task-1", "디자인"]);
+
+    // The same rule holds on the ingest path that fills `tags_json`.
+    const { app } = setupTestApp();
+    const created = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: body }),
+    });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+    const list = await app.request("/api/v1/tags", { headers: H_READ });
+    const tags = ((await list.json()) as { items: Array<{ tag: string }> }).items.map((r) => r.tag);
+    for (const colour of ["E2E8F0", "ECFDF5", "F1F5F9", "FEF2F2", "FFFBEB", "fff", "AABBCC"]) {
+      expect(tags).not.toContain(colour);
+    }
+    expect(tags).toContain("디자인");
+    expect(tags).toContain("task-1");
+    expect(id).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A note title may contain square brackets (`[아이디어] …`, `[리나] …`) — most v1 notes do — so a
+// wikilink parser that refuses `[`/`]` inside the capture can never link them.
+// ---------------------------------------------------------------------------
+
+describe("wikilinks to titles that contain brackets", () => {
+  it("158. extractWikilinks and the graph both accept bracketed titles", async () => {
+    expect(extractWikilinks("see [[[아이디어] 문자 게이트웨이]] and [[보통 제목]]")).toEqual([
+      "[아이디어] 문자 게이트웨이",
+      "보통 제목",
+    ]);
+    // Alias/heading suffixes still work, and an unclosed `[[…` is not a link.
+    expect(extractWikilinks("[[[평가] 보고서|리나]]")).toEqual(["[평가] 보고서"]);
+    expect(extractWikilinks("여기는 [[열리기만 함")).toEqual([]);
+
+    const { app } = setupTestApp();
+    const target = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# [아이디어] 문자 게이트웨이\n\n본문" }),
+    });
+    expect(target.status).toBe(201);
+    const targetId = ((await target.json()) as { id: string }).id;
+
+    const source = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# 링크하는 메모\n\n[[[아이디어] 문자 게이트웨이]] 로 이어진다." }),
+    });
+    expect(source.status).toBe(201);
+    const sourceId = ((await source.json()) as { id: string }).id;
+
+    const graph = (await (await app.request("/api/v1/graph", { headers: H_READ })).json()) as {
+      edges: Array<{ src_id: string; dst_id: string; rel: string }>;
+    };
+    expect(graph.edges.some((e) => e.src_id === sourceId && e.dst_id === targetId && e.rel === "wikilink")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tokenomics v2: rank fusion, projection, a token budget, the delta feed — and the HTML draft
+// preview that turns a note into a blog draft.
+// ---------------------------------------------------------------------------
+
+describe("tokenomics v2 and blog-draft preview", () => {
+  it("159. /changes returns the delta since a cursor and tombstones the trashed note", async () => {
+    const { app } = setupTestApp();
+    const created = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# Delta one\n\nbody" }),
+    });
+    const { id } = (await created.json()) as { id: string };
+
+    const fromZero = (await (await app.request("/api/v1/changes?since=1970-01-01T00:00:00.000Z", { headers: H_READ })).json()) as {
+      items: Array<{ id: string }>;
+      next_since: string;
+      deleted: string[];
+    };
+    expect(fromZero.items.map((row) => row.id)).toContain(id);
+    expect(fromZero.next_since).toBeTruthy();
+
+    // Nothing changed since the cursor: an empty delta, not the whole workspace.
+    const quiet = (await (await app.request(`/api/v1/changes?since=${encodeURIComponent(fromZero.next_since)}`, { headers: H_READ })).json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(quiet.items.map((row) => row.id)).not.toContain(id);
+
+    await app.request(`/api/v1/pages/${id}`, { method: "DELETE", headers: H_WRITE });
+    const afterDelete = (await (await app.request(`/api/v1/changes?since=${encodeURIComponent(fromZero.next_since)}`, { headers: H_READ })).json()) as {
+      deleted: string[];
+    };
+    expect(afterDelete.deleted).toContain(id);
+  });
+
+  it("160. FTS and vector rankings fuse with RRF, and fields/max_tokens shape the page", async () => {
+    const vector: VectorAdapter = {
+      async upsert() {},
+      async delete() {},
+      async search() {
+        return [{ id: semanticId, score: 0.91 }];
+      },
+    };
+    let semanticId = "";
+    const { app } = setupTestApp({ fts: true, vector });
+    const exact = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# Refinance plan\n\nrefinance details here" }),
+    });
+    semanticId = ((await exact.json()) as { id: string }).id;
+    await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# Other note\n\nnothing relevant" }),
+    });
+
+    const fused = (await (await app.request("/api/v1/query?q=refinance", { headers: H_READ })).json()) as {
+      mode: string;
+      items: Array<Record<string, unknown>>;
+      estimated_tokens: number;
+    };
+    expect(fused.mode).toBe("hybrid");
+    expect(fused.items[0].id).toBe(semanticId);
+    expect(fused.estimated_tokens).toBeGreaterThan(0);
+
+    const projected = (await (await app.request("/api/v1/query?q=refinance&fields=id,title", { headers: H_READ })).json()) as {
+      items: Array<Record<string, unknown>>;
+    };
+    expect(Object.keys(projected.items[0]).sort()).toEqual(["id", "title"]);
+
+    const budgeted = (await (
+      await app.request("/api/v1/query?q=refinance&max_tokens=8", { headers: H_READ })
+    ).json()) as { items: unknown[]; truncated?: boolean };
+    // The first row is always kept; nothing else fits in 8 tokens.
+    expect(budgeted.items.length).toBeLessThanOrEqual(1);
+
+    // The list surfacing pays the same budget: two full rows cannot both fit in 8 tokens.
+    const twoNotes = (await (await app.request("/api/v1/query?limit=2&max_tokens=8", { headers: H_READ })).json()) as {
+      items: unknown[];
+      truncated?: boolean;
+      estimated_tokens: number;
+    };
+    expect(twoNotes.truncated).toBe(true);
+    expect(twoNotes.items.length).toBe(1);
+    expect(twoNotes.estimated_tokens).toBeGreaterThan(0);
+  });
+
+  it("161. the HTML draft preview sanitises, wraps in a CSP document, and exports markdown", () => {
+    const dirty = `<h2>제목</h2><script>alert(1)</script><p onclick="x()">본문</p><a href="javascript:evil()">a</a>`;
+    const clean = stripUnsafeHtml(dirty);
+    expect(clean).not.toContain("<script");
+    expect(clean).not.toContain("onclick");
+    expect(clean).not.toContain("javascript:");
+    expect(clean).toContain("<h2>제목</h2>");
+
+    const doc = buildSandboxDocument(clean, { background: "#000", color: "#fff" });
+    expect(doc.startsWith("<!doctype html>")).toBe(true);
+    // Scripts are refused by the document itself, not only by the empty sandbox attribute.
+    expect(doc).toContain("default-src 'none'");
+    expect(doc).toContain("background:#000");
+
+    expect(looksLikeHtml("html")).toBe(true);
+    expect(looksLikeHtml("draft.HTML")).toBe(true);
+    expect(looksLikeHtml("ts")).toBe(false);
+
+    const html = markdownToHtml("# 제목\n\n**굵게** 그리고 [[다른 노트]]\n\n- 하나\n- 둘\n\n```html\n<b>x</b>\n```");
+    expect(html).toContain("<h1>제목</h1>");
+    expect(html).toContain("<strong>굵게</strong>");
+    expect(html).toContain("<ul><li>하나</li><li>둘</li></ul>");
+    // The fence is quoted as text: an export is content, never live markup of its own.
+    expect(html).toContain("&lt;b&gt;x&lt;/b&gt;");
+  });
+
+  it("162. a generated insight is stored on the memo and marked stale after an edit", async () => {
+    const { app } = setupTestApp();
+    const created = await app.request("/api/v1/ingest", {
+      method: "POST",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: "# Insight target\n\nbody text" }),
+    });
+    const { id, version } = (await created.json()) as { id: string; version: number };
+
+    const generated = (await (
+      await app.request("/api/v1/app/insights", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ memo_id: id }),
+      })
+    ).json()) as { summary: string; insight_version: number; insight_updated_at: string };
+    expect(generated.summary.length).toBeGreaterThan(0);
+    expect(generated.insight_version).toBe(version);
+
+    const read = (await (await app.request(`/api/v1/pages/${id}`, { headers: H_READ })).json()) as {
+      insight_md: string | null;
+      insight_version: number | null;
+      version: number;
+    };
+    expect(read.insight_md).toBe(generated.summary);
+    expect(read.insight_version).toBe(version);
+
+    const put = await app.request(`/api/v1/pages/${id}`, {
+      method: "PUT",
+      headers: H_WRITE,
+      body: JSON.stringify({ content_md: "# Insight target\n\nchanged body", expected_version: version }),
+    });
+    expect(put.status).toBe(200);
+    const afterEdit = (await (await app.request(`/api/v1/pages/${id}`, { headers: H_READ })).json()) as {
+      insight_md: string | null;
+      insight_version: number | null;
+      version: number;
+    };
+    // The insight is still there — it just describes an older version, which is the stale flag.
+    expect(afterEdit.insight_md).toBe(generated.summary);
+    expect(afterEdit.insight_version).toBe(version);
+    expect(afterEdit.version).toBeGreaterThan(version);
   });
 });
 

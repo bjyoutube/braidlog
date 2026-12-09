@@ -65,6 +65,18 @@ curl -s -X POST 'https://braidlog-demo.aipodobong.workers.dev/api/v1/ingest' -H 
 | --- | --- | --- |
 | <img src="docs/assets/mobile-view.png" width="240" alt="Braidlog モバイルのノート一覧（390x844、ミッドナイトインディゴのダークテーマ）"> | <img src="docs/assets/mobile-menu-light.png" width="240" alt="Braidlog モバイルのドロワーメニュー（390x844、ノルディックスノーのライトテーマ）: ワークスペース統計、タグ、HUMAN メニュー"> | <img src="docs/assets/mobile-detail-sage.png" width="240" alt="Braidlog モバイルのノート詳細（390x844、フォレストセージのテーマ）"> |
 
+## 2026-12-09 の更新
+
+- **エージェント統計はダイアログではなく画面になりました。** 全画面モーダルの背景が「固まる」原因でした。統計は本文カラムに開き、サイドバーはそのまま操作でき、Esc で一覧へ戻ります。フォルダ・タグ・範囲を選ぶと統計画面は自動的に閉じます。
+- **`#タグ` はコードではありません。** コードブロック、インラインコード、CSS の色値（`#E2E8F0`、`#ECFDF5` …）はタグになりません。サイドバーに色が 5 つ並んでいた原因です。
+- **画面に合うサイドバー。** 右端をドラッグして幅を調整（220〜420px、`localStorage` に保存、←/→ キー、ダブルクリックで初期化）。行の高さはモバイル 44px、デスクトップはコンパクト（`md:min-h-8`）です。
+- **メモはウィンドウ幅いっぱいに。** 中央寄せの狭い幅を廃止しました。モバイルではカードが画面端まで届き、ギャラリーは残りの幅を `repeat(auto-fill, minmax(270px, 1fr))` で埋めます。
+- **説明するナレッジグラフ。** エッジが 0 件のときは格子になっている理由を示し、一覧へ戻るボタンとフォルダ・タグ別のグループ表示を用意しました。
+- **HTML 下書きプレビュー。** ```html ブロックは DOMPurify を通したうえで空の `sandbox=""` iframe（CSP `default-src 'none'`）に描画され、ノートの「HTML をコピー」はブログ編集者に貼れる HTML 断片をコピーします。
+- **残る AI インサイト。** インサイトはノートに保存され（`insight_md`・`insight_version`・`insight_updated_at`、マイグレーション `0007`）、開き直してもそのまま表示されます。本文が変わると「再生成」ボタンとともに古い表示になります。
+- **より安い検索。** `fields=`・`max_tokens=` で応答をサーバー側で削り、`GET /changes?since=` は削除の墓標を含む差分同期です。検索は FTS5 と Vectorize を並列に走らせ RRF で統合します。
+- **X 由来のモーション。** モバイル 380ms・デスクトップ 255ms の `cubic-bezier(0.32, 0.72, 0, 1)`、ポップオーバー 150ms、動きを減らす設定では 150ms のフェード。
+
 ## 小さなプロジェクト、4 つのエージェント、1 つの記憶
 
 バックエンドは Claude Code、React アプリは Cursor、レビューは Grok Build、ローカルスクリプトは OpenCode。4 つはそれぞれ別のコンテキストウィンドウを持ち、朝になると昨日何をしたかを知りません。
@@ -338,7 +350,7 @@ npm run dev:demo  # デモノート入りの読み取り専用インスタンス
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 156/156 の契約テスト（tests/contract.test.ts）
+npm test          # 162/162 の契約テスト（tests/contract.test.ts）
 npm run bench
 ```
 

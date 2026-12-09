@@ -65,6 +65,18 @@ curl -s -X POST 'https://braidlog-demo.aipodobong.workers.dev/api/v1/ingest' -H 
 | --- | --- | --- |
 | <img src="docs/assets/mobile-view.png" width="240" alt="Braidlog 모바일 노트 목록(390x844, 미드나이트 인디고 다크 테마)"> | <img src="docs/assets/mobile-menu-light.png" width="240" alt="Braidlog 모바일 서랍 메뉴(390x844, 노르딕 스노우 라이트 테마): 워크스페이스 통계, 태그, HUMAN 메뉴"> | <img src="docs/assets/mobile-detail-sage.png" width="240" alt="Braidlog 모바일 노트 상세(390x844, 포레스트 세이지 테마)"> |
 
+## 2026-12-09 업데이트
+
+- **에이전트 토큰 통계가 화면이 됐습니다.** 전체 화면 모달의 배경이 "먹통"의 원인이었습니다. 이제 통계는 본문 영역에 열리고, 사이드바는 그대로 살아 있으며, Esc를 누르면 목록으로 돌아갑니다. 폴더·태그·범위를 고르면 통계 화면은 알아서 닫힙니다.
+- **`#태그`는 코드가 아니라 글입니다.** 코드 블록, 인라인 코드, CSS 색상값(`#E2E8F0`, `#ECFDF5` …)은 태그로 잡히지 않습니다. 그동안 사이드바에 색상 다섯 개가 태그로 떠 있던 원인입니다.
+- **화면에 맞는 사이드바.** 오른쪽 경계를 끌어 너비를 조절하고(220~420px, `localStorage`에 저장, ←/→ 키, 더블클릭 초기화), 행 높이는 모바일 44px·데스크톱 컴팩트(`md:min-h-8`)입니다.
+- **메모는 창 크기만큼.** 가운데 정렬된 좁은 폭을 없앴습니다. 모바일에서는 카드가 화면 끝까지 붙고, 갤러리는 남은 폭을 `repeat(auto-fill, minmax(270px, 1fr))`로 채웁니다.
+- **설명하는 지식 그래프.** 연결이 0개면 왜 격자로 보이는지 알려 주고, 목록으로 돌아가는 버튼과 폴더·태그별 묶기를 제공합니다.
+- **HTML 초안 미리보기.** ```html 블록은 DOMPurify를 거쳐 빈 `sandbox=""` iframe(CSP `default-src 'none'`)에 렌더링되고, 노트의 "HTML 복사"는 블로그 편집기에 붙일 수 있는 HTML 조각을 복사합니다.
+- **남는 AI 인사이트.** 인사이트는 노트에 저장되어(`insight_md`·`insight_version`·`insight_updated_at`, 마이그레이션 `0007`) 다시 열어도 그대로이며, 본문이 바뀌면 "다시 생성" 버튼과 함께 오래된 것으로 표시됩니다.
+- **더 싼 검색.** `fields=`·`max_tokens=`로 응답을 서버에서 줄이고, `GET /changes?since=`는 삭제 표시까지 포함한 증분 동기화이며, 검색은 FTS5와 Vectorize를 병렬로 돌려 RRF로 합칩니다.
+- **X 출처 모션.** 휴대폰 380ms·데스크톱 255ms의 `cubic-bezier(0.32, 0.72, 0, 1)`, 팝오버 150ms, 동작 줄이기에서는 150ms 페이드.
+
 ## 작은 프로젝트, 에이전트 넷, 기억 하나
 
 백엔드는 Claude Code, 리액트 앱은 Cursor, 리뷰는 Grok Build, 로컬 스크립트는 OpenCode가 맡는다고 해 보겠습니다. 넷은 각자 자기 컨텍스트 창을 갖고 있고, 아침이면 서로가 어제 무엇을 했는지 모릅니다.
@@ -347,7 +359,7 @@ npm run dev:demo  # 데모 노트가 시드된 읽기 전용 인스턴스 → ht
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 156/156 계약 테스트 (tests/contract.test.ts)
+npm test          # 162/162 계약 테스트 (tests/contract.test.ts)
 npm run bench
 ```
 

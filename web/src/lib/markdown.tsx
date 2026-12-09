@@ -4,6 +4,8 @@ import { isTableDelimiterRow, parseInlineLink, splitTableRow } from "./markdown-
 import { isSafeUrl as isSafeMarkdownUrl } from "./safe-url";
 import { isPreviewableDocument } from "./doc-kinds";
 import { MermaidBlock } from "./mermaid";
+import { HtmlSandbox } from "./html-sandbox";
+import { looksLikeHtml } from "./html-sandbox-core";
 
 type Block =
   | { type: "heading"; level: number; text: string }
@@ -192,7 +194,10 @@ function renderInline(
   const parts: ReactNode[] = [];
   // Link/image targets may contain balanced parentheses (`.../Foo_(bar)`), so the URL part is
   // matched as one level of nesting instead of `[^)]+`, which stopped at the first `)`.
-  const re = /(\[\[[^\]]+\]\]|!\[[^\]]*\]\(((?:[^()]|\([^()]*\))*)\)|\[[^\]]+\]\(((?:[^()]|\([^()]*\))*)\)|\*\*[^*]+\*\*|`[^`]+`)/g;
+  // A wikilink target may contain `[`/`]` (titles like `[아이디어] …`, `[리나] …` are the
+  // norm here), so the link alternative is lazy and stops at the first `]]` on the line rather
+  // than refusing every bracket inside the title.
+  const re = /(\[\[[^\n]+?\]\]|!\[[^\]]*\]\(((?:[^()]|\([^()]*\))*)\)|\[[^\]]+\]\(((?:[^()]|\([^()]*\))*)\)|\*\*[^*]+\*\*|`[^`]+`)/g;
   let last = 0;
   let key = 0;
   for (const m of text.matchAll(re)) {
@@ -327,6 +332,7 @@ export function MarkdownView({
   taskLabel,
   externalImageLabel,
   mermaidErrorLabel,
+  htmlLabels,
 }: {
   content: string;
   onWikiClick?: (title: string) => void;
@@ -342,6 +348,8 @@ export function MarkdownView({
   externalImageLabel?: string;
   /** Localised fallback when a ```mermaid block cannot be rendered. */
   mermaidErrorLabel?: string;
+  /** Labels for the HTML draft preview (`Copy HTML`, `Preview`, …). */
+  htmlLabels?: { label: string; copy: string; copied: string; preview: string; source: string };
 }) {
   const blocks = parseBlocks(content);
   const imageLabel = externalImageLabel ?? "Load external image";
@@ -449,6 +457,21 @@ export function MarkdownView({
                   key={i}
                   code={block.code}
                   errorLabel={mermaidErrorLabel}
+                />
+              );
+            }
+            // A ```html block is a draft to look at, not source to scroll: render it in the
+            // sandboxed frame with a one-press "Copy HTML" for a blog editor.
+            if (looksLikeHtml(block.lang)) {
+              return (
+                <HtmlSandbox
+                  key={i}
+                  html={block.code}
+                  label={htmlLabels?.label ?? "HTML"}
+                  copyLabel={htmlLabels?.copy ?? "Copy HTML"}
+                  copiedLabel={htmlLabels?.copied ?? "Copied"}
+                  previewLabel={htmlLabels?.preview ?? "Preview"}
+                  sourceLabel={htmlLabels?.source ?? "HTML"}
                 />
               );
             }

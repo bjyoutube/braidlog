@@ -26,6 +26,7 @@ import {
   ZipLimitError,
   ZIP_LIMITS,
 } from "./lib/note-utils.js";
+import { parseFieldsParam, projectFields, reciprocalRankFusion, trimToTokenBudget } from "./lib/search.js";
 import {
   CHANGE_EVENT_TYPES,
   changeFeed,
@@ -112,6 +113,10 @@ interface MemoRow {
   deleted_at: string | null;
   created_at: string;
   updated_at: string;
+  // Persistent per-memo AI insight (migration 0007). Absent on a database that has not run it.
+  insight_md?: string | null;
+  insight_version?: number | null;
+  insight_updated_at?: string | null;
 }
 
 interface AuthIdentity {
@@ -1284,6 +1289,49 @@ export function createSupernoteApp(deps: AppDeps) {
     });
   }
 
+  /**
+   * Apply a caller's projection (`fields=a,b`) and token budget (`max_tokens=800`) to a page of
+   * rows. Tokenomics v2: an agent that only needs `id,title` should not pay for summaries, and a
+   * caller with a fixed context window gets the top rows plus `truncated: true` instead of a
+   * payload it has to cut itself.
+   */
+  function shapePage(c: Context, rows: Array<Record<string, unknown>>): {
+    items: Array<Record<string, unknown>>;
+    truncated: boolean;
+    estimated_tokens: number;
+  } {
+    const fields = parseFieldsParam(c.req.query("fields"));
+    const projected = fields ? projectFields(rows, fields) : rows;
+    const rawMax = Number(c.req.query("max_tokens"));
+    const budget = trimToTokenBudget(projected, Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 0);
+    return { items: budget.items, truncated: budget.truncated, estimated_tokens: budget.estimated_tokens };
+  }
+
+  /**
+   * Add the insight columns on first use.
+   *
+   * `wrangler d1 migrations apply` needs the D1 permission, which a deploy-only token does not
+   * have; the Worker adds these columns itself the first time an insight is stored (the same
+   * on-demand pattern as the human-auth tables). Every statement is idempotent in effect: a
+   * column that already exists raises and is ignored.
+   */
+  let insightColumnsReady = false;
+  async function ensureInsightColumns(): Promise<void> {
+    if (insightColumnsReady) return;
+    for (const ddl of [
+      "ALTER TABLE memos ADD COLUMN insight_md TEXT",
+      "ALTER TABLE memos ADD COLUMN insight_version INTEGER",
+      "ALTER TABLE memos ADD COLUMN insight_updated_at TEXT",
+    ]) {
+      try {
+        await deps.storage.execute(ddl);
+      } catch {
+        // already present
+      }
+    }
+    insightColumnsReady = true;
+  }
+
   function registerApiRoutes(prefix: "/api/v1" | "/api") {
     // 1. Health
     const healthRoute = createRoute({
@@ -2338,10 +2386,22 @@ export function createSupernoteApp(deps: AppDeps) {
         const items = (hasMore ? fetched.slice(0, limit) : fetched).map(withActorKind);
         const last = items[items.length - 1];
         const next_cursor = hasMore && last ? `${Number(last.pinned ?? 0)}|${String(last.updated_at)}|${String(last.id)}` : null;
+        const shaped = shapePage(c, items);
         if (format === "toon") {
-          return c.body(toToon("list", total, echoOffset, items), 200, { "Content-Type": "text/plain; charset=utf-8" });
+          return c.body(toToon("list", total, echoOffset, shaped.items), 200, { "Content-Type": "text/plain; charset=utf-8" });
         }
-        return respondJsonWithEtag(c, { ok: true, mode: "list", total, limit, offset: echoOffset, has_more: hasMore, next_cursor, items });
+        return respondJsonWithEtag(c, {
+          ok: true,
+          mode: "list",
+          total,
+          limit,
+          offset: echoOffset,
+          has_more: hasMore,
+          next_cursor,
+          items: shaped.items,
+          estimated_tokens: shaped.estimated_tokens,
+          ...(shaped.truncated ? { truncated: true } : {}),
+        });
       }
 
       const tokens = q
@@ -2349,23 +2409,72 @@ export function createSupernoteApp(deps: AppDeps) {
         .map((t) => t.replace(/["'*()]/g, "").trim())
         .filter(Boolean);
 
+      // Vectorize and FTS5 now run together instead of one after the other. An exact id or a
+      // `tag:` filter is a pure index lookup, so it does not pay for an embedding at all.
+      const simpleQuery = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/i.test(q.trim()) || /^(id|tag):/i.test(q.trim());
+      const wantsVector = Boolean(deps.vector) && tokens.length > 0 && pageOffset === 0 && !simpleQuery;
+      const vectorPromise: Promise<Array<{ id: string; score: number }>> = wantsVector
+        ? deps.vector!.search(q, Math.min(50, limit + 20)).catch(() => [])
+        : Promise.resolve([]);
+
       // Step 1: FTS5 unicode61 / LIKE safe instr()
       let items: Array<Record<string, unknown>> = [];
       let total = 0;
       let mode = "keyword";
+
+      /**
+       * Fuse the keyword ranking with the semantic one (reciprocal rank fusion, k=60).
+       *
+       * Called with whichever keyword list found something — FTS5 on D1, or the `instr()` scan on
+       * a SQLite build without FTS5 — so the same hybrid behaviour exists on both. The scoped
+       * SELECT re-checks permission and status, because a vector index can still remember a note
+       * that was trashed after it was embedded.
+       */
+      const fuseWithVector = async (baseIds: string[]): Promise<boolean> => {
+        if (baseIds.length === 0) return false;
+        const vectorHits = await vectorPromise;
+        if (vectorHits.length === 0) return false;
+        const vectorIds = [...vectorHits].sort((a, b) => b.score - a.score).map((hit) => hit.id);
+        const fused = reciprocalRankFusion([baseIds, vectorIds]);
+        const pageIds = fused.slice(pageOffset, pageOffset + limit);
+        if (pageIds.length === 0) return false;
+        const placeholders = pageIds.map(() => "?").join(",");
+        const rows = await deps.storage.query<Record<string, unknown>>(
+          `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
+             FROM memos m WHERE ${scopeWhere} AND m.id IN (${placeholders})`,
+          [...filterParams, ...pageIds],
+        );
+        const byId = new Map(rows.map((row) => [String(row.id), row]));
+        const ordered = pageIds
+          .map((id) => byId.get(id))
+          .filter((row): row is Record<string, unknown> => Boolean(row));
+        if (ordered.length === 0) return false;
+        items = ordered;
+        total = Math.max(total, fused.length);
+        mode = "hybrid";
+        return true;
+      };
 
       if (tokens.length > 0) {
         const ftsExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(" AND ");
         try {
           // The page query is LIMIT/OFFSET-bounded, so its row count is a page size —
           // never the total. Count the whole match set in the same batch.
-          const [countRows, ftsRows] = (await deps.storage.batch([
+          const [countRows, ftsRows, candidateRows] = (await deps.storage.batch([
             {
               sql: `SELECT COUNT(*) AS cnt
                     FROM memos_fts f
                     JOIN memos m ON m.id = f.memo_id
                     WHERE memos_fts MATCH ? AND ${scopeWhere}`,
               params: [ftsExpr, ...filterParams],
+            },
+            {
+              sql: `SELECT m.id
+                    FROM memos_fts f
+                    JOIN memos m ON m.id = f.memo_id
+                    WHERE memos_fts MATCH ? AND ${scopeWhere}
+                    ORDER BY bm25(memos_fts) LIMIT 60`,
+              params: [ftsExpr, ...filterParams, ],
             },
             {
               sql: `SELECT m.id, m.title, m.summary_l0, m.tags_json, m.version, m.last_actor, m.updated_at, m.folder, m.pinned, m.status
@@ -2378,7 +2487,7 @@ export function createSupernoteApp(deps: AppDeps) {
                     LIMIT ? OFFSET ?`,
               params: [ftsExpr, ...filterParams, q.trim(), limit, pageOffset],
             },
-          ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
+          ])) as [Array<{ cnt: number }>, Array<{ id: string }>, Array<Record<string, unknown>>];
           const ftsTotal = countRows[0]?.cnt ?? 0;
           // Keep mode=fts even when this page is past the last hit (offset > total):
           // a non-zero total must not fall through to the LIKE/vector fallbacks.
@@ -2386,6 +2495,7 @@ export function createSupernoteApp(deps: AppDeps) {
             items = ftsRows;
             total = ftsTotal;
             mode = "fts";
+            await fuseWithVector(candidateRows.map((row) => String(row.id)));
           }
         } catch {
           // FTS5 table/module absent: fall back to instr()
@@ -2410,6 +2520,8 @@ export function createSupernoteApp(deps: AppDeps) {
         ])) as [Array<{ cnt: number }>, Array<Record<string, unknown>>];
         items = listRows;
         total = cntRows[0]?.cnt ?? 0;
+        // No FTS5 on this host: the same fusion still applies to the scan's ranking.
+        if (total > 0) await fuseWithVector(listRows.map((row) => String(row.id)));
       }
 
       // Step 2: VectorAdapter fallback, paged in vector-score order (only when keyword search found nothing).
@@ -2467,12 +2579,13 @@ export function createSupernoteApp(deps: AppDeps) {
         }
       }
 
-      if (format === "toon") {
-        return c.body(toToon(mode, total, pageOffset, items), 200, { "Content-Type": "text/plain; charset=utf-8" });
-      }
       items = items.map(withActorKind);
-      const searchHasMore = total > pageOffset + items.length;
-      const nextCursor = searchHasMore ? `off|${pageOffset + items.length}` : null;
+      const shaped = shapePage(c, items);
+      if (format === "toon") {
+        return c.body(toToon(mode, total, pageOffset, shaped.items), 200, { "Content-Type": "text/plain; charset=utf-8" });
+      }
+      const searchHasMore = total > pageOffset + shaped.items.length;
+      const nextCursor = searchHasMore ? `off|${pageOffset + shaped.items.length}` : null;
       return respondJsonWithEtag(c, {
         ok: true,
         mode,
@@ -2482,7 +2595,55 @@ export function createSupernoteApp(deps: AppDeps) {
         has_more: searchHasMore,
         next_cursor: nextCursor,
         ...(expansionInfo ? { ai_expansion: expansionInfo } : {}),
+        items: shaped.items,
+        estimated_tokens: shaped.estimated_tokens,
+        ...(shaped.truncated ? { truncated: true } : {}),
+      });
+    });
+
+    // 4c. Incremental delta feed — everything that changed after a cursor.
+    //
+    // A client that syncs (an agent, a mirror, another device) should not refetch the whole
+    // workspace to find three edited notes. `since` is the `updated_at` it saw last; the answer is
+    // ordered oldest-first and `next_since` is the cursor for the next call. A note that was
+    // deleted or trashed is reported as a tombstone in `deleted`, so the mirror removes it.
+    app.get(`${prefix}/changes`, async (c) => {
+      const authErr = await authenticate(c, false);
+      if (authErr) return authErr;
+      const since = (c.req.query("since") ?? "").trim();
+      const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 200) || 200, 1), 500);
+      // Epoch milliseconds are accepted and compared as ISO, because that is what the rows store.
+      const sinceIso = /^\d+$/.test(since) ? new Date(Number(since)).toISOString() : since;
+      const where = sinceIso ? "WHERE updated_at > ?" : "";
+      const params = sinceIso ? [sinceIso, limit + 1] : [limit + 1];
+      const rows = await deps.storage.query<Record<string, unknown>>(
+        `SELECT id, title, summary_l0, tags_json, version, last_actor, updated_at, folder, pinned, status,
+                deleted_at, created_at
+           FROM memos ${where}
+          ORDER BY updated_at ASC, id ASC LIMIT ?`,
+        params,
+      );
+      const hasMore = rows.length > limit;
+      const page = hasMore ? rows.slice(0, limit) : rows;
+      const humans = await actorSet();
+      const items: Array<Record<string, unknown>> = [];
+      const deleted: string[] = [];
+      for (const row of page) {
+        if (row.status === "trashed") {
+          deleted.push(String(row.id));
+          continue;
+        }
+        items.push({ ...row, actor_kind: classifyActor(row.last_actor, humans) });
+      }
+      const nextSince = page.length > 0 ? String(page[page.length - 1].updated_at ?? "") : sinceIso || null;
+      return c.json({
+        ok: true,
+        since: sinceIso || null,
+        next_since: nextSince,
+        now: new Date().toISOString(),
+        has_more: hasMore,
         items,
+        deleted,
       });
     });
 
@@ -2593,6 +2754,12 @@ export function createSupernoteApp(deps: AppDeps) {
         created_at: row.created_at,
         updated_at: row.updated_at,
       };
+      // The insight belongs to this note, so it travels with it: a reader who reopens the note
+      // (or another device that opens it) sees the last generated insight instead of an empty
+      // panel, and `insight_version < version` is what marks it stale.
+      res.insight_md = row.insight_md ?? null;
+      res.insight_version = row.insight_version ?? null;
+      res.insight_updated_at = row.insight_updated_at ?? null;
       if (include === "content_md" || include === "all") res.content_md = row.content;
       if (include === "blocks" || include === "all") res.blocks = publicBlocks(markdownToBlocks(row.content));
       if (diffFallback) res.diff_fallback = diffFallback;
@@ -3237,7 +3404,7 @@ export function createSupernoteApp(deps: AppDeps) {
       // view can draw the temporal layer instead of only "true right now".
       const includeHistory = c.req.query("history") === "1";
       const nodes = await deps.storage.query<Record<string, unknown>>(
-        `SELECT id, title, status, folder, pinned, version, last_actor, updated_at
+        `SELECT id, title, status, folder, pinned, version, last_actor, tags_json, updated_at
            FROM memos WHERE status IN ('normal', 'archived')
           ORDER BY updated_at DESC, id ASC LIMIT ?`,
         [limit + 1],
@@ -3274,7 +3441,18 @@ export function createSupernoteApp(deps: AppDeps) {
         ok: true,
         as_of: asOf || null,
         history: includeHistory,
-        nodes: nodes.map((row) => ({ ...row, actor_kind: classifyActor(row.last_actor, humans) })),
+        // `tags` (arrays) rather than `tags_json` (strings): the graph view groups by first tag,
+        // and a parsed list keeps the payload smaller than repeating escaped JSON per node.
+        nodes: nodes.map(({ tags_json: tagsJson, ...row }) => {
+          let tags: string[] = [];
+          try {
+            const parsed = JSON.parse(String(tagsJson ?? "[]"));
+            if (Array.isArray(parsed)) tags = parsed.filter((tag): tag is string => typeof tag === "string");
+          } catch {
+            tags = [];
+          }
+          return { ...row, tags, actor_kind: classifyActor(row.last_actor, humans) };
+        }),
         edges,
         truncated,
         node_limit: limit,
@@ -4163,18 +4341,60 @@ export function createSupernoteApp(deps: AppDeps) {
     app.post(`${prefix}/app/insights`, async (c) => {
       const authErr = await authenticate(c, true);
       if (authErr) return authErr;
-      const body = (await c.req.json().catch(() => null)) as { content?: string; prompt?: string } | null;
-      const content = body?.content?.trim() ?? "";
+      const body = (await c.req.json().catch(() => null)) as
+        | { content?: string; prompt?: string; memo_id?: string }
+        | null;
+      // Either an explicit body or a note id. With a memo id the content and the version it was
+      // generated from are read here, so the stored insight can say exactly what it summarises.
+      const target = (body?.memo_id ?? "").trim();
+      let content = body?.content?.trim() ?? "";
+      let memoId: string | null = null;
+      let baseVersion: number | null = null;
+      if (target) {
+        const row = await deps.storage.first<{ id: string; content: string; version: number; status: string }>(
+          "SELECT id, content, version, status FROM memos WHERE id = ?",
+          [target],
+        );
+        if (!row || row.status === "trashed") return c.text(errText("page_not_found", 404).body, 404);
+        memoId = row.id;
+        baseVersion = row.version;
+        if (!content) content = row.content;
+      }
       if (!content) return c.text(errText("empty_content", 400).body, 400);
 
-      if (deps.ai) {
-        const result = await deps.ai.summarize(content, body?.prompt);
-        return c.json({ ok: true, ...result });
+      const result = deps.ai
+        ? { ...(await deps.ai.summarize(content, body?.prompt)) }
+        : { model: "deterministic-l0", summary: `### Summary\n\n${extractSummaryL0(content, 240)}` };
+      const summary = String((result as { summary?: unknown }).summary ?? "");
+      const generatedAt = new Date().toISOString();
+
+      // Persisting is best-effort: a database that has not run migration 0007 still answers with
+      // the insight, and the reader simply does not get it back on the next open.
+      if (memoId) {
+        const write = () =>
+          deps.storage.execute(
+            "UPDATE memos SET insight_md = ?, insight_version = ?, insight_updated_at = ? WHERE id = ?",
+            [summary, baseVersion, generatedAt, memoId],
+          );
+        try {
+          await write();
+        } catch {
+          // A D1 database whose migrations were applied without the D1 permission (a deploy-only
+          // API token) has no insight columns yet: add them once per isolate, then retry.
+          try {
+            await ensureInsightColumns();
+            await write();
+          } catch {
+            // still pre-0007: the insight is returned, just not stored
+          }
+        }
       }
       return c.json({
         ok: true,
-        model: "deterministic-l0",
-        summary: `### Summary\n\n${extractSummaryL0(content, 240)}`,
+        ...result,
+        memo_id: memoId,
+        insight_version: memoId ? baseVersion : null,
+        insight_updated_at: memoId ? generatedAt : null,
       });
     });
 

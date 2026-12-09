@@ -14,6 +14,7 @@ import { warmAppChunks, warmOnFirstInteraction } from "./lib/prefetch-chunks";
 import { Sidebar } from "./components/Sidebar";
 import { ActivityFeed, NoteFeed } from "./components/NoteFeed";
 import { useWorkspace } from "./hooks/useWorkspace";
+import { useSidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX } from "./hooks/useSidebarWidth";
 import { THEMES } from "./types";
 
 // The office/Hangul viewer is a large lazy chunk: a reader who never opens a document never
@@ -27,6 +28,8 @@ const NoteDetail = lazy(() => import("./components/NoteDetail").then((m) => ({ d
 const PublicNotePage = lazy(() => import("./components/NoteDetail").then((m) => ({ default: m.PublicNotePage })));
 const GraphView = lazy(() => import("./lib/graph-view").then((m) => ({ default: m.GraphView })));
 const LoginPanel = lazy(() => import("./components/LoginPanel").then((m) => ({ default: m.LoginPanel })));
+// Stats is a screen of its own (a lazy chunk), not a dialog: the sidebar stays live while it is open.
+const StatsView = lazy(() => import("./components/StatsView").then((m) => ({ default: m.StatsView })));
 
 function PaneSkeleton({ label }: { label: string }) {
   return (
@@ -64,6 +67,7 @@ function GraphSkeleton({ label }: { label: string }) {
 }
 
 export function App() {
+  const sidebar = useSidebarWidth();
   const { locale, setLocale, t, theme, setTheme, themeMenuOpen, setThemeMenuOpen, accountMenuOpen,
     setAccountMenuOpen, accountSub, setAccountSub, token, pwOpen, setPwOpen, pwCurrent, setPwCurrent, pwNext,
     setPwNext, pwConfirm, setPwConfirm, pwBusy, pwMsg, setPwMsg, dragMemoId, setDragMemoId, dropFolder,
@@ -78,9 +82,9 @@ export function App() {
     setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError, draft,
     setDraft, submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
     swipeRef, prefetchDetail, detailBodyPending, detailPreview, detailContentRef, commentsFadeRef, outlineWidth,
-    setOutlineWidth, mainRef, searchRef, insightMd, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
+    setOutlineWidth, mainRef, searchRef, insightMd, insightVersion, insightUpdatedAt, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
     editing, setEditing, editDraft, setEditDraft, editSaving, editError, setEditError, editConflict,
-    setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, importOpen, setImportOpen,
+    setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, statsLoading, importOpen, setImportOpen,
     myRole, myName, inviteOpen, setInviteOpen, inviteKind, setInviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
     inviteBusy, inviteMsg, setInviteMsg, inviteOutput, setInviteOutput, inviteShare, setInviteShare, tokens, tokensLoading, tokensError, trashOpen,
     setTrashOpen, trashRows, trashBusy, historyOpen, setHistoryOpen, historyRows, historyCurrent, historyPick,
@@ -134,10 +138,11 @@ export function App() {
         className="hidden"
         onChange={(e) => void handleEditorFile(e.target.files)}
       />
-      {/* Desktop Sidebar */}
+      {/* Desktop Sidebar — its right edge is a drag handle, and the width is remembered. */}
       <aside
-        className="hidden w-64 shrink-0 flex-col border-r p-3 md:flex"
-        style={{ backgroundColor: "var(--sidebar)", borderColor: "var(--border)" }}
+        id="sn2-sidebar"
+        className="relative hidden shrink-0 flex-col border-r p-3 md:flex"
+        style={{ backgroundColor: "var(--sidebar)", borderColor: "var(--border)", width: sidebar.width }}
       >
         <Sidebar
           t={t}
@@ -179,6 +184,7 @@ export function App() {
           loadList={loadList}
           applyScope={applyScope}
           openStats={openStats}
+          setStatsOpen={setStatsOpen}
           folders={folders}
           folderPaths={folderPaths}
           folderFilter={folderFilter}
@@ -196,6 +202,32 @@ export function App() {
           trashDropProps={trashDropProps}
           dropTrash={dropTrash}
         />
+        {/* Drag handle: 12px of grab area on the border, invisible until you reach for it. */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("sidebar.resize")}
+          aria-valuemin={SIDEBAR_MIN}
+          aria-valuemax={SIDEBAR_MAX}
+          aria-valuenow={sidebar.width}
+          tabIndex={0}
+          title={t("sidebar.resize")}
+          onPointerDown={sidebar.startResize}
+          onDoubleClick={sidebar.reset}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+            e.preventDefault();
+            sidebar.nudge(e.key === "ArrowLeft" ? -8 : 8);
+          }}
+          className="group absolute -right-1.5 top-0 z-20 hidden h-full w-3 cursor-col-resize touch-none md:block"
+        >
+          <span
+            aria-hidden="true"
+            className={`absolute left-1/2 top-1/2 h-8 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors ${
+              sidebar.resizing ? "bg-[var(--accent)]" : "bg-transparent group-hover:bg-[var(--border)] group-focus-visible:bg-[var(--accent)]"
+            }`}
+          />
+        </div>
       </aside>
 
       {/* Mobile Drawer (left swipe + outside tap, zero flash) */}
@@ -281,6 +313,7 @@ export function App() {
               loadList={loadList}
               applyScope={applyScope}
               openStats={openStats}
+          setStatsOpen={setStatsOpen}
               folders={folders}
               folderPaths={folderPaths}
               folderFilter={folderFilter}
@@ -355,7 +388,9 @@ export function App() {
                 {/* The header names the screen that is actually open — a graph or activity view
                     titled "Notes" left the reader without a position indicator. */}
                 <span className="truncate text-[15px] font-semibold">
-                  {scope === "graph"
+                  {statsOpen
+                    ? t("stats.title")
+                    : scope === "graph"
                     ? t("graph.title")
                     : scope === "activity"
                       ? t("nav.activity")
@@ -422,7 +457,8 @@ export function App() {
           </div>
         </header>
 
-        <main ref={mainRef} className="sn2-safe-bottom min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
+        {/* Edge to edge on a phone (the memo fills the screen), a comfortable gutter from `sm` up. */}
+        <main ref={mainRef} className="sn2-safe-bottom min-h-0 flex-1 overflow-y-auto px-0 py-3 sm:px-6 sm:py-5">
           {viewerTestRoute ? (
             <Suspense fallback={<p className="text-xs" style={{ color: "var(--muted)" }}>{t("common.loadingMore")}</p>}>
               <ViewerTest
@@ -438,6 +474,18 @@ export function App() {
                   close: t("viewer.close"),
                   retry: t("common.retry"),
                 }}
+              />
+            </Suspense>
+          ) : !selectedId && statsOpen ? (
+            <Suspense fallback={<PaneSkeleton label={t("stats.title")} />}>
+              <StatsView
+                t={t}
+                locale={locale}
+                rows={statsRows}
+                error={statsError}
+                loading={statsLoading}
+                onRefresh={() => void openStats()}
+                onBack={goHome}
               />
             </Suspense>
           ) : !selectedId && scope === "graph" ? (
@@ -462,8 +510,15 @@ export function App() {
                   zoomOut: t("graph.zoomOut"),
                   reset: t("graph.reset"),
                   nodesList: t("graph.nodesList"),
+                  noEdgesTitle: t("graph.noEdgesTitle"),
+                  noEdgesBody: t("graph.noEdgesBody"),
+                  groupFolder: t("graph.groupFolder"),
+                  groupTag: t("graph.groupTag"),
+                  ungrouped: t("graph.ungrouped"),
+                  backToList: t("graph.backToList"),
                 }}
                 onOpenNote={(id) => void openDetail(id)}
+                onBack={goHome}
               />
             </Suspense>
           ) : !selectedId && scope === "activity" ? (
@@ -512,6 +567,7 @@ export function App() {
               setDraft={setDraft}
               composerFolder={composerFolder}
               setComposerFolder={setComposerFolder}
+              folderPaths={folderPaths}
               composerTab={composerTab}
               setComposerTab={setComposerTab}
               composerFull={composerFull}
@@ -560,6 +616,8 @@ export function App() {
                 handleInsight={handleInsight}
                 insightLoading={insightLoading}
                 insightMd={insightMd}
+                insightVersion={insightVersion}
+                insightUpdatedAt={insightUpdatedAt}
                 setDeleteOpen={setDeleteOpen}
                 editing={editing}
                 setEditing={setEditing}
@@ -765,10 +823,6 @@ export function App() {
           toastRef={toastRef}
           toastAction={toastAction}
           dismissToast={dismissToast}
-          statsError={statsError}
-          statsOpen={statsOpen}
-          setStatsOpen={setStatsOpen}
-          statsRows={statsRows}
         />
       </Suspense>
     </div>

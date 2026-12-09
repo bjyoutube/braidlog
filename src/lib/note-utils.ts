@@ -80,11 +80,50 @@ export function extractHeadingsL1(md: string): Array<{ level: number; text: stri
   return out;
 }
 
+/** A CSS colour literal (`#fff`, `#E2E8F0`, `#ECFDF5`, `#F1F5F9`, …) is never a tag. */
+const HEX_COLOR_TOKEN = /^(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
+
+/**
+ * The source with fenced code blocks and inline code spans blanked out.
+ *
+ * A `#E2E8F0` in a CSS snippet, or a `` `#hashtag` `` inside inline code, is text about code —
+ * extracting it as a workspace tag put colours and examples in the sidebar (live PC report).
+ * Line breaks are preserved so the line-oriented matchers keep their positions.
+ */
+function stripCodeFromMarkdown(md: string): string {
+  let inFence = false;
+  let fenceMarker = "";
+  const lines = md.split(/\r?\n/);
+  const out = lines.map((line) => {
+    const fence = /^\s*(```+|~~~+)/.exec(line);
+    if (fence) {
+      const marker = fence[1][0];
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = marker;
+      } else if (marker === fenceMarker) {
+        inFence = false;
+        fenceMarker = "";
+      }
+      return "";
+    }
+    if (inFence) return "";
+    // Inline code: `` `a` ``, `` ``b`` `` and any run of the same backtick length.
+    return line.replace(/(`+)([\s\S]*?)\1/g, " ");
+  });
+  return out.join("\n");
+}
+
 export function extractTags(md: string): string[] {
   const tags = new Set<string>();
   const re = /(?:^|\s)#([A-Za-z0-9_\-가-힣]+)/g;
-  for (const m of md.matchAll(re)) {
-    if (m[1]) tags.add(m[1]);
+  for (const m of stripCodeFromMarkdown(md).matchAll(re)) {
+    const tag = m[1];
+    if (!tag) continue;
+    // A bare hex colour (`#E2E8F0`) is a style value, not a tag. Real tags are longer words or
+    // carry a non-hex letter; the sidebar had five colours in it before this check.
+    if (HEX_COLOR_TOKEN.test(tag)) continue;
+    tags.add(tag);
   }
   return [...tags];
 }
@@ -420,7 +459,11 @@ export function normalizeFolder(raw: string): string | null {
 /** Collect `[[Wikilink]]` targets (supports `[[Title|alias]]` and `[[Title#heading]]`). */
 export function extractWikilinks(md: string): string[] {
   const out = new Set<string>();
-  const re = /\[\[([^\[\]]{1,240})\]\]/g;
+  // A note title may itself contain square brackets — `[아이디어] 문자 게이트웨이`, `[리나] …`
+  // are the shape most v1 notes have — so a `[^\[\]]` class can never match them. The capture
+  // is lazy and bounded to one line, which stops at the first closing `]]` and cannot run away
+  // through a whole document.
+  const re = /\[\[([^\n]{1,240}?)\]\]/g;
   for (const m of md.matchAll(re)) {
     const target = (m[1] ?? "").split("|")[0].split("#")[0].trim();
     if (target) out.add(target);

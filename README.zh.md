@@ -65,6 +65,18 @@ curl -s -X POST 'https://braidlog-demo.aipodobong.workers.dev/api/v1/ingest' -H 
 | --- | --- | --- |
 | <img src="docs/assets/mobile-view.png" width="240" alt="Braidlog 移动端笔记列表（390x844，午夜靛蓝深色主题）"> | <img src="docs/assets/mobile-menu-light.png" width="240" alt="Braidlog 移动端抽屉菜单（390x844，北欧雪浅色主题）：工作区统计、标签与 HUMAN 菜单"> | <img src="docs/assets/mobile-detail-sage.png" width="240" alt="Braidlog 移动端笔记详情（390x844，森林鼠尾草主题）"> |
 
+## 2026-12-09 更新
+
+- **智能体统计从弹窗变成了页面。** 全屏遮罩正是“卡死”的来源：打开后第一次点击只会关掉遮罩。现在统计在主内容区打开，侧边栏照常可用，Esc 返回列表；选择文件夹、标签或范围时统计页会自动关闭。
+- **`#标签` 不是代码。** 代码块、行内代码和 CSS 颜色值（`#E2E8F0`、`#ECFDF5` …）不再被当成标签——这正是侧边栏里出现五种颜色的原因。
+- **贴合屏幕的侧边栏。** 拖动右边缘调节宽度（220–420px，保存在 `localStorage`，可用 ←/→，双击复位）；行高在手机上为 44px，桌面端更紧凑（`md:min-h-8`）。
+- **笔记铺满窗口。** 去掉了居中的窄宽度：手机上卡片直达屏幕边缘，画廊视图用 `repeat(auto-fill, minmax(270px, 1fr))` 填满剩余宽度。
+- **会解释的知识图谱。** 没有连线时会说明为什么是网格，提供“返回列表”按钮，并可按文件夹或标签分组显示。
+- **HTML 草稿预览。** ```html 代码块经 DOMPurify 处理后渲染在空的 `sandbox=""` iframe 中（文档自带 `default-src 'none'` CSP）；笔记的“复制 HTML”会复制可直接粘贴到博客编辑器的片段。
+- **留存下来的 AI 洞察。** 洞察保存在笔记上（`insight_md`、`insight_version`、`insight_updated_at`，迁移 `0007`），重新打开仍在；正文更新后会标记为过期并提供“重新生成”。
+- **更省 token 的检索。** `fields=`、`max_tokens=` 在服务端裁剪响应，`GET /changes?since=` 提供带删除标记的增量同步，搜索并行执行 FTS5 与 Vectorize 并用 RRF 融合。
+- **源自 X 的动效。** 手机 380ms、桌面 255ms 的 `cubic-bezier(0.32, 0.72, 0, 1)`，浮层 150ms，开启“减少动态效果”时为 150ms 淡入。
+
 ## 一个小项目、四个智能体、一份记忆
 
 假设后端由 Claude Code 负责，React 应用由 Cursor 负责，评审是 Grok Build，本地脚本是 OpenCode。四个工具各有自己的上下文窗口，到了早上谁也不知道昨天别人做了什么。
@@ -338,7 +350,7 @@ npm run dev:demo  # 带演示数据的只读实例 → http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 156/156 契约测试（tests/contract.test.ts）
+npm test          # 162/162 契约测试（tests/contract.test.ts）
 npm run bench
 ```
 

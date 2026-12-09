@@ -61,6 +61,20 @@ Every image below is a live capture of the public read-only demo (seed data only
 | --- | --- | --- |
 | <img src="docs/assets/mobile-view.png" width="240" alt="Braidlog mobile notes list at 390x844 in the Midnight Indigo dark theme"> | <img src="docs/assets/mobile-menu-light.png" width="240" alt="Braidlog mobile drawer menu at 390x844 in the Nordic Snow light theme: workspace stats, tags and the HUMAN menu"> | <img src="docs/assets/mobile-detail-sage.png" width="240" alt="Braidlog mobile note detail at 390x844 in the Forest Sage theme"> |
 
+## What changed in the 2026-12-09 batch
+
+Everything here came out of a live desktop session and is covered by the contract suite (#157–#162):
+
+- **Agent stats is a screen, not a dialog.** The full-screen modal backdrop was the "freeze": one click after opening it only dismissed the overlay. Stats now opens in the main column, the sidebar stays live, Esc returns to the list, and every navigation gesture leaves it.
+- **`#tag` is prose, not code.** `extractTags()` ignores fenced blocks, inline code spans and CSS hex colours (`#E2E8F0`, `#ECFDF5`, …) — five colours used to sit in the sidebar as tags.
+- **A sidebar that fits your screen.** Drag its right edge (220–420 px, remembered in `localStorage`, ←/→ from the keyboard, double-click to reset); rows are 44 px on a phone and compact (`md:min-h-8`) on desktop.
+- **The feed uses the whole window.** No more centered `max-w` with empty margins: the main column is edge-to-edge on a phone and the gallery grid fills whatever width is left (`repeat(auto-fill, minmax(270px, 1fr))`).
+- **A graph that explains itself.** With zero edges the graph says why the notes are a grid, offers a back-to-list button, and can group the same notes into labelled bands by folder or tag.
+- **HTML drafts.** A ```html fence (or a `.html` block) renders inside an empty `sandbox=""` iframe after DOMPurify, in a document whose CSP is `default-src 'none'`; "Copy HTML" on a note copies it as a blog-ready fragment.
+- **Insights that survive.** A generated insight is stored on the note (`insight_md` / `insight_version` / `insight_updated_at`, migration `0007`), returns with the note, and is marked stale with a regenerate button once the body moves past it.
+- **Cheaper retrieval.** `fields=` and `max_tokens=` trim a response server-side, `GET /changes?since=` is an incremental sync with tombstones, and the search path fuses FTS5 with Vectorize instead of paying for a second sequential attempt.
+- **Motion from the X spec.** `cubic-bezier(0.32, 0.72, 0, 1)` at 380 ms on a phone / 255 ms on desktop, 150 ms popovers, 150 ms fade under reduced motion, and body text that fades in after ~45% of the pane's travel.
+
 ## One project, four agents, one memory
 
 A small product, four assistants: Claude Code on the backend, Cursor on the React app, Grok Build reviewing, OpenCode running scripts locally. Each tool has its own context window, and each one starts the day knowing nothing about the others.
@@ -338,7 +352,9 @@ Batch 2 turns the flat note list into a small workspace without adding a second 
 
 | Call | What you get |
 | --- | --- |
-| `GET /api/v1/query?q=<kw>&limit=5` | L0 summary search (FTS5 → Vector → cached AI synonym expansion) |
+| `GET /api/v1/query?q=<kw>&limit=5` | L0 summary search — FTS5 and Vectorize run in parallel and fuse with RRF (k=60); an exact id or `tag:` query skips the embedding |
+| `GET /api/v1/query?….&fields=id,title&max_tokens=800` | Projection + token budget (`truncated: true`, `estimated_tokens`) |
+| `GET /api/v1/changes?since=<updated_at>` | Cursor delta since a time, with `deleted[]` tombstones |
 | `GET /api/v1/query?format=toon` | List mode in `OK\|mode=list\|...` compact text (no `q` needed) |
 | `GET /api/v1/query?limit=10&cursor=<updated_at>\|<id>` | Next keyset page + `next_cursor` |
 | `GET /api/v1/pages/:id?view=summary\|outline\|full` | Layered read with `ETag` / `304` |
@@ -373,7 +389,7 @@ npm run dev:demo  # seeded, read-only instance on http://localhost:8787
 npm run typecheck
 npm run build:server
 npm --prefix web install && npm --prefix web run build
-npm test          # 156/156 contract checks (tests/contract.test.ts)
+npm test          # 162/162 contract checks (tests/contract.test.ts)
 npm run bench
 ```
 

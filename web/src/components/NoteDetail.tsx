@@ -16,16 +16,27 @@ import type {
   SetStateAction,
 } from "react";
 import { useEffect, useState } from "react";
-import { Archive, Check, Copy, Folder, History, Pencil, Pin, Share2, Sparkles, Trash2 } from "lucide-react";
+import { Archive, Check, Code2, Copy, Folder, History, Pencil, Pin, Share2, Sparkles, Trash2 } from "lucide-react";
 import { createTranslator } from "../i18n";
 import type { Locale } from "../i18n";
 import { actorKind } from "../lib/actor";
+import { formatStamp } from "../lib/note-utils";
+import { markdownToHtml } from "../lib/html-sandbox-core";
 import { lineDiff } from "../lib/diff";
 import type { EditorKind } from "../lib/editor";
 import { MarkdownView } from "../lib/markdown";
 import { MarkdownToolbar, type ToolbarAction } from "../lib/markdown-toolbar";
 import type { CommentRow, MemoDetail, ViewScope } from "../types";
 import { CommentsSection } from "./CommentsSection";
+
+/** Labels for the sandboxed HTML preview, shared by every markdown surface in this screen. */
+const HTML_LABELS = (t: (key: string) => string) => ({
+  label: t("html.label"),
+  copy: t("html.copy"),
+  copied: t("html.copied"),
+  preview: t("html.preview"),
+  source: t("html.source"),
+});
 
 export type EditConflict = {
   draft: string;
@@ -55,6 +66,9 @@ export interface NoteDetailProps {
   handleInsight: () => void;
   insightLoading: boolean;
   insightMd: string;
+  /** The version the shown insight describes; older than `detail.version` means it is stale. */
+  insightVersion: number | null;
+  insightUpdatedAt: string | null;
   setDeleteOpen: Dispatch<SetStateAction<boolean>>;
 
   editing: boolean;
@@ -145,6 +159,8 @@ export function NoteDetail({
   handleInsight,
   insightLoading,
   insightMd,
+  insightVersion,
+  insightUpdatedAt,
   setDeleteOpen,
   editing,
   setEditing,
@@ -273,6 +289,21 @@ export function NoteDetail({
                     >
                       {copied ? <Check className="size-4 text-[var(--success-text)]" /> : <Copy className="size-4" />}
                     </button>
+                    {/* Blog draft: the note as an HTML fragment a Tistory/WordPress editor accepts. */}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyText(markdownToHtml(detail.content_md));
+                        showToast(ok ? t("note.copyHtmlDone") : t("note.copyFailed"));
+                      }}
+                      disabled={detailBodyPending}
+                      aria-label={t("note.copyHtml")}
+                      title={t("note.copyHtml")}
+                      className="stitch-btn h-11 w-11 shrink-0 justify-center border border-transparent p-0 transition-colors hover:bg-[var(--surface-2)] disabled:cursor-progress disabled:opacity-45"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      <Code2 className="size-4" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -385,12 +416,48 @@ export function NoteDetail({
                 {insightMd && (
                   <div
                     className="mb-5 rounded-xl border p-3.5"
-                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                    style={{
+                      backgroundColor: "var(--surface-2)",
+                      borderColor: insightVersion !== null && detail.version > insightVersion ? "var(--accent)" : "var(--border)",
+                    }}
                   >
-                    <div className="mb-2 text-xs font-bold" style={{ color: "var(--accent)" }}>
-                      ✨ {t("note.insight")}
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold" style={{ color: "var(--accent)" }}>
+                        ✨ {t("note.insight")}
+                        {insightVersion !== null && (
+                          <span className="ml-1.5 font-normal" style={{ color: "var(--muted)" }}>
+                            v{insightVersion}
+                          </span>
+                        )}
+                      </span>
+                      {/* An insight describes the body it was generated from. A later edit does
+                          not delete it — the panel says so and offers one press to refresh. */}
+                      {insightVersion !== null && detail.version > insightVersion && (
+                        <span className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
+                          {t("note.insightStale")}
+                          <button
+                            type="button"
+                            onClick={() => void handleInsight()}
+                            disabled={writeLocked || insightLoading}
+                            className="stitch-btn h-7 px-2 text-[11px] font-semibold disabled:opacity-45"
+                            style={{ backgroundColor: "var(--surface)", color: "var(--accent-soft-text)" }}
+                          >
+                            {insightLoading ? t("common.loadingMore") : t("note.insightRegenerate")}
+                          </button>
+                        </span>
+                      )}
                     </div>
-                    <MarkdownView content={insightMd} onWikiClick={handleWikiClick} externalImageLabel={t("image.loadExternal")} />
+                    <MarkdownView
+                      content={insightMd}
+                      onWikiClick={handleWikiClick}
+                      externalImageLabel={t("image.loadExternal")}
+                      htmlLabels={HTML_LABELS(t)}
+                    />
+                    {insightUpdatedAt && (
+                      <p className="mt-1 text-[11px]" style={{ color: "var(--muted)" }}>
+                        {formatStamp(insightUpdatedAt, locale)}
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -508,8 +575,8 @@ export function NoteDetail({
                       <div
                         role="group"
                         aria-label={t("editor.mode")}
-                        className="flex items-center gap-0.5 rounded-lg border p-0.5"
-                        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                        className="flex h-9 items-center gap-0.5 rounded-lg p-0.5"
+                        style={{ backgroundColor: "var(--surface-2)" }}
                       >
                         {(["write", "preview"] as const).map((tab) => (
                           <button
@@ -517,7 +584,13 @@ export function NoteDetail({
                             type="button"
                             aria-pressed={editorTab === tab}
                             onClick={() => setEditorTab(tab)}
-                            className={`stitch-btn h-11 px-3 text-[12px] ${editorTab === tab ? "stitch-accent-soft" : ""}`}
+                            // Same filled pill as the composer: no border inside a bordered box.
+                            className="h-8 rounded-md px-3 text-[12px] font-medium transition-colors"
+                            style={
+                              editorTab === tab
+                                ? { backgroundColor: "var(--surface)", color: "var(--accent-soft-text)", boxShadow: "0 1px 2px rgba(0,0,0,0.18)" }
+                                : { color: "var(--muted)" }
+                            }
                           >
                             {tab === "write" ? t("editor.write") : t("editor.preview")}
                           </button>
@@ -569,6 +642,7 @@ export function NoteDetail({
                             onWikiClick={handleWikiClick}
                             onImageClick={(src, alt) => setLightbox({ src, alt })}
                             externalImageLabel={t("image.loadExternal")}
+                            htmlLabels={HTML_LABELS(t)}
                           />
                         ) : (
                           <span className="text-xs" style={{ color: "var(--muted)" }}>
@@ -644,6 +718,7 @@ export function NoteDetail({
                       taskLabel={t("checklist.toggle")}
                       externalImageLabel={t("image.loadExternal")}
                       mermaidErrorLabel={t("mermaid.error")}
+                      htmlLabels={HTML_LABELS(t)}
                     />
                   </div>
                 )}
@@ -790,6 +865,7 @@ export function PublicNotePage({ token, t }: { token: string; t: ReturnType<type
               content={note.content_md}
               externalImageLabel={t("image.loadExternal")}
               mermaidErrorLabel={t("mermaid.error")}
+              htmlLabels={HTML_LABELS(t)}
             />
             {note.tags.length > 0 && (
               <div className="mt-4 flex flex-wrap gap-1.5 border-t pt-3 text-[12px]" style={{ borderColor: "var(--border)", color: "var(--muted)" }}>

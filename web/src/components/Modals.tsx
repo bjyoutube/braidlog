@@ -117,11 +117,7 @@ export interface ModalsProps {
   toastRef: RefObject<HTMLDivElement>;
   toastAction: { label: string; run: () => void } | null;
   dismissToast: () => void;
-  statsError: "forbidden" | "error" | null;
 
-  statsOpen: boolean;
-  setStatsOpen: Dispatch<SetStateAction<boolean>>;
-  statsRows: Array<{ agent_id: string; calls: number; res_bytes: number }>;
 }
 
 export function Modals({
@@ -212,10 +208,6 @@ export function Modals({
   toastRef,
   toastAction,
   dismissToast,
-  statsError,
-  statsOpen,
-  setStatsOpen,
-  statsRows,
 }: ModalsProps) {
   const roleLabelOf = (role: Role) => roleOf(role);
   // The import dialog keeps what was picked until the person presses the button — a browser file
@@ -1185,54 +1177,6 @@ export function Modals({
         </div>
       )}
 
-      {/* Agent Stats Modal */}
-      {statsOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          data-fade
-          onClick={() => setStatsOpen(false)}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl border p-5 shadow-xl"
-            data-pop
-            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <h3 className="text-sm font-bold">{t("stats.title")}</h3>
-              <button
-                type="button"
-                aria-label={t("common.close")}
-                onClick={() => setStatsOpen(false)}
-                className="stitch-btn h-9 w-9 shrink-0 hover:opacity-80"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
-            <div className="flex flex-col gap-2 text-xs">
-              {statsError && (
-                <div className="rounded-lg p-3" role="alert" style={{ backgroundColor: "var(--surface-2)", color: "var(--error-text)" }}>
-                  {statsError === "forbidden" ? t("stats.forbidden") : t("error.loadFailed")}
-                </div>
-              )}
-              {statsRows.map((r) => (
-                <div
-                  key={r.agent_id}
-                  className="flex justify-between rounded-lg p-2"
-                  style={{ backgroundColor: "var(--surface-2)" }}
-                >
-                  <span>🤖 {r.agent_id}</span>
-                  <span className="stitch-tabular">
-                    {numberFormat.format(Number(r.calls) || 0)} {t("stats.calls")} · {formatTransfer(Number(r.res_bytes) || 0)} {t("stats.bytes")}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
     </>
   );
 }

@@ -30,6 +30,10 @@ export interface MemoDetail {
   folder: string;
   pinned: boolean;
   status: string;
+  /** The stored AI insight for this note, if one was generated (`POST /app/insights`). */
+  insight_md?: string | null;
+  insight_version?: number | null;
+  insight_updated_at?: string | null;
 }
 
 /**

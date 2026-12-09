@@ -12,7 +12,7 @@ import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent
 import { createTranslator, type Locale } from "../i18n";
 import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection, type EditorKind } from "../lib/editor";
 import { compressImage, formatBytes } from "../lib/image-compress";
-import { animateDetailIn, animateFade, animateIn } from "../lib/motion";
+import { animateDetailIn, animateFade, animateIn, animatePopover, EASE_PRIMARY, paneDuration } from "../lib/motion";
 import { actorKind } from "../lib/actor";
 import { agentOnboardingPrompt, blobToDataUrl, headingsOf, previewSummary, readInviteToken, stripWikiMarks, tagsOf } from "../lib/note-utils";
 import { useNoteCache } from "./useNoteCache";
@@ -207,6 +207,10 @@ export function useWorkspace() {
 
   // AI Insight, Wikilink preview, Delete confirm, Stats & Import modals
   const [insightMd, setInsightMd] = useState("");
+  // The version the shown insight was generated from; `detail.version` moving past it is what
+  // marks the insight stale ("본문이 바뀌었습니다").
+  const [insightVersion, setInsightVersion] = useState<number | null>(null);
+  const [insightUpdatedAt, setInsightUpdatedAt] = useState<string | null>(null);
   const [insightLoading, setInsightLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -223,6 +227,7 @@ export function useWorkspace() {
   } | null>(null);
   const [wikiPreview, setWikiPreview] = useState<{ title: string; summary: string } | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [statsLoading, setStatsLoading] = useState(false);
   const [statsRows, setStatsRows] = useState<Array<{ agent_id: string; calls: number; res_bytes: number }>>([]);
   const [importOpen, setImportOpen] = useState(false);
 
@@ -375,7 +380,7 @@ export function useWorkspace() {
   // sheet that leaves the list scrolling under it feels broken on a phone.
   const dialogOpen =
     deleteOpen || wikiPreview !== null || shareOpen || pwOpen || inviteOpen || trashOpen ||
-    historyOpen || importOpen || statsOpen || lightbox !== null || drawerOpen || docPreview !== null;
+    historyOpen || importOpen || lightbox !== null || drawerOpen || docPreview !== null;
   useEffect(() => {
     if (!dialogOpen) return;
     const previousOverflow = document.body.style.overflow;
@@ -487,7 +492,9 @@ export function useWorkspace() {
     a.pinned === b.pinned &&
     a.status === b.status &&
     a.updated_at === b.updated_at &&
-    a.last_actor === b.last_actor;
+    a.last_actor === b.last_actor &&
+    (a.insight_md ?? "") === (b.insight_md ?? "") &&
+    (a.insight_version ?? null) === (b.insight_version ?? null);
 
   const loadList = async (
     q = search,
@@ -1266,7 +1273,9 @@ export function useWorkspace() {
     if (!detail || detailBodyPending) return;
     if (bodyAnimatedForRef.current === detail.id) return;
     bodyAnimatedForRef.current = detail.id;
-    animateIn(detailContentRef.current, { from: { opacity: 0 }, duration: 200 });
+    // The body fades in after ~45% of the pane's travel, so text does not ghost through the pane
+    // while it is still moving (the X-sourced continuity spec).
+    animateIn(detailContentRef.current, { from: { opacity: 0 }, duration: 160, delay: 0 });
   }, [detail, detailBodyPending]);
 
   // Comments get no motion when they came with the note (the usual case now); the rare arrival
@@ -1285,7 +1294,8 @@ export function useWorkspace() {
     animateFade(drawerOverlayRef.current, 200);
     animateIn(drawerPanelRef.current, {
       from: { opacity: 0, transform: "translateX(-24px) scale(0.99)" },
-      duration: 240,
+      duration: paneDuration(),
+      easing: EASE_PRIMARY,
     });
   }, [drawerOpen]);
 
@@ -1304,7 +1314,7 @@ export function useWorkspace() {
   }, [shareOpen, pwOpen, inviteOpen, trashOpen, historyOpen, importOpen, statsOpen, deleteOpen, wikiPreview, lightbox, drawerOpen, docPreview]);
   useEffect(() => {
     if (toast) {
-      animateIn(toastRef.current, { from: { opacity: 0, transform: "translateY(8px) scale(0.98)" }, duration: 200 });
+      animatePopover(toastRef.current);
     }
   }, [toast]);
 
@@ -1429,7 +1439,12 @@ export function useWorkspace() {
     setEditing(false);
     setEditConflict(null);
     setEditFolderBase("");
-    setInsightMd("");
+    // A stored insight belongs to this note: paint it immediately, and let the fetch below
+    // replace it if the note has a newer one.
+    const cachedInsight = (cache.detailOf(id) ?? shellFor(id)) ?? null;
+    setInsightMd(cachedInsight?.insight_md ?? "");
+    setInsightVersion(cachedInsight?.insight_version ?? null);
+    setInsightUpdatedAt(cachedInsight?.insight_updated_at ?? null);
     setDetailError(null);
 
     // 0ms: paint what we already know — the cached body, or the list row's title/actor/folder —
@@ -1499,6 +1514,9 @@ export function useWorkspace() {
     }
     if (result.status === "ok" && result.detail) {
       const loaded = result.detail;
+      setInsightMd(loaded.insight_md ?? "");
+      setInsightVersion(loaded.insight_version ?? null);
+      setInsightUpdatedAt(loaded.insight_updated_at ?? null);
       // Repaint only when the answer differs from what is already on screen.
       setDetail((cur) => (cur && sameDetail(cur, loaded) ? cur : loaded));
       setDetailError(null);
@@ -1553,6 +1571,7 @@ export function useWorkspace() {
 
   // Home: the whole list, no filter, no open note — one press from anywhere in a note.
   const goHome = () => {
+    setStatsOpen(false);
     setSearch("");
     setSearchText("");
     setSearchOpen(false);
@@ -1704,6 +1723,7 @@ export function useWorkspace() {
   };
 
   const toggleTag = (tag: string) => {
+    setStatsOpen(false);
     const next = tagFilter === tag ? null : tag;
     setTagFilter(next);
     // The filter is re-run on the server, so it applies to every matching note, not just this page.
@@ -1712,6 +1732,7 @@ export function useWorkspace() {
 
   // --- Organisation views: every switch reloads the list with its own scope -------------
   const applyScope = (next: ViewScope) => {
+    setStatsOpen(false);
     setScope(next);
     setTagFilter(null);
     if (next === "activity") {
@@ -1726,6 +1747,7 @@ export function useWorkspace() {
   };
 
   const selectFolder = (folder: string | null) => {
+    setStatsOpen(false);
     setFolderFilter(folder);
     setScope("all");
     setTagFilter(null);
@@ -1733,6 +1755,7 @@ export function useWorkspace() {
   };
 
   const selectActor = (actor: string | null) => {
+    setStatsOpen(false);
     setActorFilter(actor);
     void loadList(search, { actor });
   };
@@ -1956,13 +1979,14 @@ export function useWorkspace() {
   const handleInsight = async () => {
     if (!detail || insightLoading || detailBodyPending) return;
     const targetId = detail.id;
-    const source = detail.content_md;
     setInsightLoading(true);
     try {
       const res = await fetch("/api/v1/app/insights", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ content: source }),
+        // The server reads the note and stamps the version the insight describes, so the panel
+        // can say whether it still matches the body after an edit.
+        body: JSON.stringify({ memo_id: targetId }),
       });
       if (res.ok) {
         const j = await res.json();
@@ -1970,6 +1994,18 @@ export function useWorkspace() {
         // must not appear under this one.
         if (openNoteIdRef.current !== targetId) return;
         setInsightMd(j.summary || "");
+        setInsightVersion(typeof j.insight_version === "number" ? j.insight_version : detail.version);
+        setInsightUpdatedAt(typeof j.insight_updated_at === "string" ? j.insight_updated_at : new Date().toISOString());
+        setDetail((cur) =>
+          cur && cur.id === targetId
+            ? {
+                ...cur,
+                insight_md: j.summary || "",
+                insight_version: typeof j.insight_version === "number" ? j.insight_version : cur.version,
+                insight_updated_at: typeof j.insight_updated_at === "string" ? j.insight_updated_at : null,
+              }
+            : cur,
+        );
       } else {
         showToast(t("error.insightFailed"));
       }
@@ -2046,14 +2082,22 @@ export function useWorkspace() {
   const openStats = async () => {
     setStatsError(null);
     setStatsOpen(true);
-    const r = await fetch("/api/v1/agent/stats", { headers: authHeaders() });
-    if (r.ok) {
-      setStatsRows((await r.json().catch(() => ({}))).agents ?? []);
-      return;
+    setStatsLoading(true);
+    try {
+      const r = await fetch("/api/v1/agent/stats", { headers: authHeaders() });
+      if (r.ok) {
+        setStatsRows((await r.json().catch(() => ({}))).agents ?? []);
+        return;
+      }
+      // An empty table behind a refused request read as "no agents yet"; say which refusal it was.
+      setStatsRows([]);
+      setStatsError(r.status === 403 ? "forbidden" : "error");
+    } catch {
+      setStatsRows([]);
+      setStatsError("error");
+    } finally {
+      setStatsLoading(false);
     }
-    // An empty table behind a refused request read as "no agents yet"; say which refusal it was.
-    setStatsRows([]);
-    setStatsError(r.status === 403 ? "forbidden" : "error");
   };
 
   // --- Copy helper: clipboard API first, hidden textarea fallback for older webviews ---
@@ -2528,9 +2572,9 @@ export function useWorkspace() {
     setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError, draft,
     setDraft, submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
     swipeRef, prefetchDetail, detailBodyPending, detailPreview, detailContentRef, commentsFadeRef, outlineWidth,
-    setOutlineWidth, mainRef, searchRef, insightMd, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
+    setOutlineWidth, mainRef, searchRef, insightMd, insightVersion, insightUpdatedAt, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
     editing, setEditing, editDraft, setEditDraft, editSaving, editError, setEditError, editConflict,
-    setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, importOpen, setImportOpen,
+    setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, statsLoading, importOpen, setImportOpen,
     myRole, myName, inviteOpen, setInviteOpen, inviteKind, setInviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
     inviteBusy, inviteMsg, setInviteMsg, inviteOutput, setInviteOutput, inviteShare, setInviteShare, tokens, tokensLoading, tokensError, trashOpen,
     setTrashOpen, trashRows, trashBusy, historyOpen, setHistoryOpen, historyRows, historyCurrent, historyPick,

@@ -151,6 +151,8 @@ export interface NoteFeedProps {
   draftRef: RefObject<HTMLTextAreaElement>;
   setDraft: Dispatch<SetStateAction<string>>;
   composerFolder: string;
+  /** Every folder path in the workspace, offered as autocomplete for the composer. */
+  folderPaths: string[];
   setComposerFolder: Dispatch<SetStateAction<string>>;
   composerTab: "write" | "preview";
   setComposerTab: Dispatch<SetStateAction<"write" | "preview">>;
@@ -215,6 +217,7 @@ export function NoteFeed({
   setDraft,
   composerFolder,
   setComposerFolder,
+  folderPaths,
   composerTab,
   setComposerTab,
   composerFull,
@@ -241,8 +244,10 @@ export function NoteFeed({
   handleWikiClick,
   setLightbox,
 }: NoteFeedProps) {
+  // The feed fills the main column: a centered `max-w` left wide empty margins on a desktop, and
+  // the memo grid should use whatever width the window (or a narrower sidebar) gives it.
   return (
-            <div className="mx-auto flex w-full max-w-4xl flex-col gap-3">
+            <div className="flex w-full flex-col gap-3">
               {/* Search bar */}
               {searchOpen && (
                 <div
@@ -365,8 +370,8 @@ export function NoteFeed({
                   <div
                     role="group"
                     aria-label={t("editor.mode")}
-                    className="flex items-center gap-0.5 rounded-lg border p-0.5"
-                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                    className="flex h-9 shrink-0 items-center gap-0.5 rounded-lg p-0.5"
+                    style={{ backgroundColor: "var(--surface-2)" }}
                   >
                     {(["write", "preview"] as const).map((tab) => (
                       <button
@@ -374,7 +379,14 @@ export function NoteFeed({
                         type="button"
                         aria-pressed={composerTab === tab}
                         onClick={() => setComposerTab(tab)}
-                        className={`stitch-btn h-11 px-3 text-[12px] ${composerTab === tab ? "stitch-accent-soft" : ""}`}
+                        // A filled pill, not `stitch-accent-soft`: that class brings its own
+                        // border, which drew a box inside a box on the segmented control.
+                        className="h-8 rounded-md px-3 text-[12px] font-medium transition-colors"
+                        style={
+                          composerTab === tab
+                            ? { backgroundColor: "var(--surface)", color: "var(--accent-soft-text)", boxShadow: "0 1px 2px rgba(0,0,0,0.18)" }
+                            : { color: "var(--muted)" }
+                        }
                       >
                         {tab === "write" ? t("editor.write") : t("editor.preview")}
                       </button>
@@ -385,22 +397,35 @@ export function NoteFeed({
                     onChange={(e) => setComposerFolder(e.target.value)}
                     placeholder={t("note.folderPlaceholder")}
                     aria-label={t("note.folderPlaceholder")}
-                    className="h-8 min-w-0 flex-1 rounded-lg border px-2 text-[12px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
+                    list={folderPaths.length > 0 ? "sn2-folder-suggestions" : undefined}
+                    autoComplete="off"
+                    className="h-9 min-w-0 flex-1 rounded-lg border px-2.5 text-[12px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
                     style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
                   />
-                  <label
-                    className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[12px]"
-                    style={{ color: "var(--muted)" }}
-                    title={t("img.keepOriginalHint")}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={keepOriginal}
-                      onChange={(e) => setKeepOriginal(e.target.checked)}
-                      className="size-3.5 cursor-pointer accent-[var(--accent)]"
-                    />
-                    {t("img.keepOriginal")}
-                  </label>
+                  {folderPaths.length > 0 && (
+                    <datalist id="sn2-folder-suggestions">
+                      {folderPaths.filter(Boolean).map((path) => (
+                        <option key={path} value={path} />
+                      ))}
+                    </datalist>
+                  )}
+                  {/* Only meaningful once this draft carries a picture: a permanent checkbox on
+                      the top bar read as a setting the reader had to understand up front. */}
+                  {/!\[[^\]]*\]\(/.test(draft) && (
+                    <label
+                      className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[12px]"
+                      style={{ color: "var(--muted)" }}
+                      title={t("img.keepOriginalHint")}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={keepOriginal}
+                        onChange={(e) => setKeepOriginal(e.target.checked)}
+                        className="size-3.5 cursor-pointer accent-[var(--accent)]"
+                      />
+                      {t("img.keepOriginal")}
+                    </label>
+                  )}
                 </div>
                 {composerTab === "write" ? (
                   <textarea
@@ -411,6 +436,7 @@ export function NoteFeed({
                     onPaste={(e) => void handleEditorPaste("draft", e)}
                     onDrop={(e) => void handleEditorDrop("draft", e)}
                     placeholder={t("composer.placeholder")}
+                    style={{ wordBreak: "keep-all", overflowWrap: "normal" }}
                     className={`w-full resize-none rounded bg-transparent text-[14px] leading-relaxed outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                       composerFull ? "min-h-0 flex-1" : ""
                     }`}
@@ -435,7 +461,7 @@ export function NoteFeed({
                     )}
                   </div>
                 )}
-                <div className="mt-2 flex flex-nowrap items-center justify-between gap-2">
+                <div className="mt-1.5 flex flex-nowrap items-center justify-between gap-2 sm:mt-2">
                   <div className="min-w-0 flex-1">
                     <MarkdownToolbar
                       t={t}
@@ -463,7 +489,7 @@ export function NoteFeed({
                     onClick={handleCreate}
                     aria-label={t("composer.submit")}
                     title={t("composer.submit")}
-                    className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-full text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="ml-0.5 grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-full text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                     style={{ backgroundColor: "var(--accent)" }}
                   >
                     <Send className="size-4" />
@@ -575,7 +601,7 @@ export function NoteFeed({
                 <div
                   className={
                     viewMode === "gallery"
-                      ? "grid grid-cols-2 gap-3 lg:grid-cols-3 [&>*]:min-w-0"
+                      ? "grid gap-3 [&>*]:min-w-0 [grid-template-columns:repeat(auto-fill,minmax(270px,1fr))]"
                       : "flex flex-col gap-2.5"
                   }
                 >

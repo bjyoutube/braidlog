@@ -63,6 +63,16 @@ export function ensureCollabSchema(db: DatabaseSync): void {
     if (!memoColumns.includes("pinned")) {
       db.exec("ALTER TABLE memos ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0");
     }
+    // 0007: the per-memo AI insight survives a reload and knows which version it describes.
+    if (!memoColumns.includes("insight_md")) {
+      db.exec("ALTER TABLE memos ADD COLUMN insight_md TEXT");
+    }
+    if (!memoColumns.includes("insight_version")) {
+      db.exec("ALTER TABLE memos ADD COLUMN insight_version INTEGER");
+    }
+    if (!memoColumns.includes("insight_updated_at")) {
+      db.exec("ALTER TABLE memos ADD COLUMN insight_updated_at TEXT");
+    }
   }
 
   const tokenColumns = tableColumns("agent_tokens");
