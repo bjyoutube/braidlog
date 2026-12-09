@@ -36,12 +36,19 @@ export interface NoteCache {
   commentsAge: (id: string) => number;
   forgetDetail: (id: string) => void;
   forgetComments: (id: string) => void;
+  /** A note this session deleted: warm requests for it are pointless and log a 404. */
+  markDeleted: (id: string) => void;
+  /** A note that came back (restored from the trash) is prefetchable again. */
+  clearDeleted: (id: string) => void;
   /** Drop everything (a command hook, and what a credential change does on its own). */
   clear: () => void;
 }
 
 /** Bodies and discussions kept per session: enough for the list a thumb walks, bounded. */
 export const NOTE_CACHE_LIMIT = 50;
+
+/** How long a note deleted in this session stays out of the prefetcher. */
+const DELETED_TTL_MS = 5 * 60 * 1000;
 
 /**
  * Read bodies are also kept on the device, so a note read once opens offline.
@@ -210,6 +217,19 @@ export function useNoteCache(token: string): NoteCache {
   const commentsAtRef = useRef<Map<string, number>>(new Map());
   const commentsInflightRef = useRef<Map<string, Promise<CommentsFetch>>>(new Map());
   const warmTimersRef = useRef<number[]>([]);
+  // Notes deleted in this session, with the time of the delete. Prefetch used to fire for the card
+  // under the pointer the moment the delete dialog closed — `GET /comments` then answered 404 in
+  // the console for a note the reader had just thrown away on purpose.
+  const deletedIdsRef = useRef<Map<string, number>>(new Map());
+  const recentlyDeleted = (id: string): boolean => {
+    const at = deletedIdsRef.current.get(id);
+    if (at === undefined) return false;
+    if (Date.now() - at > DELETED_TTL_MS) {
+      deletedIdsRef.current.delete(id);
+      return false;
+    }
+    return true;
+  };
   // Bumped whenever the credential changes (or `clear()` runs). A reply that started under an
   // older generation must not be written into the cache the *new* reader will see.
   const generationRef = useRef(0);
@@ -309,6 +329,7 @@ export function useNoteCache(token: string): NoteCache {
   /** Warm one note's discussion too — the note and its comments then open in the same frame. */
   const prefetchComments = (id: string) => {
     if (!token) return;
+    if (recentlyDeleted(id)) return;
     if (commentsCacheRef.current.has(id)) return;
     if (commentsInflightRef.current.size >= 2) return;
     void readComments(id);
@@ -327,6 +348,8 @@ export function useNoteCache(token: string): NoteCache {
   /** Warm one note's body (and its comments) without touching the screen — the tap opens at 0ms. */
   const prefetchDetail = (id: string) => {
     if (!token) return;
+    // A note this reader just deleted is not "likely next": warming it only logs a 404.
+    if (recentlyDeleted(id)) return;
     prefetchComments(id);
     if (detailCacheRef.current.has(id)) return;
     // Two warm requests at a time at most: prefetching must never starve the open it serves.
@@ -356,6 +379,7 @@ export function useNoteCache(token: string): NoteCache {
     commentsCacheRef.current.clear();
     commentsAtRef.current.clear();
     commentsInflightRef.current.clear();
+    deletedIdsRef.current.clear();
     clearWarmTimers();
   };
 
@@ -381,6 +405,12 @@ export function useNoteCache(token: string): NoteCache {
   const forgetComments = (id: string) => {
     commentsCacheRef.current.delete(id);
     commentsAtRef.current.delete(id);
+  };
+  const markDeleted = (id: string) => {
+    deletedIdsRef.current.set(id, Date.now());
+  };
+  const clearDeleted = (id: string) => {
+    deletedIdsRef.current.delete(id);
   };
 
   // A different credential is a different reader: nothing cached under the old one may be shown
@@ -423,6 +453,8 @@ export function useNoteCache(token: string): NoteCache {
     commentsAge,
     forgetDetail,
     forgetComments,
+    markDeleted,
+    clearDeleted,
     clear,
   };
 }

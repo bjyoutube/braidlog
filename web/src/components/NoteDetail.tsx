@@ -20,6 +20,7 @@ import { Archive, Check, Code2, Copy, Folder, History, Pencil, Pin, Share2, Spar
 import { createTranslator } from "../i18n";
 import type { Locale } from "../i18n";
 import { actorKind } from "../lib/actor";
+import { useDraftText } from "../lib/draft-store";
 import { formatStamp } from "../lib/note-utils";
 import { markdownToHtml } from "../lib/html-sandbox-core";
 import { lineDiff } from "../lib/diff";
@@ -73,8 +74,8 @@ export interface NoteDetailProps {
 
   editing: boolean;
   setEditing: Dispatch<SetStateAction<boolean>>;
-  editDraft: string;
-  setEditDraft: Dispatch<SetStateAction<string>>;
+  // The editor's text subscribes to `lib/draft-store` itself: a keystroke in a long note must
+  // not re-render the shell around it (it used to be state at the `App` root).
   editFolder: string;
   setEditFolder: Dispatch<SetStateAction<string>>;
   setEditFolderBase: Dispatch<SetStateAction<string>>;
@@ -164,8 +165,6 @@ export function NoteDetail({
   setDeleteOpen,
   editing,
   setEditing,
-  editDraft,
-  setEditDraft,
   editFolder,
   setEditFolder,
   setEditFolderBase,
@@ -222,6 +221,8 @@ export function NoteDetail({
   setCommentImages,
   editRef,
 }: NoteDetailProps) {
+  // Only this editor (and its preview / save button) follows the text being typed.
+  const [editDraft, setEditDraft] = useDraftText("edit");
   // A read-only account (the demo, or a read token) sees the note and no write affordances.
   const writeLocked = demoMode || readOnly;
   return (

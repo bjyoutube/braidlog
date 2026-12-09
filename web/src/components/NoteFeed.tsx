@@ -7,13 +7,14 @@
  * every card reports "this one is likely next" upward instead of fetching here.
  */
 
-import type { ClipboardEvent as ReactClipboardEvent, Dispatch, DragEvent as ReactDragEvent, RefObject, SetStateAction } from "react";
-import { Activity, Folder, LayoutGrid, List, Pencil, Pin, Search, Send, X } from "lucide-react";
+import type { Dispatch, RefObject, SetStateAction } from "react";
+import { Activity, Folder, LayoutGrid, List, Pencil, Pin, Search, X } from "lucide-react";
 import type { createTranslator, Locale } from "../i18n";
 import { actorKind } from "../lib/actor";
 import type { EditorKind } from "../lib/editor";
-import { MarkdownView } from "../lib/markdown";
-import { MarkdownToolbar, type ToolbarAction } from "../lib/markdown-toolbar";
+import { NoteComposer } from "./NoteComposer";
+import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent } from "react";
+import type { ToolbarAction } from "../lib/markdown-toolbar";
 import { formatStamp, stripWikiMarks, tagsOf } from "../lib/note-utils";
 import type { ActivityRow, MemoSummary, ViewScope } from "../types";
 
@@ -147,9 +148,7 @@ export interface NoteFeedProps {
   loadingMore: boolean;
   loadMore: () => void;
 
-  draft: string;
   draftRef: RefObject<HTMLTextAreaElement>;
-  setDraft: Dispatch<SetStateAction<string>>;
   composerFolder: string;
   /** Every folder path in the workspace, offered as autocomplete for the composer. */
   folderPaths: string[];
@@ -212,9 +211,7 @@ export function NoteFeed({
   nextCursor,
   loadingMore,
   loadMore,
-  draft,
   draftRef,
-  setDraft,
   composerFolder,
   setComposerFolder,
   folderPaths,
@@ -358,145 +355,31 @@ export function NoteFeed({
                   {t("demo.readOnly")}
                 </p>
               )}
-              <fieldset disabled={readOnly} className={readOnly ? "hidden" : "contents"}>
-              <div
-                className={
-                  composerFull
-                    ? "stitch-card fixed inset-0 z-40 flex flex-col gap-2 rounded-none p-3 sm:p-4"
-                    : "stitch-card mx-3 p-3.5 sm:mx-0"
-                }
-              >
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div
-                    role="group"
-                    aria-label={t("editor.mode")}
-                    className="flex h-9 shrink-0 items-center gap-0.5 rounded-lg p-0.5"
-                    style={{ backgroundColor: "var(--surface-2)" }}
-                  >
-                    {(["write", "preview"] as const).map((tab) => (
-                      <button
-                        key={tab}
-                        type="button"
-                        aria-pressed={composerTab === tab}
-                        onClick={() => setComposerTab(tab)}
-                        // A filled pill, not `stitch-accent-soft`: that class brings its own
-                        // border, which drew a box inside a box on the segmented control.
-                        className="h-8 rounded-md px-3 text-[12px] font-medium transition-colors"
-                        style={
-                          composerTab === tab
-                            ? { backgroundColor: "var(--surface)", color: "var(--accent-soft-text)", boxShadow: "0 1px 2px rgba(0,0,0,0.18)" }
-                            : { color: "var(--muted)" }
-                        }
-                      >
-                        {tab === "write" ? t("editor.write") : t("editor.preview")}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    value={composerFolder}
-                    onChange={(e) => setComposerFolder(e.target.value)}
-                    placeholder={t("note.folderPlaceholder")}
-                    aria-label={t("note.folderPlaceholder")}
-                    list={folderPaths.length > 0 ? "sn2-folder-suggestions" : undefined}
-                    autoComplete="off"
-                    className="h-9 min-w-0 flex-1 rounded-lg border px-2.5 text-[12px] outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg)]"
-                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
-                  />
-                  {folderPaths.length > 0 && (
-                    <datalist id="sn2-folder-suggestions">
-                      {folderPaths.filter(Boolean).map((path) => (
-                        <option key={path} value={path} />
-                      ))}
-                    </datalist>
-                  )}
-                  {/* Only meaningful once this draft carries a picture: a permanent checkbox on
-                      the top bar read as a setting the reader had to understand up front. */}
-                  {/!\[[^\]]*\]\(/.test(draft) && (
-                    <label
-                      className="ml-auto flex shrink-0 cursor-pointer items-center gap-1 text-[12px]"
-                      style={{ color: "var(--muted)" }}
-                      title={t("img.keepOriginalHint")}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={keepOriginal}
-                        onChange={(e) => setKeepOriginal(e.target.checked)}
-                        className="size-3.5 cursor-pointer accent-[var(--accent)]"
-                      />
-                      {t("img.keepOriginal")}
-                    </label>
-                  )}
-                </div>
-                {composerTab === "write" ? (
-                  <textarea
-                    ref={draftRef}
-                    rows={composerFull ? 20 : 3}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onPaste={(e) => void handleEditorPaste("draft", e)}
-                    onDrop={(e) => void handleEditorDrop("draft", e)}
-                    placeholder={t("composer.placeholder")}
-                    style={{ wordBreak: "keep-all", overflowWrap: "normal" }}
-                    className={`w-full resize-none rounded bg-transparent text-[14px] leading-relaxed outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
-                      composerFull ? "min-h-0 flex-1" : ""
-                    }`}
-                  />
-                ) : (
-                  <div
-                    className={`min-h-[72px] overflow-y-auto rounded-lg border p-2.5 ${
-                      composerFull ? "min-h-0 flex-1" : ""
-                    }`}
-                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg)" }}
-                  >
-                    {draft.trim() ? (
-                      <MarkdownView
-                        content={draft}
-                        onWikiClick={handleWikiClick}
-                        onImageClick={(src, alt) => setLightbox({ src, alt })}
-                      />
-                    ) : (
-                      <span className="text-xs" style={{ color: "var(--muted)" }}>
-                        {t("editor.previewEmpty")}
-                      </span>
-                    )}
-                  </div>
-                )}
-                <div className="mt-1.5 flex flex-nowrap items-center justify-between gap-2 sm:mt-2">
-                  <div className="min-w-0 flex-1">
-                    <MarkdownToolbar
-                      t={t}
-                      kind="draft"
-                      full={composerFull}
-                      demoMode={demoMode}
-                      blobEnabled={blobEnabled}
-                      onToggleFull={() => setComposerFull((v) => !v)}
-                      onAction={(action) => runToolbarAction("draft", action)}
-                      onPickFile={() => pickEditorFile("draft")}
-                    />
-                  </div>
-                  <span className="hidden min-w-0 truncate text-xs sm:inline" style={{ color: "var(--muted)" }}>
-                    {uploading
-                      ? t("attach.uploading")
-                      : demoMode
-                        ? t("attach.disabledDemo")
-                        : !blobEnabled
-                          ? t("attach.unavailable")
-                          : t("editor.pasteHint")}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={submitting || !draft.trim()}
-                    onClick={handleCreate}
-                    aria-label={t("composer.submit")}
-                    title={t("composer.submit")}
-                    className="ml-0.5 grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-full text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                    style={{ backgroundColor: "var(--accent)" }}
-                  >
-                    <Send className="size-4" />
-                  </button>
-                </div>
-              </div>
-              </fieldset>
+              <NoteComposer
+                t={t}
+                readOnly={readOnly}
+                demoMode={demoMode}
+                blobEnabled={blobEnabled}
+                uploading={uploading}
+                submitting={submitting}
+                composerFolder={composerFolder}
+                setComposerFolder={setComposerFolder}
+                folderPaths={folderPaths}
+                composerTab={composerTab}
+                setComposerTab={setComposerTab}
+                composerFull={composerFull}
+                setComposerFull={setComposerFull}
+                draftRef={draftRef}
+                keepOriginal={keepOriginal}
+                setKeepOriginal={setKeepOriginal}
+                handleCreate={handleCreate}
+                handleEditorPaste={handleEditorPaste}
+                handleEditorDrop={handleEditorDrop}
+                runToolbarAction={runToolbarAction}
+                pickEditorFile={pickEditorFile}
+                handleWikiClick={handleWikiClick}
+                setLightbox={setLightbox}
+              />
 
               {/* Feed toolbar: count + list/gallery */}
               <div className="mt-1 flex items-center justify-between gap-2 px-3 sm:px-0">

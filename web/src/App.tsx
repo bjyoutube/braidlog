@@ -11,6 +11,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { ArrowLeft, Home, LayoutGrid, Menu, Palette, Search } from "lucide-react";
 import { roleLabel } from "./lib/note-utils";
 import { warmAppChunks, warmOnFirstInteraction } from "./lib/prefetch-chunks";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar } from "./components/Sidebar";
 import { ActivityFeed, NoteFeed } from "./components/NoteFeed";
 import { useWorkspace } from "./hooks/useWorkspace";
@@ -79,11 +80,11 @@ export function App() {
     actorFilter, setActorFilter, activityRows, activityLoading, activityError, lightbox, setLightbox, docPreview,
     setDocPreview, viewerTestRoute, openViewerTest, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
     setKeepOriginal, composerFolder, setComposerFolder, composerTab, setComposerTab, editFolder, setEditFolder,
-    setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError, draft,
-    setDraft, submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
+    setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError,
+    submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
     swipeRef, prefetchDetail, detailBodyPending, detailPreview, detailContentRef, commentsFadeRef, outlineWidth,
     setOutlineWidth, mainRef, searchRef, insightMd, insightVersion, insightUpdatedAt, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
-    editing, setEditing, editDraft, setEditDraft, editSaving, editError, setEditError, editConflict,
+    editing, setEditing, editSaving, editError, setEditError, editConflict,
     setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, statsLoading, importOpen, setImportOpen,
     myRole, myName, inviteOpen, setInviteOpen, inviteKind, setInviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
     inviteBusy, inviteMsg, setInviteMsg, inviteOutput, setInviteOutput, inviteShare, setInviteShare, tokens, tokensLoading, tokensError, trashOpen,
@@ -107,6 +108,15 @@ export function App() {
     return stop;
   }, []);
 
+  // Closing the mobile drawer also folds the account menu inside it: reopening the drawer used to
+  // show the menu still expanded over the note the reader had just picked.
+  useEffect(() => {
+    if (!drawerOpen) {
+      setAccountMenuOpen(false);
+      setAccountSub("none");
+    }
+  }, [drawerOpen, setAccountMenuOpen, setAccountSub]);
+
   // A public share link (`/p/<token>`) is its own page: no workspace, no sign-in.
   const publicShareToken =
     typeof window !== "undefined"
@@ -114,9 +124,11 @@ export function App() {
       : null;
   if (publicShareToken) {
     return (
-      <Suspense fallback={<PaneSkeleton label={t("note.loading")} />}>
-        <PublicNotePage token={publicShareToken} t={t} />
-      </Suspense>
+      <ErrorBoundary t={t}>
+        <Suspense fallback={<PaneSkeleton label={t("note.loading")} />}>
+          <PublicNotePage token={publicShareToken} t={t} />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -124,9 +136,11 @@ export function App() {
   // token box and never an empty workspace that looks like lost notes.
   if (!demoMode && (!token || listError === "auth")) {
     return (
-      <Suspense fallback={<div className="h-dvh w-full" style={{ backgroundColor: "var(--bg)" }} />}>
-        <LoginPanel t={t} onSignedIn={signIn} />
-      </Suspense>
+      <ErrorBoundary t={t}>
+        <Suspense fallback={<div className="h-dvh w-full" style={{ backgroundColor: "var(--bg)" }} />}>
+          <LoginPanel t={t} onSignedIn={signIn} />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -392,7 +406,9 @@ export function App() {
                 {/* The header names the screen that is actually open — a graph or activity view
                     titled "Notes" left the reader without a position indicator. */}
                 <span className="truncate text-[15px] font-semibold">
-                  {statsOpen
+                  {viewerTestRoute
+                    ? t("viewer.testTitle")
+                    : statsOpen
                     ? t("stats.title")
                     : scope === "graph"
                     ? t("graph.title")
@@ -464,6 +480,7 @@ export function App() {
         {/* Edge to edge on a phone (the memo fills the screen), a comfortable gutter from `sm` up. */}
         <main ref={mainRef} className="sn2-safe-bottom min-h-0 flex-1 overflow-y-auto px-0 py-3 sm:px-6 sm:py-5">
           {viewerTestRoute ? (
+            <ErrorBoundary t={t}>
             <Suspense fallback={<p className="text-xs" style={{ color: "var(--muted)" }}>{t("common.loadingMore")}</p>}>
               <ViewerTest
                 locale={locale}
@@ -480,7 +497,9 @@ export function App() {
                 }}
               />
             </Suspense>
+            </ErrorBoundary>
           ) : !selectedId && statsOpen ? (
+            <ErrorBoundary t={t}>
             <Suspense fallback={<PaneSkeleton label={t("stats.title")} />}>
               <StatsView
                 t={t}
@@ -492,7 +511,9 @@ export function App() {
                 onBack={goHome}
               />
             </Suspense>
+            </ErrorBoundary>
           ) : !selectedId && scope === "graph" ? (
+            <ErrorBoundary t={t}>
             <Suspense fallback={<GraphSkeleton label={t("graph.loading")} />}>
               <GraphView
                 token={token}
@@ -525,6 +546,7 @@ export function App() {
                 onBack={goHome}
               />
             </Suspense>
+            </ErrorBoundary>
           ) : !selectedId && scope === "activity" ? (
             <ActivityFeed
               t={t}
@@ -566,9 +588,7 @@ export function App() {
               nextCursor={nextCursor}
               loadingMore={loadingMore}
               loadMore={loadMore}
-              draft={draft}
               draftRef={draftRef}
-              setDraft={setDraft}
               composerFolder={composerFolder}
               setComposerFolder={setComposerFolder}
               folderPaths={folderPaths}
@@ -599,6 +619,7 @@ export function App() {
               setLightbox={setLightbox}
             />
           ) : detail ? (
+            <ErrorBoundary t={t}>
             <Suspense fallback={<PaneSkeleton label={t("note.loading")} />}>
               <NoteDetail
                 t={t}
@@ -625,8 +646,6 @@ export function App() {
                 setDeleteOpen={setDeleteOpen}
                 editing={editing}
                 setEditing={setEditing}
-                editDraft={editDraft}
-                setEditDraft={setEditDraft}
                 editFolder={editFolder}
                 setEditFolder={setEditFolder}
                 setEditFolderBase={setEditFolderBase}
@@ -684,6 +703,7 @@ export function App() {
                 editRef={editRef}
                 />
             </Suspense>
+            </ErrorBoundary>
           ) : selectedId ? (
             detailLoading ? (
               // Cold entry (a deep link into a note the list has not loaded yet): the pane's shape,

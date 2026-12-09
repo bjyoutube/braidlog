@@ -2191,7 +2191,8 @@ describe("Batch 2 organisation, activity and audit fixes", () => {
       items: Array<{ folder: string; count: number; archived: number }>;
     };
     expect(folders.items.find((f) => f.folder === "work/auction")?.count).toBe(1);
-    expect(folders.items.find((f) => f.folder === "work")?.count).toBe(1);
+    // `work` is the list its press opens: itself plus `work/auction` (2 notes), not 1.
+    expect(folders.items.find((f) => f.folder === "work")?.count).toBe(2);
     expect(folders.items.find((f) => f.folder === "")?.count).toBe(1);
     expect(folders.paths).toEqual(["", "work", "work/auction"]);
 
@@ -5920,6 +5921,68 @@ describe("a tag count is the list its own press opens", () => {
       const t = createTranslator(locale);
       expect(t("folder.root")).toBe(root);
       expect(t("folder.uncategorized")).toBe(uncategorized);
+    }
+  });
+
+  it("166. a short hex-looking word is a tag: e2e, cafe, add and api survive the junk filter", async () => {
+    // Only a 6/8-digit colour and a bare number are style values; three or four hex letters are
+    // words an agent writes (`#e2e`, `#cafe`, `#add`, `#api`), and they used to be dropped.
+    expect(extractTags("#e2e #cafe #add #api #bed")).toEqual(["e2e", "cafe", "add", "api", "bed"]);
+    expect(extractTags("#E2E8F0 #ECFDF5FF #12345678 #548 #4747")).toEqual([]);
+
+    const { app } = setupTestApp();
+    // A hashtag in the body and an explicit tag list (the MCP/agent path) both keep them.
+    await ingestInto(app, "# E2E 회차\n\n#e2e #cafe 브라우저 검사 기록", { folder: "qa" });
+    await ingestInto(app, "# 추가 항목\n\n본문", { tags: ["add", "api"] });
+    const tags = (await tagsOf(app, "status=normal")).map((r) => r.tag);
+    for (const kept of ["e2e", "cafe", "add", "api"]) expect(tags).toContain(kept);
+
+    // The dedup/re-ingest path merges new explicit tags through the same filter: a short word
+    // must land there too, while a colour code still cannot come back.
+    const same = await asJson(
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ content: "# E2E 회차\n\n#e2e #cafe 브라우저 검사 기록", folder: "qa", tags: ["add", "E2E8F0"] }),
+      }),
+    );
+    expect(same.dedup).toBe(1);
+    expect(same.tags_applied).toBe(1);
+    const afterDedup = (await tagsOf(app, "folder=qa&status=normal")).map((r) => r.tag);
+    expect(afterDedup).toContain("add");
+    expect(afterDedup).not.toContain("E2E8F0");
+  });
+
+  it("167. a folder's number is the whole subtree its press lists (and the root stays direct)", async () => {
+    const { app } = setupTestApp();
+    await ingestInto(app, "# 작업 A\n\n본문", { folder: "demo" });
+    await ingestInto(app, "# 작업 B\n\n본문", { folder: "demo/deep" });
+    await ingestInto(app, "# 작업 C\n\n본문", { folder: "demo/deep/deeper" });
+    // A folder that only exists as an ancestor: pressing it must still list its subtree.
+    await ingestInto(app, "# 솔로\n\n본문", { folder: "solo/inner" });
+    await ingestInto(app, "# 루트\n\n본문");
+    const archived = await ingestInto(app, "# 보관된 작업\n\n본문", { folder: "demo" });
+    await app.request(`/api/v1/pages/${archived.id}/archive`, { method: "POST", headers: H_WRITE });
+
+    const folders = (await asJson(await app.request("/api/v1/folders", { headers: H_READ }))) as {
+      total: number;
+      paths: string[];
+      items: Array<{ folder: string; count: number; archived: number }>;
+    };
+    expect(folders.paths).toEqual(["", "demo", "demo/deep", "demo/deep/deeper", "solo", "solo/inner"]);
+    const countOf = (folder: string) => folders.items.find((f) => f.folder === folder)?.count;
+    expect(countOf("demo")).toBe(3);
+    expect(countOf("demo/deep")).toBe(2);
+    expect(countOf("demo/deep/deeper")).toBe(1);
+    expect(countOf("solo")).toBe(1);
+    expect(countOf("")).toBe(1);
+    expect(folders.items.find((f) => f.folder === "demo")?.archived).toBe(1);
+
+    // The invariant the sidebar prints: every number equals the list that press opens.
+    for (const item of folders.items) {
+      const qs = item.folder === "" ? "folder=" : `folder=${encodeURIComponent(item.folder)}`;
+      const list = (await asJson(await app.request(`/api/v1/query?${qs}`, { headers: H_READ }))) as { total: number };
+      expect({ folder: item.folder, count: item.count }).toEqual({ folder: item.folder, count: list.total });
     }
   });
 });

@@ -80,8 +80,15 @@ export function extractHeadingsL1(md: string): Array<{ level: number; text: stri
   return out;
 }
 
-/** A CSS colour literal (`#fff`, `#E2E8F0`, `#ECFDF5`, `#F1F5F9`, …) is never a tag. */
-const HEX_COLOR_TOKEN = /^(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
+/**
+ * A CSS colour literal is never a tag.
+ *
+ * Only the six- and eight-digit forms count: `#E2E8F0` and its alpha sibling `#E2E8F0FF` are
+ * what a style block carries. Three and four digits (`#fff`, `#cafe`) look identical to a real
+ * short word — `e2e`, `cafe`, `add`, `bed`, `fed` are all valid tags an agent writes — and
+ * stripping those quietly lost them from the sidebar and from `tags_json` on re-ingest.
+ */
+const HEX_COLOR_TOKEN = /^(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
 /** A tag made only of digits (`#548`, `#12345`) names no topic — it is an id or a colour. */
 const NUMERIC_TOKEN = /^[0-9]+$/;
 
@@ -92,6 +99,9 @@ const NUMERIC_TOKEN = /^[0-9]+$/;
  * check is exported because stored tags need it too: once the extractor stopped producing them,
  * the old ones still in `tags_json` counted as *explicit* tags and were carried over by every
  * later edit (`computeTags`), so they could never leave a note.
+ *
+ * A short hex-looking word is a word: `e2e`, `cafe`, `add`, `api` (and `bed`, `fed`) are tags a
+ * person or an agent writes on purpose, so only the 6/8-digit colour form and pure digits go.
  */
 export function isJunkTag(tag: string): boolean {
   return HEX_COLOR_TOKEN.test(tag) || NUMERIC_TOKEN.test(tag);

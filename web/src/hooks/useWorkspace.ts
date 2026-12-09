@@ -14,6 +14,7 @@ import { insertText, localStamp, prefixLines, toggleHeading, wrapSelection, type
 import { compressImage, formatBytes } from "../lib/image-compress";
 import { animateDetailIn, animateFade, animateIn, animatePopover, EASE_PRIMARY, paneDuration } from "../lib/motion";
 import { actorKind } from "../lib/actor";
+import { getDraftText, setDraftText } from "../lib/draft-store";
 import { agentOnboardingPrompt, blobToDataUrl, headingsOf, previewSummary, readInviteToken, stripWikiMarks, tagsOf } from "../lib/note-utils";
 import { useNoteCache } from "./useNoteCache";
 import { listCacheKey, useListCache } from "./useListCache";
@@ -154,10 +155,11 @@ export function useWorkspace() {
   const [detail, setDetail] = useState<MemoDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<"notfound" | "error" | null>(null);
-  const [draft, setDraft] = useState(() => {
-    const p = new URLSearchParams(window.location.search);
-    return [p.get("title"), p.get("text"), p.get("url")].filter(Boolean).join("\n");
-  });
+  // The composer's text and the inline editor's body live outside React (`lib/draft-store`): they
+  // used to be state at this root, so every keystroke — and every chunk of a long paste — repainted
+  // the sidebar tree, the 40-card list and the modals. Only the textarea subscribes now; the
+  // handlers below read the store when they run, so an async reply writes over what was typed.
+  const setDraft = (next: string | ((prev: string) => string)) => setDraftText("draft", next);
   const [submitting, setSubmitting] = useState(false);
   const [demoMode, setDemoMode] = useState(false);
   const [blobEnabled, setBlobEnabled] = useState(false);
@@ -173,6 +175,9 @@ export function useWorkspace() {
   // request; the older one may still be on the wire, and its rows must not overwrite the newer
   // answer (the classic "click All notes, see the tag's page arrive last" bug).
   const listReqRef = useRef(0);
+  // Which `/tags` answer the sidebar may paint: a scope change issues a new request while the
+  // older one is still in the air, and the late answer used to describe the wrong folder.
+  const tagsReqRef = useRef(0);
   // One flag press at a time: a double tap used to send the same pin/archive/checklist write twice.
   const memoFlagBusyRef = useRef(false);
   const taskBusyRef = useRef(false);
@@ -224,7 +229,7 @@ export function useWorkspace() {
   const [copied, setCopied] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [editDraft, setEditDraft] = useState("");
+  const setEditDraft = (next: string | ((prev: string) => string)) => setDraftText("edit", next);
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   // R1/#14: what the user had typed when a 409 arrived, kept next to the version that won.
@@ -319,30 +324,51 @@ export function useWorkspace() {
     }, action ? 6000 : 4000);
   };
 
+  /**
+   * Which keys stay open, top-most first, and how it closes.
+   *
+   * The list is rebuilt every render and read by one key listener; keeping it in a ref lets the
+   * listener stay attached once while always seeing the current screen. One `Esc` closes only
+   * the top-most surface — with the lightbox over the history dialog it used to close both, and
+   * the focus went back to a control that had gone with it.
+   */
+  const escLayersRef = useRef<Array<() => void>>([]);
+  {
+    const close: Array<() => void> = [];
+    // Highest z-order first, then the dialogs, then the inline full-screen modes, then the
+    // menus, the mobile drawer, the search bar and finally the stats screen.
+    if (lightbox) close.push(() => setLightbox(null));
+    if (docPreview) close.push(() => setDocPreview(null));
+    if (deleteOpen) close.push(() => setDeleteOpen(false));
+    if (shareOpen) close.push(() => setShareOpen(false));
+    if (pwOpen) close.push(() => setPwOpen(false));
+    if (inviteOpen) close.push(() => setInviteOpen(false));
+    if (trashOpen) close.push(() => setTrashOpen(false));
+    if (historyOpen) close.push(() => setHistoryOpen(false));
+    if (importOpen) close.push(() => setImportOpen(false));
+    if (wikiPreview !== null) close.push(() => setWikiPreview(null));
+    if (composerFull) close.push(() => setComposerFull(false));
+    if (editorFull) close.push(() => setEditorFull(false));
+    if (themeMenuOpen) close.push(() => setThemeMenuOpen(false));
+    if (accountMenuOpen || accountSub !== "none") {
+      close.push(() => {
+        setAccountMenuOpen(false);
+        setAccountSub("none");
+      });
+    }
+    if (drawerOpen) close.push(() => setDrawerOpen(false));
+    if (searchOpen) close.push(() => setSearchOpen(false));
+    if (statsOpen) close.push(() => setStatsOpen(false));
+    escLayersRef.current = close;
+  }
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      setDeleteOpen(false);
-      setWikiPreview(null);
-      setImportOpen(false);
-      setStatsOpen(false);
-      setThemeMenuOpen(false);
-      setInviteOpen(false);
-      setTrashOpen(false);
-      setHistoryOpen(false);
-      setComposerFull(false);
-      setEditorFull(false);
-      setLightbox(null);
       // These overlays were only closable by their buttons or the backdrop; a keyboard user who
       // tabbed off the button (or a phone with a hardware keyboard) had no way out with Esc.
-      setPwOpen(false);
-      setShareOpen(false);
-      setDocPreview(null);
-      setAccountMenuOpen(false);
-      setAccountSub("none");
-      setThemeMenuOpen(false);
-      setDrawerOpen(false);
-      setSearchOpen(false);
+      const top = escLayersRef.current[0];
+      if (top) top();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -741,6 +767,10 @@ export function useWorkspace() {
   const loadTags = async (
     opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null },
   ) => {
+    // The sidebar's counts belong to the list on screen. Two answers can be on the wire (a folder
+    // press and the list reload that follows it); the older one must not paint over the newer —
+    // the same guard the list and the note pane already kept.
+    const tagsReqId = ++tagsReqRef.current;
     const wantedScope = opts?.scope ?? scope;
     const wantedFolder = opts?.folder !== undefined ? opts.folder : folderFilter;
     const wantedActor = opts?.actor !== undefined ? opts.actor : actorFilter;
@@ -754,7 +784,9 @@ export function useWorkspace() {
       pinned: wantedPinned ? 1 : null,
     });
     const snapshot = listCache.peek<TagListBody>(key);
-    if (snapshot) setGlobalTags((snapshot.body.items ?? []).filter((row) => row && typeof row.tag === "string"));
+    if (snapshot && tagsReqId === tagsReqRef.current) {
+      setGlobalTags((snapshot.body.items ?? []).filter((row) => row && typeof row.tag === "string"));
+    }
     const headers: Record<string, string> = authHeaders();
     if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
     const params = new URLSearchParams({ status: wantedStatus });
@@ -770,6 +802,7 @@ export function useWorkspace() {
       }
       if (!res.ok) return;
       const data = (await res.json()) as TagListBody;
+      if (tagsReqId !== tagsReqRef.current) return;
       const items = (data.items ?? []).filter((row) => row && typeof row.tag === "string");
       listCache.put(key, { items }, res.headers.get("ETag"));
       setGlobalTags(items);
@@ -1698,14 +1731,16 @@ export function useWorkspace() {
   };
 
   const handleSaveEdit = async () => {
-    if (!detail || !editDraft.trim() || demoMode) return;
+    // Read once, at the press: the textarea is no longer React state at this level.
+    const body = getDraftText("edit");
+    if (!detail || !body.trim() || demoMode) return;
     setEditSaving(true);
     setEditError(null);
     try {
       const res = await fetch(`/api/v1/pages/${detail.id}`, {
         method: "PUT",
         headers: authHeaders(),
-        body: JSON.stringify({ expected_version: detail.version, content_md: editDraft, folder: editFolder }),
+        body: JSON.stringify({ expected_version: detail.version, content_md: body, folder: editFolder }),
       });
       if (res.ok) {
         // What we just wrote is what this note now is: keep the cache honest so the pane re-opens
@@ -1720,7 +1755,7 @@ export function useWorkspace() {
         const prev = cache.detailOf(detail.id) ?? detail;
         cache.setDetail(detail.id, {
           ...prev,
-          content_md: editDraft,
+          content_md: body,
           folder: saved.folder ?? editFolder,
           version: typeof saved.version === "number" ? saved.version : prev.version,
           pinned: saved.pinned ?? prev.pinned,
@@ -1769,7 +1804,7 @@ export function useWorkspace() {
       const fresh = (await res.json()) as MemoDetail;
       if (openNoteIdRef.current !== targetId) return;
       // R1/#14: keep what the user typed instead of replacing it, and show the two side by side.
-      const myDraft = editDraft;
+      const myDraft = getDraftText("edit");
       const myFolder = editFolder;
       // #15: only adopt the newest folder when the user never typed their own — otherwise their
       // intentional move would be silently undone by someone else's older change.
@@ -2070,13 +2105,14 @@ export function useWorkspace() {
   };
 
   const handleCreate = async () => {
-    if (submitting || !draft.trim()) return;
+    const content = getDraftText("draft");
+    if (submitting || !content.trim()) return;
     setSubmitting(true);
     try {
       const res = await fetch("/api/v1/ingest", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ content: draft, ...(composerFolder.trim() ? { folder: composerFolder.trim() } : {}) }),
+        body: JSON.stringify({ content, ...(composerFolder.trim() ? { folder: composerFolder.trim() } : {}) }),
       });
       if (res.ok) {
         setDraft("");
@@ -2100,6 +2136,9 @@ export function useWorkspace() {
     setDeleteOpen(false);
     // What a deletion looks like on screen, whichever way the server said it happened.
     const trashed = async (version?: number) => {
+      // The card under the pointer when the dialog closes must not warm this note: a warm read
+      // of a trashed note answers 404 in the console for no reason.
+      cache.markDeleted(targetId);
       cache.patchDetail(targetId, (prev) => ({
         ...prev,
         status: "trashed",
@@ -2433,6 +2472,7 @@ export function useWorkspace() {
         showToast(t("trash.restored"));
         // A restored note's body may have changed in the trash, and comments cached before it
         // was deleted do not describe it any more.
+        cache.clearDeleted(id);
         cache.forgetDetail(id);
         cache.forgetComments(id);
         await loadList(search);
@@ -2453,6 +2493,7 @@ export function useWorkspace() {
       const res = await fetch(`/api/v1/pages/${id}?hard=true`, { method: "DELETE", headers: authHeaders() });
       if (res.ok) {
         setTrashRows((prev) => prev.filter((row) => row.id !== id));
+        cache.markDeleted(id);
         cache.forgetDetail(id);
         cache.forgetComments(id);
         await loadList(search);
@@ -2560,11 +2601,8 @@ export function useWorkspace() {
   };
 
   // --- Markdown toolbar (composer + inline editor) ---
-  const editorValue = (kind: EditorKind) => (kind === "draft" ? draft : editDraft);
-  const setEditorValue = (kind: EditorKind, next: string) => {
-    if (kind === "draft") setDraft(next);
-    else setEditDraft(next);
-  };
+  const editorValue = (kind: EditorKind) => getDraftText(kind);
+  const setEditorValue = (kind: EditorKind, next: string) => setDraftText(kind, next);
   const editorEl = (kind: EditorKind) => (kind === "draft" ? draftRef.current : editRef.current);
 
   const applyEditorResult = (kind: EditorKind, result: { text: string; selStart: number; selEnd: number }) => {
@@ -2728,11 +2766,11 @@ export function useWorkspace() {
     actorFilter, setActorFilter, activityRows, activityLoading, activityError, lightbox, setLightbox, docPreview,
     setDocPreview, viewerTestRoute, openViewerTest, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
     setKeepOriginal, composerFolder, setComposerFolder, composerTab, setComposerTab, editFolder, setEditFolder,
-    setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError, draft,
-    setDraft, submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
+    setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError,
+    submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
     swipeRef, prefetchDetail, detailBodyPending, detailPreview, detailContentRef, commentsFadeRef, outlineWidth,
     setOutlineWidth, mainRef, searchRef, insightMd, insightVersion, insightUpdatedAt, insightLoading, copied, setCopied, deleteOpen, setDeleteOpen,
-    editing, setEditing, editDraft, setEditDraft, editSaving, editError, setEditError, editConflict,
+    editing, setEditing, editSaving, editError, setEditError, editConflict,
     setEditConflict, wikiPreview, setWikiPreview, statsOpen, setStatsOpen, statsRows, statsLoading, importOpen, setImportOpen,
     myRole, myName, inviteOpen, setInviteOpen, inviteKind, setInviteKind, inviteName, setInviteName, inviteRole, setInviteRole,
     inviteBusy, inviteMsg, setInviteMsg, inviteOutput, setInviteOutput, inviteShare, setInviteShare, tokens, tokensLoading, tokensError, trashOpen,

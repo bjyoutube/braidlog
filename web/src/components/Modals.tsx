@@ -267,17 +267,32 @@ export function Modals({
 
       {/* Delete Confirm Dialog */}
       {deleteOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" data-fade>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          data-fade
+          // The backdrop closes it, like every other dialog here: the only way out used to be the
+          // two buttons, and a press beside them did nothing at all.
+          onClick={() => setDeleteOpen(false)}
+        >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="sn2-delete-title"
-            className="w-full max-w-xs rounded-2xl border p-5 shadow-xl"
+            className="relative w-full max-w-xs rounded-2xl border p-5 shadow-xl"
             data-pop
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             onClick={(e) => e.stopPropagation()}
           >
-            <p id="sn2-delete-title" className="mb-4 text-sm font-medium">{t("note.deleteConfirm")}</p>
+            <button
+              type="button"
+              aria-label={t("common.cancel")}
+              onClick={() => setDeleteOpen(false)}
+              className="absolute right-2 top-2 grid size-8 place-items-center rounded-full hover:bg-[var(--surface-2)]"
+              style={{ color: "var(--muted)" }}
+            >
+              <X className="size-4" />
+            </button>
+            <p id="sn2-delete-title" className="mb-4 pr-6 text-sm font-medium">{t("note.deleteConfirm")}</p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -1155,7 +1170,9 @@ export function Modals({
           <div
             ref={toastRef}
             role="status"
-            className="flex w-max max-w-[92vw] items-center rounded-full border px-4 py-2 text-xs shadow-lg"
+            // The wrapper is `pointer-events-none` so the toast never blocks the page; without
+            // this the "실행 취소" press fell through to the memo card behind it.
+            className="pointer-events-auto flex w-max max-w-[92vw] items-center rounded-full border px-4 py-2 text-xs shadow-lg"
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)", color: "var(--text)" }}
           >
             <span className="align-middle">{toast}</span>

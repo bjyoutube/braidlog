@@ -1722,7 +1722,7 @@ export function createSupernoteApp(deps: AppDeps) {
       return c.json({ ok: true, total: rows.length, items: rows });
     });
 
-    // 2c.2 Folders — distinct folder paths with live-note counts (read+; public in the demo).
+    // 2c.2 Folders — folder paths with the counts of the list each one opens (read+; public in the demo).
     app.get(`${prefix}/folders`, async (c) => {
       const authErr = await authenticate(c, false);
       if (authErr) return authErr;
@@ -1736,25 +1736,45 @@ export function createSupernoteApp(deps: AppDeps) {
           GROUP BY folder
           ORDER BY folder ASC`,
       );
-      const items = rows.map((row) => ({
-        folder: row.folder ?? "",
-        count: Number(row.count ?? 0),
-        archived: Number(row.archived ?? 0),
-        updated_at: row.updated_at,
-      }));
-      // `paths` is the flattened tree the sidebar walks: every ancestor of a used folder
-      // appears once, so `work/auction` also creates `work` even when no note sits there.
-      const seen = new Set<string>();
-      for (const item of items) {
-        if (!item.folder) {
-          // Root-level notes still need the root node in the tree.
-          seen.add("");
-          continue;
-        }
-        const segments = item.folder.split("/");
-        for (let i = 1; i <= segments.length; i++) seen.add(segments.slice(0, i).join("/"));
+      // What each folder holds directly.
+      const direct = new Map<string, { count: number; archived: number; updated_at: string | null }>();
+      for (const row of rows) {
+        direct.set(row.folder ?? "", {
+          count: Number(row.count ?? 0),
+          archived: Number(row.archived ?? 0),
+          updated_at: row.updated_at ?? null,
+        });
       }
-      return respondJsonWithEtag(c, { ok: true, total: items.length, paths: [...seen].sort(), items });
+      // The flattened tree the sidebar walks: every ancestor of a used folder appears once, so
+      // `work/auction` also creates `work` even when no note sits there.
+      const paths = new Set<string>([""]);
+      for (const folder of direct.keys()) {
+        if (!folder) continue;
+        const segments = folder.split("/");
+        for (let i = 1; i <= segments.length; i++) paths.add(segments.slice(0, i).join("/"));
+      }
+      // A folder's number is the list a press of it opens: `GET /query?folder=X` matches X and
+      // every descendant (`work` also lists `work/auction`), so the count here is the whole
+      // subtree — direct-only counts made `demo 1` open three notes. The root row is the exact
+      // "미분류" list (`folder = ''`), so it stays direct.
+      const items = [...paths].sort().map((folder) => {
+        if (folder === "") {
+          const own = direct.get("");
+          return { folder, count: own?.count ?? 0, archived: own?.archived ?? 0, updated_at: own?.updated_at ?? null };
+        }
+        const subtree = `${folder}/`;
+        let count = 0;
+        let archived = 0;
+        let updatedAt: string | null = null;
+        for (const [path, entry] of direct) {
+          if (path !== folder && !path.startsWith(subtree)) continue;
+          count += entry.count;
+          archived += entry.archived;
+          if (entry.updated_at && (!updatedAt || entry.updated_at > updatedAt)) updatedAt = entry.updated_at;
+        }
+        return { folder, count, archived, updated_at: updatedAt };
+      });
+      return respondJsonWithEtag(c, { ok: true, total: items.length, paths: [...paths].sort(), items });
     });
 
     // 2c.3 Tags — every tag with its note count (read+; demo-public).
