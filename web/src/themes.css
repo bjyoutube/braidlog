@@ -295,6 +295,35 @@
   }
 }
 
+/* --- Sidebar scrollbar: the thinnest clean bar, so it never competes with the tree ---------
+   The left column is a long tree of folders and tags; a full-width grey trough down its edge
+   read as a second divider panel (live report "왼쪽레이아웃 스크롤바 크기가 너무 커서 방해죄").
+   4px thumb, no track, translucent so it sits on any of the five themes. */
+.sidebar-scroll {
+  scrollbar-width: thin; /* Firefox: the narrow native bar */
+  scrollbar-color: color-mix(in srgb, var(--border) 70%, var(--muted)) transparent;
+  /* A gutter keeps the tree from shifting by 4px when the bar appears. */
+  scrollbar-gutter: stable;
+}
+.sidebar-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+.sidebar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background: var(--border);
+  background: color-mix(in srgb, var(--border) 60%, var(--muted));
+  border-radius: 999px;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+.sidebar-scroll::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 /* Mermaid diagrams: a wide flowchart stays readable on a 390 px phone by scrolling
    horizontally at its intrinsic width, and fits the column on a desktop. */
 .mermaid-scroll {

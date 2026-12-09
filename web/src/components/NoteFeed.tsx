@@ -324,7 +324,7 @@ export function NoteFeed({
                   )}
                   {folderFilter !== null && (
                     <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1" style={{ borderColor: "var(--border)", backgroundColor: "var(--surface)" }}>
-                      <Folder className="size-3" /> {folderFilter || t("folder.root")}
+                      <Folder className="size-3" /> {folderFilter === "" ? t("folder.uncategorized") : folderFilter}
                       <button type="button" aria-label={t("search.clear")} onClick={() => selectFolder(null)} className="-m-1 p-1 hover:opacity-80">
                         <X className="size-3.5" />
                       </button>
@@ -502,7 +502,7 @@ export function NoteFeed({
               <div className="mt-1 flex items-center justify-between gap-2 px-3 sm:px-0">
                 <span className="flex min-w-0 items-center gap-1.5 truncate text-[12px]" style={{ color: "var(--muted)" }}>
                   {tagFilter
-                    ? `#${tagFilter}`
+                    ? `#${tagFilter} · ${visibleItems.length} / ${totalNotes}`
                     : search
                       ? `${t("search.applied")} · “${search}”`
                       : listError

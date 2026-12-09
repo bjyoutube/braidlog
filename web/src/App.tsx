@@ -77,7 +77,7 @@ export function App() {
     nextCursor, loadingMore, search, setSearch, searchText, setSearchText, searchOpen, setSearchOpen, tagFilter,
     setTagFilter, scope, setScope, folders, folderPaths, foldersLoaded, folderFilter, setFolderFilter, collapsedFolders,
     actorFilter, setActorFilter, activityRows, activityLoading, activityError, lightbox, setLightbox, docPreview,
-    setDocPreview, viewerTestRoute, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
+    setDocPreview, viewerTestRoute, openViewerTest, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
     setKeepOriginal, composerFolder, setComposerFolder, composerTab, setComposerTab, editFolder, setEditFolder,
     setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError, draft,
     setDraft, submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,
@@ -184,6 +184,7 @@ export function App() {
           loadList={loadList}
           applyScope={applyScope}
           openStats={openStats}
+          openViewerTest={openViewerTest}
           setStatsOpen={setStatsOpen}
           folders={folders}
           foldersLoaded={foldersLoaded}
@@ -314,6 +315,7 @@ export function App() {
               loadList={loadList}
               applyScope={applyScope}
               openStats={openStats}
+              openViewerTest={openViewerTest}
           setStatsOpen={setStatsOpen}
               folders={folders}
           foldersLoaded={foldersLoaded}

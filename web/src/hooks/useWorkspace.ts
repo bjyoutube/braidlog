@@ -132,7 +132,13 @@ export function useWorkspace() {
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   // C1: the document the reader asked to preview (note attachment or the viewer-test page).
   const [docPreview, setDocPreview] = useState<{ url: string; name: string } | null>(null);
-  const viewerTestRoute = typeof window !== "undefined" && window.location.pathname.replace(/\/+$/, "") === "/viewer-test";
+  // The viewer-test page is a route (`/viewer-test`), not a modal, so leaving it is a navigation.
+  // Reading `window.location.pathname` once at render made the flag stick for the life of the
+  // tab: every sidebar press after it only changed React state, the URL stayed `/viewer-test`,
+  // and the viewer kept the screen (live report "문서뷰어테스트 눌렀다가 다른것 누르면 먹통").
+  const viewerTestPath = () =>
+    typeof window !== "undefined" && window.location.pathname.replace(/\/+$/, "") === "/viewer-test";
+  const [viewerTestRoute, setViewerTestRoute] = useState<boolean>(viewerTestPath);
   const [historyDiff, setHistoryDiff] = useState(false);
   const [inviteExpiry, setInviteExpiry] = useState<number>(0);
   const [keepOriginal, setKeepOriginal] = useState(false);
@@ -503,6 +509,8 @@ export function useWorkspace() {
     q = search,
     opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null; tag?: string | null },
   ) => {
+    // Any list the reader navigates to replaces the viewer-test page.
+    leaveViewerTest();
     const wantedScope = opts?.scope ?? scope;
     const wantedFolder = opts?.folder !== undefined ? opts.folder : folderFilter;
     const wantedActor = opts?.actor !== undefined ? opts.actor : actorFilter;
@@ -540,6 +548,9 @@ export function useWorkspace() {
       const params = new URLSearchParams({ limit: "40" });
       if (q.trim()) params.set("q", q.trim());
       if (wantedScope === "archived") params.set("status", "archived");
+      // "고정된 메모" is a server scope too, so the list holds exactly the pinned notes (and the
+      // tag counts, asked for with the same filter, describe exactly that list).
+      if (wantedScope === "pinned") params.set("pinned", "1");
       if (wantedFolder !== null) params.set("folder", wantedFolder);
       if (wantedActor) params.set("actor", wantedActor);
       // #12: the tag filter is a server-side scope, so it reaches notes past the first page.
@@ -557,7 +568,7 @@ export function useWorkspace() {
         setListError(null);
         if (!q.trim()) {
           void loadFolders();
-          void loadTags();
+          void loadTags({ scope: wantedScope, folder: wantedFolder, actor: wantedActor });
         }
         return;
       }
@@ -612,7 +623,9 @@ export function useWorkspace() {
       // keystroke was two extra round trips per character.
       if (!q.trim()) {
         void loadFolders();
-        void loadTags();
+        // Same scope as the list above: the counts the sidebar prints are the counts a press
+        // of that tag will list.
+        void loadTags({ scope: wantedScope, folder: wantedFolder, actor: wantedActor });
       }
       // The five notes a thumb is most likely to hit next, fetched while the reader scans the list.
       if (!q.trim() && !wantedTag && reqId === listReqRef.current) warmTopNotes(list);
@@ -692,14 +705,39 @@ export function useWorkspace() {
     }
   };
 
-  const loadTags = async () => {
-    const key = listCacheKey({ surface: "tags" });
+  /**
+   * The sidebar's tag counts, read under the list's own scope (`status`, `folder`, `actor`,
+   * `pinned`). The number on a tag has to be the number of notes pressing it lists, so the
+   * counts are asked for with exactly the filters the list uses — a workspace-wide count under
+   * an archived, folder or actor scope advertised notes that scope could never show (live
+   * report: "태그에 숫자는 써있는데 누르면 해당 메모 없슴"). Callers pass the resolved values, not the
+   * state, because they change together with the request.
+   */
+  const loadTags = async (
+    opts?: { scope?: ViewScope; folder?: string | null; actor?: string | null },
+  ) => {
+    const wantedScope = opts?.scope ?? scope;
+    const wantedFolder = opts?.folder !== undefined ? opts.folder : folderFilter;
+    const wantedActor = opts?.actor !== undefined ? opts.actor : actorFilter;
+    const wantedStatus = wantedScope === "archived" ? "archived" : "normal";
+    const wantedPinned = wantedScope === "pinned";
+    const key = listCacheKey({
+      surface: "tags",
+      status: wantedStatus,
+      folder: wantedFolder,
+      actor: wantedActor,
+      pinned: wantedPinned ? 1 : null,
+    });
     const snapshot = listCache.peek<TagListBody>(key);
     if (snapshot) setGlobalTags((snapshot.body.items ?? []).filter((row) => row && typeof row.tag === "string"));
     const headers: Record<string, string> = authHeaders();
     if (snapshot?.etag) headers["If-None-Match"] = snapshot.etag;
+    const params = new URLSearchParams({ status: wantedStatus });
+    if (wantedFolder !== null) params.set("folder", wantedFolder);
+    if (wantedActor) params.set("actor", wantedActor);
+    if (wantedPinned) params.set("pinned", "1");
     try {
-      const res = await fetch("/api/v1/tags", { headers });
+      const res = await fetch(`/api/v1/tags?${params.toString()}`, { headers });
       if (res.status === 304) return;
       if (res.status === 401) {
         noteUnauthorized(res);
@@ -725,6 +763,7 @@ export function useWorkspace() {
       // Search results page with their own `off|<n>` cursor: keep `q` so page 2 is the same query.
       if (search.trim()) params.set("q", search.trim());
       if (scope === "archived") params.set("status", "archived");
+      if (scope === "pinned") params.set("pinned", "1");
       if (folderFilter !== null) params.set("folder", folderFilter);
       if (actorFilter) params.set("actor", actorFilter);
       if (tagFilter) params.set("tag", tagFilter);
@@ -1734,17 +1773,45 @@ export function useWorkspace() {
     window.setTimeout(() => searchRef.current?.focus(), 30);
   };
 
+  useEffect(() => {
+    const syncViewerRoute = () => setViewerTestRoute(viewerTestPath());
+    window.addEventListener("popstate", syncViewerRoute);
+    return () => window.removeEventListener("popstate", syncViewerRoute);
+  }, []);
+
+  /** Leave `/viewer-test` without a page load, so the view the reader picked takes the screen. */
+  const leaveViewerTest = () => {
+    if (viewerTestPath()) window.history.pushState(null, "", "/");
+    // Same value -> React bails out, so an ordinary list load costs no extra render.
+    setViewerTestRoute((open) => (open ? false : open));
+  };
+
+  /** Open the viewer-test page inside the app shell instead of reloading the whole app. */
+  const openViewerTest = () => {
+    setStatsOpen(false);
+    if (typeof window !== "undefined" && !viewerTestPath()) window.history.pushState(null, "", "/viewer-test");
+    setViewerTestRoute(true);
+  };
+
   const toggleTag = (tag: string) => {
     setStatsOpen(false);
     const next = tagFilter === tag ? null : tag;
     setTagFilter(next);
+    // A tag is a list view. Pressing one on the activity timeline or the graph screen used to
+    // leave the reader there (those scopes return before a list load) with a tag chip and no
+    // memos — the count said 23, the screen showed nothing. Come back to the list for it.
+    const nextScope: ViewScope = scope === "activity" || scope === "graph" ? "all" : scope;
+    if (nextScope !== scope) setScope(nextScope);
     // The filter is re-run on the server, so it applies to every matching note, not just this page.
-    void loadList(search, { tag: next });
+    void loadList(search, { scope: nextScope, tag: next });
   };
 
   // --- Organisation views: every switch reloads the list with its own scope -------------
   const applyScope = (next: ViewScope) => {
     setStatsOpen(false);
+    // The viewer-test page is a route: picking another view must leave it, or it keeps the screen
+    // while the sidebar answers nothing ("먹통").
+    leaveViewerTest();
     setScope(next);
     setTagFilter(null);
     if (next === "activity") {
@@ -2092,6 +2159,8 @@ export function useWorkspace() {
   };
 
   const openStats = async () => {
+    // The stats screen is a main-column view: it replaces the viewer-test route like any other.
+    leaveViewerTest();
     setStatsError(null);
     setStatsOpen(true);
     setStatsLoading(true);
@@ -2503,16 +2572,20 @@ export function useWorkspace() {
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
-    // #12: the workspace-wide list is authoritative; local counts only fill in tags the server
-    // has not reported yet (an offline page, or a note created a moment ago).
+    // #12: the workspace list is authoritative, and it now carries the same scope as the note
+    // list, so a count always equals what pressing the tag shows.
     for (const row of globalTags) counts.set(row.tag, row.count);
-    for (const item of statsSource) {
-      for (const tag of tagsOf(item)) {
-        if (!counts.has(tag)) counts.set(tag, 1);
+    // The loaded page only fills in before the first answer (offline, first paint) — and never
+    // under a narrowing filter, where a tag outside that scope would be promised notes its own
+    // list cannot show (the archive, a folder or an actor filter).
+    const unfiltered = scope === "all" && folderFilter === null && !actorFilter && !tagFilter;
+    if (counts.size === 0 && unfiltered) {
+      for (const item of statsSource) {
+        for (const tag of tagsOf(item)) counts.set(tag, (counts.get(tag) ?? 0) + 1);
       }
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([tag]) => tag);
-  }, [statsSource, globalTags]);
+  }, [statsSource, globalTags, scope, folderFilter, actorFilter, tagFilter]);
 
   const tagCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -2528,9 +2601,6 @@ export function useWorkspace() {
       rows = allItems.filter((item) => matchesListText(item, needle));
     } else {
       rows = scope === "pinned" ? items.filter((item) => Boolean(item.pinned)) : items;
-    }
-    if (tagFilter) {
-      rows = rows.filter((item) => tagsOf(item).includes(tagFilter));
     }
     if (folderFilter !== null) {
       // Narrow to the folder (and its descendants) only when the rows on hand actually cover it:
@@ -2579,7 +2649,7 @@ export function useWorkspace() {
     nextCursor, loadingMore, search, setSearch, searchText, setSearchText, searchOpen, setSearchOpen, tagFilter,
     setTagFilter, scope, setScope, folders, folderPaths, foldersLoaded, folderFilter, setFolderFilter, collapsedFolders,
     actorFilter, setActorFilter, activityRows, activityLoading, activityError, lightbox, setLightbox, docPreview,
-    setDocPreview, viewerTestRoute, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
+    setDocPreview, viewerTestRoute, openViewerTest, historyDiff, setHistoryDiff, inviteExpiry, setInviteExpiry, keepOriginal,
     setKeepOriginal, composerFolder, setComposerFolder, composerTab, setComposerTab, editFolder, setEditFolder,
     setEditFolderBase, editorTab, setEditorTab, uploading, selectedId, detail, detailLoading, detailError, draft,
     setDraft, submitting, demoMode, blobEnabled, drawerOpen, setDrawerOpen, dragX, setDragX, dragging, setDragging,

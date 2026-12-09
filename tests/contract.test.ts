@@ -5759,3 +5759,142 @@ describe("theme bootstrap CSP hash", () => {
     expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
   });
 });
+
+// ---------------------------------------------------------------------------
+// A tag in the sidebar shows a number; pressing it lists notes. The two must be the same
+// count in every scope — the live report "태그에 숫자는 써있는데 누르면 해당 메모 없슴" was a tag whose
+// count was workspace-wide while the list it opened was archived/folder/actor scoped.
+// ---------------------------------------------------------------------------
+
+describe("a tag count is the list its own press opens", () => {
+  const ingestInto = async (
+    app: ReturnType<typeof setupTestApp>["app"],
+    content: string,
+    extra: Record<string, unknown> = {},
+  ) =>
+    (await asJson(
+      await app.request("/api/v1/ingest", {
+        method: "POST",
+        headers: H_WRITE,
+        body: JSON.stringify({ content, ...extra }),
+      }),
+    )) as { id: string };
+
+  const tagsOf = async (app: ReturnType<typeof setupTestApp>["app"], qs: string) => {
+    const res = await app.request(`/api/v1/tags?${qs}`, { headers: H_READ });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { items: Array<{ tag: string; count: number }> };
+    return body.items;
+  };
+
+  it("163. tag counts honour status/folder/actor/pinned and match every tag press", async () => {
+    const { app } = setupTestApp();
+    const a = await ingestInto(app, "# 자동차 경매 A\n\n#경매 #가이드", { folder: "auto" });
+    await ingestInto(app, "# 자동차 경매 B\n\n#경매 #롯데", { folder: "auto/lotte" });
+    await ingestInto(app, "# 팔린 차\n\n#경매", { folder: "auto" });
+    await ingestInto(app, "# 사업 메모\n\n#경매", { folder: "biz" });
+    await ingestInto(app, "# 분류 없음\n\n#기타");
+    const archived = await ingestInto(app, "# 보관된 메모\n\n#경매 #보관");
+    await app.request(`/api/v1/pages/${archived.id}/archive`, { method: "POST", headers: H_WRITE });
+    await app.request(`/api/v1/pages/${a.id}/pin`, { method: "POST", headers: H_WRITE });
+
+    const scopes: Array<{ tagQs: string; listQs: string }> = [
+      { tagQs: "status=all", listQs: "status=all" },
+      { tagQs: "status=normal", listQs: "" },
+      { tagQs: "status=archived", listQs: "status=archived" },
+      { tagQs: "folder=auto&status=normal", listQs: "folder=auto" },
+      { tagQs: "folder=auto/lotte&status=normal", listQs: "folder=auto/lotte" },
+      { tagQs: "folder=&status=normal", listQs: "folder=" },
+      { tagQs: `actor=owner-bootstrap&status=normal`, listQs: "actor=owner-bootstrap" },
+      { tagQs: "pinned=1&status=normal", listQs: "pinned=1" },
+    ];
+
+    for (const scope of scopes) {
+      const counts = await tagsOf(app, scope.tagQs);
+      for (const row of counts) {
+        const qs = new URLSearchParams({ tag: row.tag, limit: "1" });
+        for (const [key, value] of new URLSearchParams(scope.listQs)) qs.set(key, value);
+        const list = (await asJson(await app.request(`/api/v1/query?${qs.toString()}`, { headers: H_READ }))) as {
+          total: number;
+        };
+        expect({ scope: scope.tagQs, tag: row.tag, count: row.count }).toEqual({
+          scope: scope.tagQs,
+          tag: row.tag,
+          count: list.total,
+        });
+      }
+    }
+
+    // The shapes that made the bug visible: the archive holds #보관 and not #경매, a folder
+    // count is narrower than the workspace, and no scope invents a tag out of the other one.
+    expect(await tagsOf(app, "status=archived")).toEqual([
+      { tag: "경매", count: 1 },
+      { tag: "보관", count: 1 },
+    ]);
+    // `folder=auto` covers its descendants (`auto/lotte`), as the list does.
+    const autoTags = await tagsOf(app, "folder=auto&status=normal");
+    expect(autoTags.find((r) => r.tag === "경매")?.count).toBe(3);
+    expect(autoTags.find((r) => r.tag === "롯데")?.count).toBe(1);
+    const lotteTags = await tagsOf(app, "folder=auto/lotte&status=normal");
+    expect(lotteTags.find((r) => r.tag === "경매")?.count).toBe(1);
+    expect(lotteTags.find((r) => r.tag === "가이드")).toBeUndefined();
+    expect((await tagsOf(app, "folder=&status=normal")).map((r) => r.tag)).toEqual(["기타"]);
+    expect((await tagsOf(app, "pinned=1&status=normal")).map((r) => r.tag)).toEqual(["경매", "가이드"].sort((x, y) => x.localeCompare(y)));
+    // Default (no query string) still counts live and archived notes, as agents rely on.
+    expect((await tagsOf(app, "")).find((r) => r.tag === "보관")?.count).toBe(1);
+    // A scope the list does not know is refused here too, not silently widened.
+    const bogus = await app.request("/api/v1/tags?status=bogus", { headers: H_READ });
+    expect(bogus.status).toBe(400);
+  });
+
+  it("164. extractTags drops pure numbers, and the ingest path never indexes one", async () => {
+    expect(extractTags("#548 #131722 #2026 #hex-ok #E2E8F0 #4747")).toEqual(["hex-ok"]);
+    const { app } = setupTestApp();
+    await ingestInto(app, "# 색 메모\n\n#색메모 border: #E2E8F0; weight #548; id #12345\n");
+    const tags = (await tagsOf(app, "status=normal")).map((r) => r.tag);
+    for (const junk of ["E2E8F0", "548", "12345"]) expect(tags).not.toContain(junk);
+    expect(tags).toContain("색메모");
+
+    // A row the old extractor had polluted is healed by its own next write: those entries look
+    // explicit to `computeTags`, so without the filter they would follow the note forever.
+    const { app: app2, storage } = setupTestApp();
+    const note = await ingestInto(app2, "# 청소 메모\n\n본문");
+    storage.execRaw(`UPDATE memos SET tags_json = '["E2E8F0","548","진짜"]' WHERE id = '${note.id}'`);
+    const before = (await asJson(await app2.request(`/api/v1/pages/${note.id}`, { headers: H_READ }))) as {
+      version: number;
+      content_md: string;
+    };
+    const put = await app2.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: before.content_md, expected_version: before.version }),
+    });
+    expect(put.status).toBe(200);
+    expect((await tagsOf(app2, "status=normal")).map((r) => r.tag)).toEqual(["진짜"]);
+    // An explicit tag list cannot smuggle one back in either.
+    const after = (await asJson(await app2.request(`/api/v1/pages/${note.id}`, { headers: H_READ }))) as {
+      version: number;
+      content_md: string;
+    };
+    await app2.request(`/api/v1/pages/${note.id}`, {
+      method: "PUT",
+      headers: H_WRITE,
+      body: JSON.stringify({ content: after.content_md, expected_version: after.version, tags: ["548", "진짜"] }),
+    });
+    expect((await tagsOf(app2, "status=normal")).map((r) => r.tag)).toEqual(["진짜"]);
+  });
+
+  it("165. the folder root reads 전체/All, and 미분류 is its own sibling row", () => {
+    for (const [locale, root, uncategorized] of [
+      ["ko", "전체", "미분류"],
+      ["en", "All folders", "Uncategorized"],
+      ["ja", "すべて", "未分類"],
+      ["zh", "全部", "未分类"],
+      ["es", "Todas", "Sin clasificar"],
+    ] as const) {
+      const t = createTranslator(locale);
+      expect(t("folder.root")).toBe(root);
+      expect(t("folder.uncategorized")).toBe(uncategorized);
+    }
+  });
+});

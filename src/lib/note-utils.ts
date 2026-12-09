@@ -82,6 +82,20 @@ export function extractHeadingsL1(md: string): Array<{ level: number; text: stri
 
 /** A CSS colour literal (`#fff`, `#E2E8F0`, `#ECFDF5`, `#F1F5F9`, …) is never a tag. */
 const HEX_COLOR_TOKEN = /^(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
+/** A tag made only of digits (`#548`, `#12345`) names no topic — it is an id or a colour. */
+const NUMERIC_TOKEN = /^[0-9]+$/;
+
+/**
+ * Is this string something that must never be a tag?
+ *
+ * A style value (`#E2E8F0`) or a bare number (`#548`) reached the sidebar from note bodies. The
+ * check is exported because stored tags need it too: once the extractor stopped producing them,
+ * the old ones still in `tags_json` counted as *explicit* tags and were carried over by every
+ * later edit (`computeTags`), so they could never leave a note.
+ */
+export function isJunkTag(tag: string): boolean {
+  return HEX_COLOR_TOKEN.test(tag) || NUMERIC_TOKEN.test(tag);
+}
 
 /**
  * The source with fenced code blocks and inline code spans blanked out.
@@ -120,9 +134,9 @@ export function extractTags(md: string): string[] {
   for (const m of stripCodeFromMarkdown(md).matchAll(re)) {
     const tag = m[1];
     if (!tag) continue;
-    // A bare hex colour (`#E2E8F0`) is a style value, not a tag. Real tags are longer words or
-    // carry a non-hex letter; the sidebar had five colours in it before this check.
-    if (HEX_COLOR_TOKEN.test(tag)) continue;
+    // A bare hex colour (`#E2E8F0`) is a style value, not a tag, and a pure number (`#548`) names
+    // no topic. Real tags are words, or carry a non-hex letter.
+    if (isJunkTag(tag)) continue;
     tags.add(tag);
   }
   return [...tags];

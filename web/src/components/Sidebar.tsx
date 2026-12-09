@@ -103,6 +103,8 @@ export interface SidebarProps {
   ) => void;
   applyScope: (next: ViewScope) => void;
   openStats: () => void;
+  /** Opens the viewer-test page in the shell (a route, but reached without a page reload). */
+  openViewerTest?: () => void;
   /** Leaving the stats screen when another list is chosen (it is a screen, not a modal). */
   setStatsOpen?: (open: boolean) => void;
 
@@ -171,6 +173,7 @@ export function Sidebar({
   loadList,
   applyScope,
   openStats,
+  openViewerTest,
   setStatsOpen,
   folders,
   folderPaths,
@@ -534,7 +537,7 @@ export function Sidebar({
 
       </div>
       {/* One scroll column below the header: sections never shrink or clip. */}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2">
+      <div className="sidebar-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2">
         {/* 3-column stats summary */}
         <div
           className="mb-2.5 grid grid-cols-4 overflow-hidden rounded-xl border"
@@ -609,13 +612,17 @@ export function Sidebar({
           >
             <BarChart3 className="size-[17px]" /> {t("nav.stats")}
           </button>
-          <a
-            href="/viewer-test"
-            className="flex h-11 items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80 md:h-8"
+          <button
+            type="button"
+            onClick={() => {
+              openViewerTest?.();
+              onClose?.();
+            }}
+            className="flex h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left font-medium hover:opacity-80 md:h-8"
             title={t("viewer.testTitle")}
           >
             <Eye className="size-[17px]" /> {t("viewer.testTitle")}
-          </a>
+          </button>
         </nav>
 
         {/* Folder tree — click to filter, chevron to fold. */}
@@ -625,20 +632,29 @@ export function Sidebar({
             <span className="stitch-tabular text-[12px]">{folderPaths.filter(Boolean).length}</span>
           </div>
           <div className="flex flex-col gap-0.5">
+            {/* "All folders" is a view of every folder, not a folder of its own (it used to read
+                미분류, which made the five folders below look like its children). It takes the
+                same chevron slot as a depth-0 folder so both columns line up. */}
             <button
               type="button"
               aria-pressed={folderFilter === null}
-              {...dropTargetProps("")}
               onClick={() => {
                 selectFolder(null);
                 onClose?.();
               }}
-              className={`flex min-h-11 items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] transition-colors md:min-h-8 md:py-0.5 ${
-                dropFolder === "" && dragMemoId ? "ring-1 ring-[var(--accent)]" : ""
-              } ${folderFilter === null ? "stitch-accent-soft" : "hover:opacity-80"}`}
+              className={`flex min-h-11 items-center gap-1 rounded-lg pr-1 text-left text-[12.5px] transition-colors md:min-h-8 md:py-0.5 ${
+                folderFilter === null ? "stitch-accent-soft" : "hover:bg-white/5"
+              }`}
+              style={{ paddingLeft: 4 }}
             >
-              <FolderOpen className="size-3.5 opacity-70" />
-              {t("folder.root")}
+              <span className="size-5 shrink-0" aria-hidden="true" />
+              <span className="flex min-w-0 flex-1 items-center gap-1.5 py-1 md:py-0.5">
+                <FolderOpen className="size-3.5 shrink-0 opacity-70" />
+                <span className="truncate">{t("folder.root")}</span>
+                <span className="stitch-tabular ml-auto shrink-0 pr-1 text-[12px]" style={{ color: "var(--muted)" }}>
+                  {workspaceTotal ?? totalNotes}
+                </span>
+              </span>
             </button>
             {renderFolderNodes("", 0, onClose)}
             {folderPaths.filter(Boolean).length === 0 && foldersLoaded && (
@@ -646,6 +662,33 @@ export function Sidebar({
                 {t("folder.empty")}
               </span>
             )}
+            {/* Notes that sit in no folder are their own list: a sibling row under a hairline,
+                the same icon column as the folders, so it never reads as their parent. */}
+            <div className="my-0.5 ml-[13px] border-t" style={{ borderColor: "var(--border)" }} aria-hidden="true" />
+            <button
+              type="button"
+              aria-pressed={folderFilter === ""}
+              {...dropTargetProps("")}
+              onClick={() => {
+                selectFolder("");
+                onClose?.();
+              }}
+              className={`flex min-h-11 items-center gap-1 rounded-lg pr-1 text-left text-[12.5px] transition-colors md:min-h-8 md:py-0.5 ${
+                dropFolder === "" && dragMemoId ? "ring-1 ring-[var(--accent)]" : ""
+              } ${folderFilter === "" ? "stitch-accent-soft" : "hover:bg-white/5"}`}
+              style={{ paddingLeft: 4 }}
+            >
+              <span className="size-5 shrink-0" aria-hidden="true" />
+              <span className="flex min-w-0 flex-1 items-center gap-1.5 py-1 md:py-0.5">
+                <Folder className="size-3.5 shrink-0 opacity-70" />
+                <span className="truncate">{t("folder.uncategorized")}</span>
+                {(folderChildren.counts.get("")?.count ?? 0) > 0 && (
+                  <span className="stitch-tabular ml-auto shrink-0 pr-1 text-[12px]" style={{ color: "var(--muted)" }}>
+                    {folderChildren.counts.get("")?.count}
+                  </span>
+                )}
+              </span>
+            </button>
           </div>
         </div>
 

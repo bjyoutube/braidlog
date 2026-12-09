@@ -14,6 +14,7 @@ import {
   extractTitle,
   extractWikilinks,
   humanActorSet,
+  isJunkTag,
   markdownToBlocks,
   normalizeFolder,
   parseToonPayload,
@@ -159,9 +160,9 @@ const AGENT_GUIDE = [
   "22. Trash: GET /api/v1/trash lists trashed notes; POST /api/v1/pages/:id/restore restores one; DELETE ?hard=true (admin) purges for good.",
   "23. History: GET /api/v1/pages/:id/history returns memo_snapshots newest first; restore a version with PUT /api/v1/pages/:id + expected_version.",
   "24. Comments: GET/POST /api/v1/pages/:id/comments (write+ to post; author = your token's agent id).",
-  "25. Folders & tags: optional `folder` ('work/auction', no '..') on ingest/PUT/PATCH; GET /api/v1/folders lists folders with counts, GET /api/v1/tags lists every tag with its note count.",
+  "25. Folders & tags: optional `folder` ('work/auction', no '..') on ingest/PUT/PATCH; GET /api/v1/folders lists folders with counts, GET /api/v1/tags lists every tag with its note count (takes the same `status`/`folder`/`actor`/`pinned` scope as /query, so a count equals the list that tag opens).",
   "26. Organise: PATCH /api/v1/pages/:id sets folder/pinned/status; POST .../pin, .../unpin, .../archive, .../unarchive.",
-  "27. Scoped lists: GET /api/v1/query?status=normal|archived|all&folder=<path>&actor=<agent_id>&tag=<tag>; pinned notes sort first.",
+  "27. Scoped lists: GET /api/v1/query?status=normal|archived|all&folder=<path>&actor=<agent_id>&tag=<tag>&pinned=1; pinned notes sort first.",
   "28. Activity: GET /api/v1/activity?limit=50 returns the recent edit/comment timeline (actor, action, memo, version).",
   "29. Token expiry: POST /api/v1/tokens takes expires_in_days (0/null = never); an expired token answers 401 ERR|token_expired.",
   "30. Block edits: PATCH replace covers headings/paragraphs/callouts/code (fence + language kept); table/list replaces answer 400 ERR|unsupported_block_edit — use PUT. PUT/PATCH take an explicit `tags` list and GET /pages/:id returns `tags`.",
@@ -603,7 +604,9 @@ function tagsTooLong(tags: string[]): boolean {
  * body never mentions it (that was the K1 rule carried into PUT/PATCH).
  */
 function mergeTags(explicit: string[], content: string): string[] {
-  return [...new Set([...explicit, ...extractTags(content)])];
+  // A colour value or a bare number is refused even when a caller sends it as an explicit tag:
+  // the product never shows one as a topic, so accepting it only stored noise for the sidebar.
+  return [...new Set([...explicit, ...extractTags(content)].filter((tag) => !isJunkTag(tag)))];
 }
 
 /** Validate the optional organisation fields shared by ingest, PUT and PATCH. */
@@ -829,7 +832,9 @@ export function createSupernoteApp(deps: AppDeps) {
       prevTags = [];
     }
     const prevHashtags = new Set(extractTags(prevContent));
-    const explicit = prevTags.filter((t) => !prevHashtags.has(t));
+    // `isJunkTag` also drops what the old extractor had written into `tags_json`: those entries
+    // look explicit now, and without this they would follow the note forever.
+    const explicit = prevTags.filter((t) => !prevHashtags.has(t) && !isJunkTag(t));
     return [...new Set([...explicit, ...extractTags(nextContent)])];
   }
 
@@ -1736,14 +1741,50 @@ export function createSupernoteApp(deps: AppDeps) {
       return respondJsonWithEtag(c, { ok: true, total: items.length, paths: [...seen].sort(), items });
     });
 
-    // 2c.3 Tags — every tag on a live note with its note count (read+; demo-public).
+    // 2c.3 Tags — every tag with its note count (read+; demo-public).
     // #12: the sidebar used to build this list from the 40 notes it happened to have loaded, so
     // a tag that only existed on note 41 was invisible and its filter could not be used.
+    //
+    // The counts take the same scope as `GET /query` (`status`, `folder`, `actor`, `pinned`), so a
+    // number in the sidebar is exactly the number of notes that pressing that tag lists. Counting
+    // the whole workspace regardless of scope is what made a tag advertise notes its own filter
+    // could not show (live report: "태그에 숫자는 써있는데 누르면 해당 메모 없슴" — an archived, folder
+    // or actor-scoped list answered empty under a count of 23).
     app.get(`${prefix}/tags`, async (c) => {
       const authErr = await authenticate(c, false);
       if (authErr) return authErr;
+      const statusRaw = (c.req.query("status") ?? "all").trim().toLowerCase();
+      if (statusRaw !== "normal" && statusRaw !== "archived" && statusRaw !== "all") {
+        return c.text(errText("invalid_status", 400).body, 400);
+      }
+      const countFilters: string[] = [];
+      const countParams: Array<string | number> = [];
+      if (statusRaw === "all") countFilters.push("status IN ('normal', 'archived')");
+      else {
+        countFilters.push("status = ?");
+        countParams.push(statusRaw);
+      }
+      const countFolderRaw = c.req.query("folder");
+      if (countFolderRaw !== undefined) {
+        const folder = normalizeFolder(countFolderRaw);
+        if (folder === null) return c.text(errText("invalid_folder", 400).body, 400);
+        if (folder === "") countFilters.push("folder = ''");
+        else {
+          countFilters.push("(folder = ? OR folder LIKE ? ESCAPE '\\')");
+          countParams.push(folder, `${escapeLike(folder)}/%`);
+        }
+      }
+      const countActor = (c.req.query("actor") ?? "").trim();
+      if (countActor) {
+        if (countActor.length > 64) return c.text(errText("invalid_actor", 400).body, 400);
+        countFilters.push("last_actor = ?");
+        countParams.push(countActor);
+      }
+      const countPinned = (c.req.query("pinned") ?? "").trim().toLowerCase();
+      if (countPinned === "1" || countPinned === "true") countFilters.push("pinned = 1");
       const rows = await deps.storage.query<{ tags_json: string }>(
-        "SELECT tags_json FROM memos WHERE status IN ('normal', 'archived')",
+        `SELECT tags_json FROM memos WHERE ${countFilters.join(" AND ")}`,
+        countParams,
       );
       const counts = new Map<string, number>();
       for (const row of rows) {
@@ -2213,7 +2254,7 @@ export function createSupernoteApp(deps: AppDeps) {
         let mergedTags: string[] | null = null;
         if (explicitTags.length > 0) {
           const prevTags = JSON.parse(existing.tags_json || "[]") as string[];
-          mergedTags = [...new Set([...prevTags, ...explicitTags])];
+          mergedTags = [...new Set([...prevTags, ...explicitTags].filter((tag) => !isJunkTag(tag)))];
           // #1/D-6: a re-ingest that adds tags to an existing note obeys the same 40-tag ceiling
           // as a fresh ingest, instead of quietly growing past it through the dedup path.
           if (mergedTags.length > MAX_TAGS) return c.text(errText("too_many_tags", 400).body, 400);
@@ -2340,6 +2381,8 @@ export function createSupernoteApp(deps: AppDeps) {
       // #12: tag filtering used to be a client-side pass over the loaded page, so it silently
       // missed every note that was not on that page. The filter runs here instead; tags are stored
       // JSON-quoted, so `%"tag"%` matches the whole tag and not a prefix of a longer one.
+      const pinnedQuery = (c.req.query("pinned") ?? "").trim().toLowerCase();
+      if (pinnedQuery === "1" || pinnedQuery === "true") filters.push("m.pinned = 1");
       const tagQuery = (c.req.query("tag") ?? "").trim();
       if (tagQuery) {
         if (tagQuery.length > 100) return c.text(errText("invalid_tag", 400).body, 400);
@@ -4761,7 +4804,7 @@ export function createSupernoteApp(deps: AppDeps) {
       "/api/v1/pages/{id}/archive": { post: { summary: "Move a note to the archive (status=archived, still readable with ?status=archived|all)", responses: { "200": { description: "Archived" } } } },
       "/api/v1/pages/{id}/unarchive": { post: { summary: "Bring an archived note back to normal", responses: { "200": { description: "Unarchived" } } } },
       "/api/v1/folders": { get: { summary: "Distinct folder paths with live-note counts and flattened ancestor `paths` (read+; public in the demo)", responses: { "200": { description: "Folders" } } } },
-      "/api/v1/tags": { get: { summary: "Every tag on a live or archived note with its note count, newest first by count (read+; public in the demo)", responses: { "200": { description: "Tags" } } } },
+      "/api/v1/tags": { get: { summary: "Every tag with its note count, newest first by count; `status`/`folder`/`actor`/`pinned` take the same scope as /query so a count is exactly the list that tag opens (read+; public in the demo)", responses: { "200": { description: "Tags" } } } },
       "/api/v1/activity": {
         get: {
           summary: "Recent edit/comment timeline across live notes (read+; public in the demo)",
