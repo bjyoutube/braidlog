@@ -55,6 +55,10 @@ Every image below is a live capture of the public read-only demo (seed data only
 | --- | --- |
 | <img src="docs/assets/desktop-detail-graph.png" width="390" alt="Braidlog note detail with the auto-generated outline panel and full body content"> | <img src="docs/assets/menu-open.png" width="390" alt="HUMAN dropdown menu with agent token, theme, language, export and import"> |
 
+**Knowledge graph** — the whole workspace as nodes and edges; wikilinks solid, temporal edges dashed, unlinked notes explained (with a back-to-list action and folder/tag grouping) instead of an unexplained grid.
+
+![Braidlog knowledge graph: notes as nodes, wikilink and temporal edges, with the workspace counters](docs/assets/desktop-graph-view.png)
+
 **Mobile — 3 of the 7 themes** — the same workspace at 390×844, installable as an offline PWA: the notes list in **Midnight Indigo**, the drawer menu in the **Nordic Snow** light theme, and a note in **Forest Sage**.
 
 | Midnight Indigo | Nordic Snow | Forest Sage |
