@@ -609,8 +609,9 @@ export function useWorkspace() {
       setListError(null);
       // `allItems` feeds the sidebar's tag/actor counts and must stay the whole workspace: a
       // filtered page (search, tag, folder, actor) no longer overwrites it, or clearing a filter
-      // would leave the chrome describing the filtered set.
-      if (!q.trim() && !wantedTag && !wantedActor && wantedFolder === null) {
+      // would leave the chrome describing the filtered set. The archive and pinned scopes are
+      // subsets too — reading them used to overwrite the workspace totals with 0 ("전체 0").
+      if (!q.trim() && !wantedTag && !wantedActor && wantedFolder === null && wantedScope === "all") {
         setAllItems(list);
         setWorkspaceTotal(tot);
         // Keep the snapshot honest with the ETag it arrived with, so the next visit is a 304.
