@@ -743,6 +743,8 @@ export function Sidebar({
               type="button"
               aria-pressed={tagFilter === null}
               onClick={() => {
+                // "All tags" is a list view too: a note that stays open would answer nothing.
+                if (selectedId) closeDetail();
                 // "All tags" shows everything again: the tag must leave the server query too.
                 setTagFilter(null);
                 // `undefined` keeps the current search text; only the tag leaves the request.

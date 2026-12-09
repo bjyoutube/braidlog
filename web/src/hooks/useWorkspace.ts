@@ -375,6 +375,24 @@ export function useWorkspace() {
   };
 
   /**
+   * Is this note gone from the workspace (trashed or purged)?
+   *
+   * A delete whose answer was not a 200 is only a refusal until the server says the note is no
+   * longer there: the live workspace answered a delete that really trashed the note with 409, and
+   * the reader was left with a conflict message over a note that had gone to the trash.
+   */
+  const pageGone = async (id: string): Promise<boolean> => {
+    try {
+      const res = await fetch(`/api/v1/pages/${encodeURIComponent(id)}`, { headers: authHeaders() });
+      // 404 is the server's "not here". A network error or a 5xx is not evidence that it left,
+      // so the caller keeps the note on screen and says what failed instead.
+      return res.status === 404;
+    } catch {
+      return false;
+    }
+  };
+
+  /**
    * A rejected credential ends the session everywhere, not just on the list: reset the reader's
    * surfaces and let the shell show the sign-in door again.
    */
@@ -1030,8 +1048,10 @@ export function useWorkspace() {
   const trashMemoById = async (id: string) => {
     try {
       const res = await fetch(`/api/v1/pages/${encodeURIComponent(id)}`, { method: "DELETE", headers: authHeaders() });
-      if (!res.ok) {
-        showToast(t("drag.failed"));
+      // A refused delete is still a delete when the note is gone (the same false 409 the button
+      // meets); a note that is really still there keeps its card and says why.
+      if (!res.ok && res.status !== 404 && !(await pageGone(id))) {
+        showToast(statusMessage(res.status));
         return;
       }
       showToast(t("drag.trashed"));
@@ -1642,20 +1662,39 @@ export function useWorkspace() {
     void loadList("", { scope: "all", folder: null, actor: null, tag: null });
   };
 
-  const closeDetail = () => {
+  /**
+   * Everything that belongs to the open note, gone in one commit.
+   *
+   * Split out of `closeDetail` because the browser's own back button arrives here too: a popstate
+   * that lands on the list must clear the pane without touching the address it just navigated to.
+   */
+  const clearDetailSurfaces = () => {
     detailReqRef.current++;
     openNoteIdRef.current = null;
     setEditorFull(false);
-    if (window.history.state?.memoId) {
-      window.history.back();
-    } else {
-      window.history.replaceState(null, "", "/");
-      setSelectedId(null);
-      setDetail(null);
-      setDetailBodyPending(false);
-      setDetailPreview(null);
-      setEditing(false);
-    }
+    setEditing(false);
+    setSelectedId(null);
+    setDetail(null);
+    setDetailBodyPending(false);
+    setDetailPreview(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  };
+
+  /**
+   * Leave the open note for the list.
+   *
+   * The address is replaced here, in the same frame, instead of popped with `history.back()`.
+   * Back is asynchronous: its `popstate` landed after a delete or a sidebar press had already
+   * loaded the list, and re-opened `/memo/:id` over it — the pane kept the deleted note's error
+   * ("이 메모는 삭제되었거나 더 이상 존재하지 않습니다") while every folder press answered nothing.
+   * The history entry count is the same either way; only the timing stops being a race.
+   */
+  const closeDetail = () => {
+    clearDetailSurfaces();
+    if (typeof window === "undefined" || !window.location.pathname.startsWith("/memo")) return;
+    // Keep a query string the app was opened with; drop the note's address.
+    window.history.replaceState({ ...(window.history.state ?? {}), memoId: null }, "", `/${window.location.search}`);
   };
 
   const handleSaveEdit = async () => {
@@ -1800,7 +1839,22 @@ export function useWorkspace() {
     setViewerTestRoute(true);
   };
 
+  /**
+   * A view switch is a request for the list, so an open note goes first.
+   *
+   * The sidebar's folder, actor and tag rows filtered the list underneath a note that stayed on
+   * screen: the highlight moved, the pane did not, and the press read as "아무 반응 없음" (and a
+   * deleted note's error stayed there for every press). One place closes the note; every
+   * list-shaped action calls it.
+   */
+  const leaveOpenNote = () => {
+    if (selectedId || (typeof window !== "undefined" && window.location.pathname.startsWith("/memo"))) {
+      closeDetail();
+    }
+  };
+
   const toggleTag = (tag: string) => {
+    leaveOpenNote();
     setStatsOpen(false);
     const next = tagFilter === tag ? null : tag;
     setTagFilter(next);
@@ -1815,6 +1869,7 @@ export function useWorkspace() {
 
   // --- Organisation views: every switch reloads the list with its own scope -------------
   const applyScope = (next: ViewScope) => {
+    leaveOpenNote();
     setStatsOpen(false);
     // The viewer-test page is a route: picking another view must leave it, or it keeps the screen
     // while the sidebar answers nothing ("먹통").
@@ -1833,6 +1888,7 @@ export function useWorkspace() {
   };
 
   const selectFolder = (folder: string | null) => {
+    leaveOpenNote();
     setStatsOpen(false);
     setFolderFilter(folder);
     setScope("all");
@@ -1841,6 +1897,7 @@ export function useWorkspace() {
   };
 
   const selectActor = (actor: string | null) => {
+    leaveOpenNote();
     setStatsOpen(false);
     setActorFilter(actor);
     void loadList(search, { actor });
@@ -2038,25 +2095,37 @@ export function useWorkspace() {
   const handleDelete = async () => {
     if (!detail) return;
     const targetId = detail.id;
+    // The confirm dialog never outlives the answer. It used to stay open on a refused delete, and
+    // its full-screen overlay swallowed every sidebar press after it (the workspace looked dead).
+    setDeleteOpen(false);
+    // What a deletion looks like on screen, whichever way the server said it happened.
+    const trashed = async (version?: number) => {
+      cache.patchDetail(targetId, (prev) => ({
+        ...prev,
+        status: "trashed",
+        version: typeof version === "number" ? version : prev.version,
+      }));
+      cache.forgetComments(targetId);
+      closeDetail();
+      await loadList(search);
+      // A soft delete is reversible for as long as the toast lives: offer the way back instead
+      // of making the reader open the trash dialog to undo a mis-tap.
+      showToast(t("note.trashed"), { label: t("note.undo"), run: () => void restoreTrashed(targetId) });
+    };
     try {
       const res = await fetch(`/api/v1/pages/${targetId}`, { method: "DELETE", headers: authHeaders() });
       if (res.ok) {
         const saved = (await res.json().catch(() => ({}))) as { version?: number; deleted_at?: string };
-        cache.patchDetail(targetId, (prev) => ({
-          ...prev,
-          status: "trashed",
-          version: typeof saved.version === "number" ? saved.version : prev.version,
-        }));
-        cache.forgetComments(targetId);
-        setDeleteOpen(false);
-        closeDetail();
-        await loadList(search);
-        // A soft delete is reversible for as long as the toast lives: offer the way back instead
-        // of making the reader open the trash dialog to undo a mis-tap.
-        showToast(t("note.trashed"), { label: t("note.undo"), run: () => void restoreTrashed(targetId) });
-      } else {
-        showToast(statusMessage(res.status));
+        await trashed(saved.version);
+        return;
       }
+      // Already trashed elsewhere (404) or refused while it left anyway (409 on a write D1 applied):
+      // the note is not coming back to this pane, so the list is the only truthful screen.
+      if (res.status === 404 || (await pageGone(targetId))) {
+        await trashed();
+        return;
+      }
+      showToast(statusMessage(res.status));
     } catch {
       showToast(t("error.deleteFailed"));
     }
@@ -2167,6 +2236,7 @@ export function useWorkspace() {
 
   const openStats = async () => {
     // The stats screen is a main-column view: it replaces the viewer-test route like any other.
+    leaveOpenNote();
     leaveViewerTest();
     setStatsError(null);
     setStatsOpen(true);

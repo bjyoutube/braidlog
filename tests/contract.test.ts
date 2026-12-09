@@ -4302,6 +4302,28 @@ describe("Final hardening patch (R1-R5, N1/N2, #1-#17, D-1/D-2/D-3/D-6, L4/L6)",
     const metaJson = (await meta.json()) as any;
     expect(metaJson.version).toBe(metaBefore.version + 1);
     expect(metaJson.folder).toBe("d1/moved");
+
+    // A delete is the same caveat and the same fix: D1 answered an applied trash with `changes: 0`,
+    // so the route said 409 over a note that had really gone to the trash — the live workspace then
+    // showed a conflict and never left the note. Reading the row back makes it a plain success.
+    const del = await app.request(`/api/v1/pages/${note.id}`, { method: "DELETE", headers: W });
+    expect(del.status).toBe(200);
+    expect(((await del.json()) as any).status).toBe("trashed");
+    expect(((await app.request(`/api/v1/pages/${note.id}`, { headers: W })).status) as number).toBe(404);
+    const trashed = await storage.first<{ status: string; version: number }>(
+      "SELECT status, version FROM memos WHERE id = ?",
+      [note.id],
+    );
+    expect(trashed!.status).toBe("trashed");
+
+    // Restoring reads the row back too, so an applied restore is never reported as a conflict.
+    const restore = await app.request(`/api/v1/pages/${note.id}/restore`, { method: "POST", headers: W });
+    expect(restore.status).toBe(200);
+    expect(((await app.request(`/api/v1/pages/${note.id}`, { headers: W })).status) as number).toBe(200);
+
+    // A note that is not there is still a 404: the read-back must not turn an unknown id into 200.
+    const missing = await app.request(`/api/v1/pages/does-not-exist`, { method: "DELETE", headers: W });
+    expect(missing.status).toBe(404);
   });
 
   it("123. D-1 round trip: an exported ZIP imports into a fresh workspace with ids, edges, folder, pin and comments", async () => {

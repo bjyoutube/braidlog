@@ -855,6 +855,22 @@ export function createSupernoteApp(deps: AppDeps) {
     return Boolean(row) && Number(row!.version) === version && row!.content === content;
   }
 
+  /**
+   * Did this request's trash/restore write land?
+   *
+   * The same D1 caveat the flag shortcuts and the metadata PATCH work around: a batched UPDATE was
+   * answered with `changes: 0` while it applied. A delete trusted that count and said 409, so the
+   * live workspace showed "다른 곳에서 먼저 수정된 메모입니다" over a note that really had gone to the
+   * trash — and the client, believing the conflict, never left the note. Read the row back.
+   */
+  async function memoStatusApplied(id: string, status: string, version: number): Promise<boolean> {
+    const row = await deps.storage.first<{ status: string; version: number }>(
+      "SELECT status, version FROM memos WHERE id = ?",
+      [id],
+    );
+    return Boolean(row) && row!.status === status && Number(row!.version) === version;
+  }
+
   /** Keep `ingest_hash` matching the current body after edits; never collide with another note's hash (unique index). */
   async function resolveIngestHash(memoId: string, content: string): Promise<string | null> {
     const hash = await sha256Hex(content);
@@ -3335,7 +3351,9 @@ export function createSupernoteApp(deps: AppDeps) {
           params: [crypto.randomUUID(), id, row.version, row.content, auth.agentId, now, id, nextVersion, id, row.version],
         },
       ]);
-      if (batchChanges(delRes[0]) !== 1) return c.text(errText("version_conflict", 409).body, 409);
+      if (batchChanges(delRes[0]) !== 1 && !(await memoStatusApplied(id, "trashed", nextVersion))) {
+        return c.text(errText("version_conflict", 409).body, 409);
+      }
       await emitChange(c, "note.deleted", { id, title: row.title, version: nextVersion }, auth.agentId, { soft: true });
       return c.json({ ok: true, id, status: "trashed", version: nextVersion, deleted_at: now });
     });
@@ -3356,7 +3374,9 @@ export function createSupernoteApp(deps: AppDeps) {
         "UPDATE memos SET status = 'normal', deleted_at = NULL, last_actor = ?, updated_at = ?, version = ? WHERE id = ? AND version = ? AND status = 'trashed'",
         [auth.agentId, now, nextVersion, id, row.version],
       );
-      if (restored.changes !== 1) return c.text(errText("version_conflict", 409).body, 409);
+      if (restored.changes !== 1 && !(await memoStatusApplied(id, "normal", nextVersion))) {
+        return c.text(errText("version_conflict", 409).body, 409);
+      }
       await safeSyncWikilinkEdges(id, row.content);
       await syncInboundWikilinks(row.title, id).catch(() => 0);
       await emitChange(c, "note.restored", { id, title: row.title, version: nextVersion }, auth.agentId, { via: "restore" });
