@@ -533,12 +533,18 @@ export function useWorkspace() {
       : listCacheKey({ surface: "query", scope: wantedScope, folder: wantedFolder, actor: wantedActor, tag: wantedTag });
     // 0ms paint: the list this reader last saw in this scope, drawn before the network answers.
     const snapshot = snapshotKey ? listCache.peek<ListPageBody>(snapshotKey) : null;
+    // Only the whole live workspace teaches the chrome its totals: a cached archive/folder/tag
+    // page must not paint "전체 0" over 73 notes.
+    const teachesWorkspace =
+      !q.trim() && !wantedTag && !wantedActor && wantedFolder === null && wantedScope === "all";
     if (snapshot) {
       setItems(snapshot.body.items);
       setTotalNotes(Number(snapshot.body.total ?? snapshot.body.items.length));
       setNextCursor(snapshot.body.next_cursor ?? null);
-      setAllItems(snapshot.body.items);
-      setWorkspaceTotal(Number(snapshot.body.total ?? snapshot.body.items.length));
+      if (teachesWorkspace) {
+        setAllItems(snapshot.body.items);
+        setWorkspaceTotal(Number(snapshot.body.total ?? snapshot.body.items.length));
+      }
       setListError(null);
       setListLoading(false);
     } else {
